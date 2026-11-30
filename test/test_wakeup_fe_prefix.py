@@ -470,7 +470,10 @@ def test_negative_controls_and_single_source():
         # 645 协议测试页（1.24.1）：RX 自组帧同样认前导 FEH（645 §5.3.1），噪声重同步时
         # 用 `wakeup_prefix_len` 判定「FE 后面是不是 68」—— 复用同一实现，不是第二份扫描。
         "dlt645_test_widget.py",
-    }
+        # 批量详情「内层报文」协议自动识别（1.26.33）：内层 645/698 报文可能带 FEH 前导，
+        # 要先跳过再按结构自证（长度域）—— 与 message_tool_widget 同一依据，复用同一实现。
+        "nested_frame_detect.py",
+}
     import_re = re.compile(r"^\s*(?:from\s+wakeup_prefix\s+import|import\s+wakeup_prefix\b)", re.M)
     # 反例：文档式提及（如 CHANGELOG 文案）不得被判为「第二份实现」
     check("反例：文档里提到名字不算使用（判据按 import 锚定）",

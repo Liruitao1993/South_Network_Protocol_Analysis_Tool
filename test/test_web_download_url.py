@@ -280,18 +280,21 @@ def test_source_guards():
 def test_download_meta():
     print("\n[5] 下载元数据（版本号 / 体积 / 日期 / 可下载性）")
     vj = json.loads((WEB / "downloads" / "version.json").read_text(encoding="utf-8"))
+    # 资产体积**跟着 version.json 走**，不要在测试里写死某个版本的 MB 数
+    # （写死会在每次发版重新生成 version.json 后集体变红：实测 1.26.32 后写死的 100.62 全错）
+    asset_mb = str(round(int(vj["exe_size_bytes"]) / 1024 / 1024, 2))
 
     meta = wu.resolve_download_meta(vj)
     check("本地无 exe：名字取 version.json 的 exe_name",
           meta["exe_name"] == vj["exe_name"], meta)
-    check("本地无 exe：体积取发布资产大小（100.62 MB）", meta["size_mb"] == "100.62", meta)
+    check(f"本地无 exe：体积取发布资产大小（{asset_mb} MB）", meta["size_mb"] == asset_mb, meta)
     check("本地无 exe：日期取 published_at", meta["date"] == vj["published_at"], meta)
     check("本地无 exe：有 url 即视为可下载（不再要求本地有文件）", meta["available"] is True, meta)
 
     same = wu.resolve_download_meta(vj, local_name=vj["exe_name"],
                                     local_size=int(vj["exe_size_bytes"]),
                                     local_mtime=1762300000.0)
-    check("本地就是这个版本：体积仍与资产一致", same["size_mb"] == "100.62", same)
+    check("本地就是这个版本：体积仍与资产一致", same["size_mb"] == asset_mb, same)
     check("本地就是这个版本：日期用文件 mtime",
           same["date"] == __import__("time").strftime("%Y-%m-%d", __import__("time").localtime(1762300000.0)),
           same)
@@ -299,7 +302,7 @@ def test_download_meta():
     stale = wu.resolve_download_meta(vj, local_name="南网协议解析工具1.14.13.exe",
                                      local_size=103498191, local_mtime=1755700000.0)
     check("本地是旧版本文件：不采信它的名字", stale["exe_name"] == vj["exe_name"], stale)
-    check("本地是旧版本文件：不采信它的体积", stale["size_mb"] == "100.62", stale)
+    check("本地是旧版本文件：不采信它的体积", stale["size_mb"] == asset_mb, stale)
     check("本地是旧版本文件：不采信它的 mtime", stale["date"] == vj["published_at"], stale)
 
     legacy = wu.resolve_download_meta(None, local_name="a.exe",

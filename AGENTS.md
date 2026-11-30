@@ -296,6 +296,8 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
 │                             #   协议8（§6.3.1 b）与协议6（§5.3.1）的解析器·校验器共用，其余协议禁止引用（见 §8 陷阱 75）
 ├── frame_deframe.py          # 串口分帧族单源（1.23.85 抽出，纯逻辑无 Qt）：68 家族 L+2 / 末字节 16H 自证 / 前导 FEH 容忍、
 │                             #   HDLC 7EH 定界、645、DLMS Wrapper 判据 + 策略常量；`serial_tool_widget` 只做同名 re-export（见 §8 陷阱 77）
+├── nested_frame_detect.py    # 内层报文协议自动识别单源（1.26.33，纯逻辑无 Qt）：单元格文本→bytes、
+│                             #   按报文结构自证判 645/698.45/依瓦645/南网上行/HDLC/Wrapper/南网·国网；批量详情表双击用（见 §8 陷阱 101）
 ├── 协议解析器（parser）── 每个返回嵌套 dict，字段约定见 §4
 │   ├── protocol_parser.py          # 南网 (ProtocolFrameParser) ~4450行 [最大单文件]
 │   │   └── protocol_tool.py          # ControlField(ctypes) + Frame(dataclass) 组帧
@@ -2360,6 +2362,16 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
       逐行原样（含空行、不截断）—— 用户口径「可以分段导出，但不能损失我的原始信息」。
     - 回归：`test/test_batch_export_async.py` 的「不得退回按行近似统计」「原文逐行相同」两组断言。
 
+101. **批量详情表双击「内层报文」：识别必须按结构自证、且只认真正的报文单元格（1.26.33 起，改 `nested_frame_detect.py` / `_on_batch_detail_cell_double_clicked` 前必读）**：
+    - **需求**：南网/国网/依瓦等帧的「报文内容」格里裹着一段 645/698 报文，现场只能看到一串 HEX ⇒ 双击展开成该协议的详细解析（复用单帧页那套解析器，**不要新建第二套弹窗**），识别错时用户可以手动换协议。
+    - **单一来源** = `nested_frame_detect.py`（纯逻辑无 Qt）：`hex_cell_to_bytes` + `detect_frame_protocol`。**长度算术一律转调既有实现**（645 → `frame_deframe.dlt645_frame_len`、698 → `frame_deframe.frame_length_for("dlt698_45")`、依瓦 → `yw645_wire.frame_total_len`、南网上行 → `csg_uplink_wire.frame_total_len`）；**不要在这里再写一份长度公式**。
+    - **判据顺序有依赖，别乱换**：645 的「严格自证」（b7==0x68 + 整帧 == `L+12` + 末字节 16H）**必须排在 ft12（南网/国网 `L == 整帧`）之上** —— 645 帧的 `b1 b2` 当 `L` 读往往也是合法整数，且 `L+12` 恰好能“刚好齐”于某些长度，排反了会把 645 误判成南网。测试有源码顺序守卫。
+    - **南网 / 国网同形只能给「不确定」**：两者都是 `68 L L …`（L=整帧），只能靠末字节 16H 自证；末字节不符则**先试 698**，都不成立就回当前界面协议，并在依据文案里写「南网/国网结构相符、需现场确认」，**不得静默二选一**。
+    - **645 要容忍「L 不符但结构对」**：现场拼接的 645 段常带截断/多字节，严格自证失败时保留“双 68H + 地址 + 控制码”的弱判据并**写明长度不符**（同 §8 陷阱 23：宁可解释不空白），但**不能**反过来把它判成别的协议。
+    - **只对真报文单元格生效**：`hex_cell_to_bytes` 过滤说明格 —— 「22字节」「68003A」「0xE8020201」这类摘录/短串必须返回 None（<8 字节、奇数位、非 HEX 都拒）；否则双击任意说明列都会弹垃圾解析。**别用「能 fromhex 就认」**。
+    - **弹窗痕迹：`_parse_and_show_dialog(data, index, detect_note=…)` 顶部多一行 `自动识别：<依据>`** —— 现场要能判断自动识别对不对；该参数默认空 ⇒ 现有单帧页/剪贴板/串口跳转行为逐字不变。
+    - **offscreen 测试别 `dlg.accept()` 也别 `win.deleteLater()`**：真实弹窗 + 收尾析构在本机会 0xC0000409（陷阱 62/73）⇒ 断言完直接 `dlg.hide()` + `sys.stdout.flush()` + `os._exit(...)`（`test_nested_frame_detect.py` 即此范式）。
+    - 回归：`test/test_nested_frame_detect.py`（52 项，已进 `release_check.py:GUI_TESTS`）：HEX 解析矩阵 / 7 类识别与依据文案 / 语料库真实帧 / 坏 L 容错 / offscreen 接线与真弹窗字段行 / 源码护栏。**变异反证**：删掉 698 分支 ⇒ 5 项变红。
 
 ## 9. 开发原则
 1. **协议定义优先**：遇到不确定的协议字段、字节序、校验范围，**先查 §5 对应文档**，不要凭记忆或猜测。

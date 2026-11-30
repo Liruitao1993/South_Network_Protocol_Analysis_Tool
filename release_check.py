@@ -260,6 +260,8 @@ GUI_TESTS = [
     # 「测试方案」页真实冒烟（替代此前 test/ 下那份产品模块过期副本）+ 防同名遮蔽守卫
     "test/test_test_plan_widget.py",
     # 状态栏串口/蓝牙连接指示（图标染色/点击/蓝牙信号同步）—— 见 test_statusbar_stats.py
+    # 批量详情表双击内层报文 → 自动识别协议（645/698/依瓦/南网上行/HDLC/Wrapper）并弹对应解析
+    "test/test_nested_frame_detect.py",
 ]
 
 # 已知环境失败：不因它挡发布，但会标 WARN

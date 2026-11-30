@@ -75,6 +75,7 @@ import app_icons
 import batch_source_view
 import custom_di_store
 import batch_core
+import nested_frame_detect
 from atomic_io import atomic_write_json
 import proc_stats
 import protocol_registry as protocol_registry
@@ -126,8 +127,8 @@ from theme_settings import ThemeManager, ThemeSettingsDialog
 #: 目前只有 698.45（协议8）实现了 parse_to_table(..., verify=False)。
 TOLERANT_PARSE_PROTOCOLS = {8}
 
-APP_VERSION = "1.26.32"
-BUILD_DATE = "2026-11-25"  # 编译日期，每次打包前更新
+APP_VERSION = "1.26.33"
+BUILD_DATE = "2026-11-30"  # 编译日期，每次打包前更新
 
 # 作者 GitHub 仓库地址 —— 「关于」对话框 Star 按钮的**唯一来源**。
 # 改地址只改这一处（按钮文案/提示/跳转都读它，不要在别处再写死一份）。
@@ -168,6 +169,26 @@ _WINDOW_STATE_TABLES = (
 )
 
 CHANGELOG = [
+    (
+        "1.26.33",
+        "2026-11-30",
+        [
+            "**批量解析详情表双击嵌套报文 → 弹该协议详细解析**（现场诉求：南网/国网帧的报文内容里裹着"
+            "一段 645/698 报文，只能看到一串 HEX，需要像单帧页那样双击即可展开）",
+            "**自动识别内层协议**：单一来源新增 `nested_frame_detect.py`（纯逻辑无 Qt，按报文结构自证）："
+            "645（双 68H + 地址 + 控制码 + L，L 走 `frame_deframe.dlt645_frame_len`；``L`` 不符时保留"
+            "「结构相符」弱判据并写明原因）/ 698.45（`L + 2` + HCS/FCS 试算）/ 依瓦定制645（`yw645_wire.frame_total_len`）/ "
+            "南网上行（`csg_uplink_wire.frame_total_len`）/ HDLC 7E / DLMS Wrapper / 南网·国网（同形必须标「不确定」）",
+            "**识别依据可见**：解析弹窗顶部新增 `detect_note` 行（`自动识别：DL/T645-2007：双 68H 长度自证`），"
+            "让现场判定自动识别对不对；识别不出时不弹窗、状态栏给出原因",
+            "**只对含报文的单元格生效**：`nested_frame_detect.hex_cell_to_bytes` 过滤 ``22字节`` / ``0x…`` 摘录 / "
+            "``68003A`` 这类短串，避免双击说明格弹出垃圾解析；6 位以下连 HEX 都不算",
+            "**复用现有解析器**：双击只调 `MainWindow._parse_and_show_dialog(data, index, detect_note=…)`，"
+            "不新写第二套弹窗；现有单帧、DLMS 深度、查询页行为零变化",
+            "测试：`test/test_nested_frame_detect.py`（52 项：HEX 解析矩阵 / 6 类协议识别与依据文案 / "
+            "语料库真实帧 / 坏 L 容错 / offscreen MainWindow 接线与真弹窗字段行 / 源码护栏），已进 `release_check.py:GUI_TESTS`",
+        ],
+    ),
     (
         "1.26.32",
         "2026-11-25",
@@ -5467,6 +5488,15 @@ class MainWindow(QMainWindow):
         # 右键复制菜单 + Ctrl+C
         self._setup_table_copy_menu(self.batch_detail_table)
         detail_layout.addWidget(self.batch_detail_table)
+        # 双击含报文 HEX 的单元格 → 自动识别内层协议并弹该协议的详细解析
+        # （识别依据见 nested_frame_detect：645 / 698.45 / 南网上行 / HDLC / Wrapper / 南网·国网）
+        self.batch_detail_table.cellDoubleClicked.connect(
+            self._on_batch_detail_cell_double_clicked
+        )
+        self.batch_detail_table.setToolTip(
+            "双击含报文 HEX 的单元格 → 自动识别内层协议（645 / 698.45 等）并弹出详细解析；\n"
+            "识别依据写在弹窗顶部，识别不符可在弹窗内切换协议"
+        )
 
         # 全屏：弹窗展示详情表（关闭即恢复）
         detail_layout.addLayout(
@@ -11036,12 +11066,16 @@ class MainWindow(QMainWindow):
         if self._quick_panel is not None:
             self._quick_panel.hide()
 
-    def _parse_and_show_dialog(self, frame_bytes: bytes, initial_protocol: int = None):
-        """解析字节并弹出结果对话框（热键/命令行/文件右键共用）
+    def _parse_and_show_dialog(
+        self, frame_bytes: bytes, initial_protocol: int = None, detect_note: str = ""
+    ):
+        """解析字节并弹出结果对话框（热键/命令行/文件右键/批量详情双击共用）
 
         顶部提供协议选择下拉，切换时用所选协议重新解析。
         新一代载波(9)/国网新一代(10)额外提供解析级别下拉 + ED 监控头自动剥离。
         initial_protocol: 初始协议索引，None 用当前主窗口协议。
+        detect_note: 非空时在弹窗顶部显示「自动识别：…」依据（批量详情双击入口传入），
+                     默认空串 = 行为与之前逐字一致。
         """
         if initial_protocol is None:
             initial_protocol = self.current_protocol
@@ -11109,6 +11143,13 @@ class MainWindow(QMainWindow):
             "适用于协议9 / 10 / 11；勾选后不完整 ED 帧会明确报错"
         )
         layout.addWidget(ed_chk)
+
+        if detect_note:
+            # 自动识别依据（仅批量详情双击入口传入；其它入口不显示，保持原布局）
+            detect_label = QLabel("自动识别：" + detect_note)
+            detect_label.setWordWrap(True)
+            detect_label.setStyleSheet("color: #666666;")
+            layout.addWidget(detect_label)
 
         hex_text = QTextEdit()
         hex_text.setReadOnly(True)
@@ -14758,6 +14799,29 @@ class MainWindow(QMainWindow):
         cursor.movePosition(QTextCursor.EndOfBlock, QTextCursor.KeepAnchor)
         self.batch_input.setTextCursor(cursor)
         self.batch_input.ensureCursorVisible()  # QTextEdit 滚动到光标行可见
+
+    def _on_batch_detail_cell_double_clicked(self, row: int, col: int) -> bool:
+        """详情表双击含报文 HEX 的单元格 → 自动识别内层协议并弹出详细解析。
+
+        识别与解析全部复用既有实现（`nested_frame_detect` 判长度、协议解析器出字段）：
+        不要在这里拼字节偏移或另算校验。返回是否弹出了对话框（供测试断言）。
+        """
+        item = self.batch_detail_table.item(row, col)
+        if item is None:
+            return False
+        data = nested_frame_detect.hex_cell_to_bytes(item.text())
+        if data is None:
+            return False
+        index, note = nested_frame_detect.detect_frame_protocol(
+            data, default_index=self.current_protocol
+        )
+        if index is None:
+            status_bar = getattr(self, "statusBar", None)
+            if callable(status_bar):
+                status_bar().showMessage("未识别内层报文协议：" + note, 6000)
+            return False
+        self._parse_and_show_dialog(bytes(data), index, detect_note=note)
+        return True
 
     def _populate_batch_detail(self, index: int):
         """填充批量解析详情面板（右侧表格 + 原始报文）"""
