@@ -10,7 +10,7 @@
 约定：输入数据均为减 0x33 后的真实字节，低字节在前（DLT645 BCD 低字节传输在前）。
 """
 
-from typing import List, Tuple, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # 错误信息字 ERR（DL/T645-2007 附录C）—— 位域字节，某位=1 表示对应错误发生
 ERR_BITS = {
@@ -401,6 +401,117 @@ def decode_value(data: bytes, data_type: str, unit: str = "",
         return f"{value}{unit_text}{suffix}"
 
     return None
+
+
+# ── 负荷曲线（0610xx，国网第4号补遗 附件二 2.2）──────────────────────
+# 上行数据域 = 数据标识(4B) + 曲线时标(5B) + 时间点1..n 数据值（每点长度=DI 表「数据长度」列）
+# 时标 YYMMDDhhmm 线上低字节在前 ⇒ 字节序为 分/时/日/月/年
+CURVE_DI_PREFIX = "0610"
+CURVE_TIME_BYTES = 5
+CURVE_BLOCK_TAIL = "FF"          # 0610xxFF 是「数据块」标识（每点含多个数据项），不属单点曲线
+CURVE_NO_RECORD_NOTE = "该时刻无记录（协议注5：瞬时量补 FF）"
+
+
+def is_curve_di(di_code: str) -> bool:
+    """是否 0610xx 负荷曲线**单点**数据标识（数据块 0610xxFF 不算）。"""
+    code = (di_code or "").strip().upper()
+    return (len(code) == 8 and code.startswith(CURVE_DI_PREFIX)
+            and code[-2:] != CURVE_BLOCK_TAIL)
+
+
+def _bcd_byte(value: int) -> Optional[int]:
+    """BCD 单字节 → 十进制；任一半字节 >9 判非法返回 None（不猜）。"""
+    hi, lo = value >> 4, value & 0x0F
+    if hi > 9 or lo > 9:
+        return None
+    return hi * 10 + lo
+
+
+def curve_time_label(raw: bytes) -> Optional[str]:
+    """曲线时标 5B → ``YYYY-MM-DD hh:mm``；BCD 非法/越界返回 None。"""
+    if len(raw) < CURVE_TIME_BYTES:
+        return None
+    minute = _bcd_byte(raw[0])
+    hour = _bcd_byte(raw[1])
+    day = _bcd_byte(raw[2])
+    month = _bcd_byte(raw[3])
+    year = _bcd_byte(raw[4])
+    if None in (minute, hour, day, month, year):
+        return None
+    assert isinstance(minute, int) and isinstance(hour, int)
+    assert isinstance(day, int) and isinstance(month, int) and isinstance(year, int)
+    if not (1 <= month <= 12 and 1 <= day <= 31 and hour <= 23 and minute <= 59):
+        return None
+    return f"20{year:02d}-{month:02d}-{day:02d} {hour:02d}:{minute:02d}"
+
+
+def decode_curve(di_code: str, body: bytes, data_type: str = "", unit: str = "",
+                 name: str = "", point_len: int = 0,
+                 ) -> Tuple[Optional[List[Tuple[str, str, str, str]]], Optional[Dict[str, Any]]]:
+    """0610xx 负荷曲线逐点解码（国网第4号补遗 附件二 2.2）。
+
+    ``body`` 是**去掉 DI 4 字节之后**的数据域。返回 ``(rows, meta)``：
+
+    - ``rows``：4 元组行列表（名称/原始值/解析值/说明），首行「曲线时标」，其后「时间点 n」；
+      余数字节给 ``⚠ 多余字节`` 行，全 FF 的点给「该时刻无记录」。
+    - ``meta``：``{"time": "2026-11-28 17:30", "points": 4, "values": ["24.3026", …]}``
+    - 形状不成立（非曲线 DI / 数据体不足 5B / 点长为 0 / 点数为 0）⇒ ``(None, None)``，
+      调用方回退既有单值解码（**不能因为识别不出就把帧显示成空**）。
+
+    注1（同文档）：数据点间隔同「负荷记录存储间隔」参数，协议不给具体值 ⇒ 只标起始时标。
+    """
+    if not is_curve_di(di_code) or not body:
+        return None, None
+    if len(body) < CURVE_TIME_BYTES or point_len <= 0:
+        return None, None
+
+    time_raw = body[:CURVE_TIME_BYTES]
+    time_text = curve_time_label(time_raw)
+    rest = body[CURVE_TIME_BYTES:]
+    points, leftover = divmod(len(rest), point_len)
+    if points <= 0:
+        return None, None
+
+    rows: List[Tuple[str, str, str, str]] = []
+    rows.append((
+        "曲线时标", time_raw.hex().upper(),
+        time_text if time_text else f"非法BCD/越界({time_raw.hex().upper()})",
+        "曲线时标 YYMMDDhhmm（线上低字节在前：分/时/日/月/年）；"
+        "数据点间隔同「负荷记录存储间隔」参数（补遗注1）"))
+
+    values: List[str] = []
+    for idx in range(points):
+        raw = rest[idx * point_len:(idx + 1) * point_len]
+        raw_hex = raw.hex().upper()
+        if all(b == 0xFF for b in raw):
+            values.append(CURVE_NO_RECORD_NOTE)
+            rows.append((
+                f"时间点 {idx + 1}", raw_hex, CURVE_NO_RECORD_NOTE,
+                f"{name}；全 FF ⇒ 该时间点负荷记录不存在（补遗注5）"))
+            continue
+        decoded = decode_value(raw, data_type, unit, name)
+        text = decoded if decoded else raw_hex
+        values.append(text)
+        rows.append((
+            f"时间点 {idx + 1}", raw_hex, text,
+            f"{name}；格式{data_type or '未定'}"
+            + (f"；单位{unit}" if unit else "")
+            + ("" if decoded else "；按格式解码失败，显示原始hex")))
+
+    if leftover:
+        cut = CURVE_TIME_BYTES + points * point_len
+        rows.append((
+            "⚠ 多余字节", rest[points * point_len:].hex().upper(), "",
+            f"数据域 {len(body)}B 不是「5 + N×{point_len}B」的整数倍"
+            f"（已按 5 + {points}×{point_len} = {cut}B 解析），"
+            f"剩余 {leftover}B 未解析 —— 请核对该 DI 的「数据长度」列与本帧实际长度"))
+
+    meta: Dict[str, Any] = {
+        "time": time_text or "",
+        "points": points,
+        "values": values,
+    }
+    return rows, meta
 
 
 def decode_err(b: bytes) -> Optional[str]:

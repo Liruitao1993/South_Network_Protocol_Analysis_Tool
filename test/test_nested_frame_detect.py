@@ -293,6 +293,127 @@ check("长度算术引用 frame_deframe（不自行实现）", "import frame_def
 check("依瓦/南网上行长度转调各自 wire 模块",
       "yw645_wire.frame_total_len" in src and "csg_uplink_wire.frame_total_len" in src)
 
+# ══════════════════════════════════════════════════════
+# D 数据项标识（批量摘要追加 645 DI / 698 OAD）
+# ══════════════════════════════════════════════════════
+section("D 数据项标识与摘要拼接")
+
+from dl_t698_45_upgrade import build_read_version, build_sa  # noqa: E402
+
+SA_698 = build_sa(0, 0, 6, bytes.fromhex("075506980033"))
+
+
+def frame_645(plain_di_hex, payload=b"\x00" * 8, ctrl=0x91, addr="123456789012"):
+    """构造 645 帧。`plain_di_hex` 给**未加 0x33**的线上字节序（DI 书写序的反向）。
+
+    例：书写序 `10030000` ⇒ 线上低字节在前 `00 00 03 10` ⇒ 传 "00000310"。
+    
+    """
+    data = bytes.fromhex(plain_di_hex) + payload
+    return bytes(DLT645FrameGenerator().build_frame(addr, ctrl, data))
+
+
+F645_DI1 = frame_645("00000310")  # DI = 10030000
+F645_DI2 = frame_645("00000410")  # DI = 10040000
+F698_OAD = build_read_version(SA_698, 0, 1, oad=bytes.fromhex("00100200"))
+
+# D1 645 → DI（书写序 8 位）；解析器 di_code 就是单一取字口径
+eq("645 识别为协议6", nfd.detect_frame_protocol(F645_DI1)[0], 6)
+eq("645 item_ids = [DI]", nfd.item_ids(F645_DI1, 6), ["10030000"])
+req645 = bytes(DLT645FrameGenerator().build_frame("123456789012", 0x11, b""))
+eq("645 请求帧（无数据域）不产出 DI", nfd.item_ids(req645, 6), [])
+
+# D2 698 → OAD
+eq("698 识别为协议8", nfd.detect_frame_protocol(F698_OAD)[0], 8)
+eq("698 item_ids = [OAD]", nfd.item_ids(F698_OAD, 8), ["00100200"])
+
+# D3 其它协议不取标识
+eq("未知协议不取标识", nfd.item_ids(F645_DI1, 0), [])
+
+
+def row(name, raw):
+    return (name, raw, "", "", 0, 0)
+
+
+# D4/D5 摘要后缀：报文内容 / 数据内容两种行名都能命中
+eq("摘要追加 DI", nfd.summary_item_ids([row("报文内容", spaced(F645_DI1))]), " | DI:10030000")
+eq("摘要追加 OAD", nfd.summary_item_ids([row("数据内容", spaced(F698_OAD))]), " | OAD:00100200")
+
+# D6 无内嵌报文 ⇒ 一个字都不加（PRD R1）
+no_nested = [
+    ("应用功能码 (AFN)", "0x02", "2", "管理任务", 0, 0),
+    ("帧序列号 (SEQ)", "0x03", "3", "", 0, 0),
+    ("报文内容", "6873 80 06 03 19 00", "22", "字节", 0, 0),
+]
+eq("无内嵌报文不加字", nfd.summary_item_ids(no_nested), "")
+eq("纯说明格不误判", nfd.summary_item_ids([row("报文内容", "22字节")]), "")
+
+# D7 多个 + 上限 3 + 去重
+four = [
+    row("报文内容", spaced(frame_645("00000310"))),
+    row("报文内容", spaced(frame_645("00000410"))),
+    row("报文内容", spaced(frame_645("00000510"))),
+    row("报文内容", spaced(frame_645("00000610"))),
+]
+eq("每个标识独立出现", nfd.summary_item_ids([row("报文内容", spaced(F645_DI1))] * 2), " | DI:10030000")
+eq("多标识逗号拼接", nfd.summary_item_ids(four[:2]), " | DI:10030000,10040000")
+check("超过 3 个给 (+N)", nfd.summary_item_ids(four) == " | DI:10030000,10040000,10050000(+1)", nfd.summary_item_ids(four))
+
+# D8 脏数据不抛异常（批量后台线程逐帧调用，抛异常会中断整批）
+weird_tables = [None, [], [("报文内容",)], [("报文内容", "zz")], [("报文内容", None)]]
+for i, tbl in enumerate(weird_tables):
+    try:
+        nfd.summary_item_ids(tbl)
+        ok = True
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        print("    ! %r -> %r" % (tbl, exc))
+    check("脏表不抛异常 #%d" % i, ok)
+
+# D9 桌面摘要包装：有内层追加、无内层逐字不变
+win = main_gui.MainWindow.__new__(main_gui.MainWindow)
+win.current_protocol = 0
+base_no_nested = main_gui.MainWindow._summary_core(win, no_nested, 0)
+check("无内层：包装层与核心层一致",
+      main_gui.MainWindow._get_summary_from_table_data(win, no_nested, 0) == base_no_nested,
+      base_no_nested)
+with_nested = no_nested + [row("报文内容", spaced(F645_DI1))]
+wrapped = main_gui.MainWindow._get_summary_from_table_data(win, with_nested, 0)
+check("有内层：摘要末尾追加 DI", wrapped.endswith(" | DI:10030000"), wrapped)
+
+# D10 桌面 ↔ Web 同源对拍（比的是**追加片段**，两端基础摘要本来就分属不同实现）
+try:
+    if os.path.join(here, "..", "reflex_web") not in sys.path:
+        sys.path.insert(0, os.path.join(here, "..", "reflex_web"))
+    from reflex_web import web_utils  # noqa: E402
+
+    for name, tbl, proto in (
+        ("无内层", no_nested, 0),
+        ("645 内层", with_nested, 0),
+        ("698 内层", [row("数据内容", spaced(F698_OAD))], 0),
+    ):
+        suffix = nfd.summary_item_ids(tbl, proto)
+        web_sum = web_utils.get_frame_summary(tbl, proto)
+        desk_sum = main_gui.MainWindow._get_summary_from_table_data(win, tbl, proto)
+        if suffix:
+            # 两端都可「基础摘要 + 片段」或「片段自身作为摘要」（基础为空时），
+            # 共同契约是：尾部是同一个标识文本
+            tail = suffix.lstrip(" |")
+            ok = web_sum.endswith(tail) and desk_sum.endswith(tail)
+        else:
+            ok = (not web_sum.endswith(" | ")) and (not desk_sum.endswith(" | "))
+        check("桌面/Web 同源追加（%s）" % name, ok,
+              "suffix=%r web=%r desk=%r" % (suffix, web_sum, desk_sum))
+except ImportError as exc:
+    check("Web 摘要同源对拍", False, "import 失败: %r" % (exc,))
+
+# D11 性能/单一来源护栏
+check("645/698 解析器带模块级缓存（不得每帧构造）",
+      "_PARSER_645 = None" in src and "_PARSER_698 = None" in src)
+check("摘要路径有异常兑底", "def summary_item_ids" in src and "except Exception" in src)
+check("数据项标识不二次解 APDU（复用解析器输出）",
+      '_collect_oads' in src and "原始值" in src)
+
 # ── 收尾 ────────────────────────────────────────────────────────────────
 # ⚠ 不调 win.deleteLater()/processEvents、不关弹窗：本机 offscreen 下 Qt 退出期
 # 析构会原生崩溃（0xC0000409，AGENTS §8 陷阱 62/73）——下面直接 os._exit 跳过析构。

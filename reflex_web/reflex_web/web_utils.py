@@ -117,7 +117,7 @@ def parse_kwargs_for(protocol_index: int, parse_level: str = "auto",
             "pb_frame_type": pb_frame_type,
         }
     if protocol_index in (10, 11):
-        kwargs = {"parse_level": parse_level, "channel": channel}
+        kwargs: dict = {"parse_level": parse_level, "channel": channel}
         if parse_level == "pb_only":
             kwargs["frame_type"] = gw_frame_type
         return kwargs
@@ -678,7 +678,12 @@ def extract_frames_for_protocol(text: str, protocol_index: int) -> list[str]:
 # ═══════════════════════════════════════════════════════════════
 
 def _find_field(table_data: list, field_keyword: str) -> tuple | None:
-    """在表格数据中查找含关键字的字段行"""
+    """在表格数据中查找含关键字的字段行
+
+    注：返回类型故意保持裸 ``tuple``。Pyright 对变长 tuple 的 ``row[2]`` 会保守判越界
+    （即使参数化成 ``tuple[object, ...]`` 也只是换一种写法继续报），属静态分析噪声，
+    本文件此处为既有状态（见 AGENTS §8 陷阱 45），不按告警改造。
+    """
     for row in table_data:
         if len(row) >= 4 and row[0] and field_keyword in str(row[0]):
             return row
@@ -1147,7 +1152,31 @@ def get_hdc10_summary(table_data: list) -> str:
 def get_frame_summary(
     table_data: list, protocol_index: int, frame_bytes: Optional[bytes] = None
 ) -> str:
-    """统一摘要提取入口。
+    """统一摘要入口：核心分派 + 内层报文数据项标识（645 DI / 698 OAD）。
+
+    追加片段由 `nested_frame_detect.summary_item_ids` 产出，**与桌面
+    `MainWindow._get_summary_from_table_data` 同源**（单一实现，不写第二份）；
+    不含内嵌报文时它返回空串 ⇒ 摘要与改动前逐字相同。
+    """
+    summary = _frame_summary_core(table_data, protocol_index, frame_bytes)
+    try:
+        from nested_frame_detect import summary_item_ids
+
+        suffix = summary_item_ids(table_data, protocol_index)
+    except Exception:  # 可选依赖/脏数据都不应让摘要报错（批量链路逐帧调用）
+        suffix = ""
+    if not suffix:
+        return summary
+    if summary in ("", "-", "空"):
+        # 基础摘要没取得东西（例：整表只有「数据内容」一格）⇒ 标识自身就是摘要
+        return suffix.strip(" |")
+    return summary + suffix
+
+
+def _frame_summary_core(
+    table_data: list, protocol_index: int, frame_bytes: Optional[bytes] = None
+) -> str:
+    """统一摘要提取核心。
 
     ``frame_bytes``（可选）：协议13（依瓦定制645）的摘要**单一来源**是解析器的
     ``YW645Parser.get_summary(frame)``，需要原始帧字节；批量链路（``parse_batch``）

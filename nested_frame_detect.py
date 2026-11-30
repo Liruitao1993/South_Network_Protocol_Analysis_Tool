@@ -43,6 +43,18 @@ MIN_BYTES = 8
 #: 单个单元格最多解析的报文长度上限（防御性：避免把一整段粘贴日志当一帧）
 MAX_BYTES = 8192
 
+#: 数据项标识位数（645 DI 书写序 / 698 OAD 四字节，均 8 位十六进制）
+ITEM_CODE_LEN = 8
+
+#: 摘要里「=解析值」的字符上限（超出裁剪成 `…`：摘要列窄，不能把行顶出去）
+LABEL_VALUE_MAX = 28
+
+#: 内层报文所在的字段名关键字（只在这些行上做识别；批量逐帧调用，不扫全表）
+ITEM_ROW_KEYWORDS = ("报文内容", "数据内容")
+
+#: 摘要里最多列出的数据项标识个数（用户选定：3 个，超出给 `(+N)`）
+ITEM_IDS_MAX = 3
+
 # HEX 片段（连续的数字/字母）—— 用于容忍各种分隔符写法
 _HEX_RUN = re.compile(r"[0-9A-Fa-f]+")
 _HEX_PREFIX = re.compile(r"(?:^|[\s,;:、/|(（])(?:0[xX])")
@@ -235,3 +247,204 @@ def detect_frame_protocol(
             return idx, why + head_note
 
     return None, "68 家族长度域与 645 / 698.45 / 南网·国网三种结构都不符，无法确定协议"
+
+
+# ══════════════════════════════════════════════════════
+# 数据项标识（批量摘要用）：645 → DI，698.45 → OAD
+# ══════════════════════════════════════════════════════
+
+# 解析器实例缓存：批量摘要逐帧调用（62999 帧级别），`DLT645Parser()` 构造会加载
+# DI 表，每帧新建会把批量拖死。模块级 lazy 单例，**不要改成每帧实例化**。
+_PARSER_645 = None
+_PARSER_698 = None
+
+
+def _parser_645():
+    """645 解析器单例（延迟导入：解析器模块带 json 表，导入本身不便宜）。"""
+    global _PARSER_645
+    if _PARSER_645 is None:
+        from dlt645_parser import DLT645Parser
+
+        _PARSER_645 = DLT645Parser()
+    return _PARSER_645
+
+
+def _parser_698():
+    """698.45 解析器单例（依赖可选包 `crcmod`，导入失败由调用方吞掉）。"""
+    global _PARSER_698
+    if _PARSER_698 is None:
+        from dl_t698_45_parser import DLT69845Parser
+
+        _PARSER_698 = DLT69845Parser()
+    return _PARSER_698
+
+
+def _is_item_code(code: str) -> bool:
+    """8 位十六进制（645 DI 书写序 / 698 OAD 四字节）。"""
+    return len(code) == ITEM_CODE_LEN and all(c in "0123456789ABCDEF" for c in code)
+
+
+def _collect_oads(obj, out: list) -> None:
+    """递归收集 698 APDU 结果里的 OAD（``OAD`` / ``OAD列表`` 键）。
+
+    只认解析器已经产出的结构（``dl_t698_45_apdu_parser._parse_oad_raw`` 的``原始值``），
+    不在这里二次解 APDU —— 那是第二份实现（AGENTS §8 陷阱 101）。
+    """
+    if isinstance(obj, dict):
+        for key, val in obj.items():
+            if str(key) in ("OAD", "OAD列表"):
+                _oad_values(val, out)
+            else:
+                _collect_oads(val, out)
+    elif isinstance(obj, (list, tuple)):
+        for val in obj:
+            _collect_oads(val, out)
+
+
+def _oad_values(node, out: list) -> None:
+    """把一个 ``OAD`` 节点（dict / list / 字符串）的原始值取出来。"""
+    if isinstance(node, dict):
+        raw = str(node.get("原始值") or "").strip().upper()
+        if _is_item_code(raw):
+            out.append(raw)
+        return
+    if isinstance(node, (list, tuple)):
+        for item in node:
+            _oad_values(item, out)
+        return
+    raw = str(node or "").strip().upper()
+    if _is_item_code(raw):
+        out.append(raw)
+
+
+def _brief(text: object, limit: int = LABEL_VALUE_MAX) -> str:
+    """压缩成一行并限长（摘要列窄，长文一律裁剪并标 ``…``）。"""
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def _parsed_value_645(res: dict) -> str:
+    """从 645 解析结果的 4 元组字段里取「解析值」（优先「数据值」行）。"""
+    for row in res.get("fields") or []:
+        try:
+            name = str(row[0])
+        except Exception:
+            continue
+        if len(row) >= 4 and ("数据值" in name or name.startswith("时间点")):
+            value = str(row[2] or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def _labels_645(data: bytes) -> list:
+    """645 内层报文的摘要标签：``DI + 数据项名 + 解析值/曲线首点信息``。
+
+    用户口径（m00589）：摘要不能只有裸 DI 号，要能看出「是什么数据项、值是多少」；
+    解析值一律取自解析器输出（``di_desc`` / ``curve`` / 4 元组字段的解析值列），
+    不在这里二次换算字节。
+    """
+    res = _parser_645().parse(bytes(data))
+    code = str(res.get("di_code") or "").strip().upper()
+    if not _is_item_code(code):
+        return []
+    name = _brief(res.get("di_desc") or "", 20)
+    curve = res.get("curve") or {}
+    points = curve.get("points")
+    points = points if isinstance(points, int) else 0
+    if points > 0:
+        head = " ".join(p for p in (code, name) if p)
+        span = f"{points}点"
+        if curve.get("time"):
+            span += f" 起{curve['time']}"
+        return [f"{head} {span}"]
+    value = _parsed_value_645(res)
+    if not name or name.startswith("未知数据标识"):
+        # 未登记的 DI：名称本身没有信息量，值是原始字节回显 ⇒ 只给 DI，不编造
+        return [code]
+    return [f"{code} {name}" + (f"={_brief(value)}" if value else "")]
+
+
+def item_ids(data: bytes, protocol_index: Optional[int]) -> list:
+    """内层报文的**数据项标识**列表（645 → DI / 698.45 → OAD）。
+
+    - 645（协议 6）：``DLT645Parser().parse()`` 的 ``di_code`` 就是书写序 8 位 DI
+      （解析器内部 ``int.from_bytes(data[0:4], "little")``，DI 线上低字节在前）。
+    - 698.45（协议 8）：递归收集 APDU 结果里的 ``OAD`` / ``OAD列表`` 原始值。
+    - 其它协议（含依瓦定制645 的 2 字节 DI）**不取**（PRD 明确不在范围）。
+    - 任何异常 / 可选依赖缺失（``crcmod``）⇒ 返回空列表，绝不让摘要抛异常。
+    """
+    if not data:
+        return []
+    try:
+        if protocol_index == 6:
+            res = _parser_645().parse(bytes(data))
+            code = str(res.get("di_code") or "").strip().upper()
+            return [code] if _is_item_code(code) else []
+        if protocol_index == 8:
+            found: list = []
+            _collect_oads(_parser_698().parse(bytes(data)), found)
+            return found
+    except Exception:
+        return []
+    return []
+
+
+def item_labels(data: bytes, protocol_index: Optional[int]) -> list:
+    """摘要用的数据项标签（645 带名称与解析值，698 仍只用 OAD）。"""
+    if not data:
+        return []
+    try:
+        if protocol_index == 6:
+            return _labels_645(data)
+    except Exception:
+        pass
+    return item_ids(data, protocol_index)
+
+
+def _cap(ids: list, kind: str) -> str:
+    """``<kind>:a,b,c(+N)`` —— 最多 :data:`ITEM_IDS_MAX` 个，超出给计数。"""
+    head = ids[:ITEM_IDS_MAX]
+    extra = len(ids) - len(head)
+    text = ",".join(head)
+    return "%s:%s(+%d)" % (kind, text, extra) if extra else "%s:%s" % (kind, text)
+
+
+def summary_item_ids(table_data, default_index: Optional[int] = None) -> str:
+    """从解析表提取内层报文的数据项标识，供**批量摘要末尾**追加。
+
+    返回空串 = 这帧不含内嵌 645/698 报文（调用方一个字都不加，PRD R1）；
+    否则返回 ``" | DI:06100300"`` / ``" | OAD:00100200"`` 这类可直接拼接的片段。
+
+    只在字段名含「报文内容 / 数据内容」的单元格上做识别（批量逐帧调用，
+    不扫全表做 HEX 解析）；识别不到（含南网/国网这种同形不确定）不加标识。
+    """
+    if not table_data:
+        return ""
+    try:
+        di_ids: list = []
+        oad_ids: list = []
+        for row in table_data:
+            if not row:
+                continue
+            name = str(row[0]) if row[0] is not None else ""
+            if not any(k in name for k in ITEM_ROW_KEYWORDS):
+                continue
+            if len(row) < 2:
+                continue
+            data = hex_cell_to_bytes(row[1])
+            if not data:
+                continue
+            idx, _note = detect_frame_protocol(data, default_index)
+            for code in item_labels(data, idx):
+                buckets = di_ids if idx == 6 else oad_ids
+                if code not in buckets:
+                    buckets.append(code)
+        parts = []
+        if di_ids:
+            parts.append(_cap(di_ids, "DI"))
+        if oad_ids:
+            parts.append(_cap(oad_ids, "OAD"))
+        return " | " + " | ".join(parts) if parts else ""
+    except Exception:
+        return ""

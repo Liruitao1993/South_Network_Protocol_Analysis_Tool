@@ -17,7 +17,6 @@ from typing import Any
 from PySide6.QtCore import (
     QModelIndex,
     QObject,
-    QPoint,
     QRect,
     QSize,
     Qt,
@@ -48,7 +47,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLayout,
     QLineEdit,
     QMainWindow,
     QMenu,
@@ -56,8 +54,6 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QSizePolicy,
-    QSpacerItem,
     QSpinBox,
     QSplitter,
     QStackedWidget,
@@ -127,7 +123,7 @@ from theme_settings import ThemeManager, ThemeSettingsDialog
 #: 目前只有 698.45（协议8）实现了 parse_to_table(..., verify=False)。
 TOLERANT_PARSE_PROTOCOLS = {8}
 
-APP_VERSION = "1.26.33"
+APP_VERSION = "1.26.35"
 BUILD_DATE = "2026-11-30"  # 编译日期，每次打包前更新
 
 # 作者 GitHub 仓库地址 —— 「关于」对话框 Star 按钮的**唯一来源**。
@@ -169,6 +165,46 @@ _WINDOW_STATE_TABLES = (
 )
 
 CHANGELOG = [
+    (
+        "1.26.35",
+        "2026-11-30",
+        [
+            "**645 一个数据项多个值：曲线/记录按字节数与格式宽度分点**（现场报障「负荷曲线只有一个值么？」："
+            "DI `06100300` 的 12 字节被当成 1 个值，只显示 `1725.901695`，其实应当是 4 个时刻的点）",
+            "**新增 `dlt645_csg21_decode.py`（纯逻辑零 Qt）**：`decode_body` 判据顺序 = ① `fields` 能恰好吃完 ⇒ 逐字段；"
+            "② 先用首组宽度、剩余按同格式续切（`XX.XXXX` 3B/点、`XXXXXX.XXXX` 5B/点，并给「解析点数」行）；"
+            "③ 仍不成立才整体单值 + ⚠；**不再静默只取第一个值**。另支持 `×n+` 循环、`BB/BS/BCD/BCD_YYMMDDhhmmss`、`(NN)` 枚举",
+            "**新增南网 21 数据项表 `dlt645_csg21_di.py`：2950 条 / 148 族**（《南网21智能电能表通信协议》附录 A），"
+            "补全协议6 原先「未知数据标识」的曲线、记录、冻结、费率、谐波等；"
+            "生成物只由 `tools/gen_dlt645_csg21_di.py`（pdfplumber 单元格扬取）产出，**不要手改**",
+            "**接线**：`dlt645_parser.py` 的 DI 名称查询顺序 = 标准表 → 光伏/无线扩展 → 南网21 → LME；"
+            "`merge_csg21_di_map()` 并入且**不覆盖既有键**（解析器与 DI 查询页同一函数）",
+            "**现场帧自证**：`68 74 80 60 03 19 00 68 91 15 … 61 16` ⇒ DI `06100300` 格式 `XX.XXXX` → "
+            "时标 `2026-11-25 17:30` + **4 个点** `1.2430 / 1.5457 / 1.6956 / 1.7259 kW`",
+            "测试：新增 `test/test_dlt645_csg21.py`（表结构不变量 / 费率族 / 时间序号与 DI0 一致 / lookup / "
+            "merge 不覆盖 / 记录类解码 / 重复切点 / 现场曲线帧 4 点 / GUI 转表）",
+        ],
+    ),
+    (
+        "1.26.34",
+        "2026-11-30",
+        [
+            "**批量摘要补内层报文数据项标识**（现场诉求：南网/国网帧的「报文内容」里裹着 645/698 报文，"
+            "摘要里看不出它抄的是哪个数据项）",
+            "**645 → `DI:<8 位书写序>`、698.45 → `OAD:<4 字节>`**：追加在摘要末尾，例 "
+            "`Di:上报任务数据 | AFN:上报信息 | SEQ:8 | DI:06100300`；不含内嵌报文 ⇒ **一个字都不加**"
+            "（既有摘要逐字不变）",
+            "**单一来源** `nested_frame_detect.summary_item_ids`（纯逻辑）：桌面 "
+            "`_get_summary_from_table_data` 与 Web `web_utils.get_frame_summary` 调同一个函数（两端对拍）；"
+            "取字口径复用解析器输出（`DLT645Parser().parse()['di_code']` / APDU 的 `OAD` 原始值），"
+            "**不写第二份**解帧/算字节",
+            "**多标识**：逗号拼接、去重、最多 3 个，超出给 `(+N)`（用户口径）",
+            "**批量性能**：解析器实例模块级 lazy 缓存（`DLT645Parser` 构造会加载 DI 表，每帧新建会把 6 万帧的批量拖死）；"
+            "只在字段名含「报文内容 / 数据内容」的行上做识别，全链路异常吞掉退化为「不加标识」",
+            "测试：`test_nested_frame_detect.py` 52 → **78 项**（标识提取矩阵 / 摘要拼接 / 上限与去重 / "
+            "脏数据不抛异常 / 桌面 ↔ Web 同源 / 缓存与单一来源源码护栏）",
+        ],
+    ),
     (
         "1.26.33",
         "2026-11-30",
@@ -4875,7 +4911,6 @@ class MainWindow(QMainWindow):
         header_h = table.horizontalHeader().height()
         total_row_h = sum(table.rowHeight(i) for i in range(table.rowCount()))
         full_h = header_h + total_row_h + 10
-        full_w = table.viewport().width() + 2  # 略宽于可视区
 
         try:
             # 临时调整表格尺寸以显示全部行
@@ -7225,10 +7260,7 @@ class MainWindow(QMainWindow):
             PROTOCOL_TYPES,
             SECURITY_MODES,
             TX_TYPES,
-            HDC10Parser,
         )
-
-        parser = HDC10Parser()
 
         search_layout = QHBoxLayout()
         search_label = QLabel("搜索：")
@@ -9965,7 +9997,6 @@ class MainWindow(QMainWindow):
 
     def _update_status_style(self):
         """状态栏更新提示样式：绿色加粗醒目显示（暗色主题用亮绿）。"""
-        from theme_settings import is_dark
 
         color = "#4ade80" if self._is_dark_theme() else "#0a8f2e"
         return f"color: {color}; font-weight: bold; font-size: {self._font_size + 1}pt; padding: 0 6px;"
@@ -11507,7 +11538,7 @@ class MainWindow(QMainWindow):
         )
         btn_full = box.addButton("PLC2 监控帧", QMessageBox.AcceptRole)
         btn_biz = box.addButton("PLC2 业务帧", QMessageBox.AcceptRole)
-        btn_raw = box.addButton("原始 TCP 负载", QMessageBox.AcceptRole)
+        btn_raw = box.addButton("原始 TCP 负载", QMessageBox.AcceptRole)  # noqa: F841
         box.addButton(QMessageBox.Cancel)
         box.exec()
         clicked = box.clickedButton()
@@ -12174,6 +12205,32 @@ class MainWindow(QMainWindow):
     def _get_summary_from_table_data(
         self, table_data: list, protocol_index: int = None
     ) -> str:
+        """摘要**统一入口**：核心分派 + 内层报文数据项标识（645 DI / 698 OAD）。
+
+        追加片段由 `nested_frame_detect.summary_item_ids` 产出，**桌面与 Web 同源**
+        （`reflex_web.web_utils.get_frame_summary` 调同一个函数）。不含内嵌报文时
+        它返回空串 ⇒ 摘要与改动前**逐字相同**（既有摘要断言全部保持）。
+        """
+        # 测试 Host 可能只绑定了本方法（未绑定拆出的核心，甚至传 None 当 self）
+        # ⇒ 缺 _summary_core 时直接以同形参数调用类上的实现（protocol_index 显式给出时
+        #    核心不读 self，这正是既有测试能复用本方法的前提）。
+        core = getattr(self, "_summary_core", None)
+        if core is None:
+            summary = MainWindow._summary_core(self, table_data, protocol_index)
+        else:
+            summary = core(table_data, protocol_index)
+        proto = self.current_protocol if protocol_index is None else protocol_index
+        suffix = nested_frame_detect.summary_item_ids(table_data, proto)
+        if not suffix:
+            return summary
+        if summary in ("", "-", "空"):
+            # 基础摘要没取得东西（例：整表只有「数据内容」一格）⇒ 标识自身就是摘要
+            return suffix.strip(" |")
+        return summary + suffix
+
+    def _summary_core(
+        self, table_data: list, protocol_index: int = None
+    ) -> str:
         """从表格数据中提取摘要信息，取重要的前几个字段拼接。
 
         `protocol_index` 供后台线程传入参数快照（None = 主窗口当前协议）；
@@ -12548,7 +12605,6 @@ class MainWindow(QMainWindow):
         if "定界符类型" in fields:
             delim_item = fields["定界符类型"]
             delim_desc = delim_item[3]  # "SOF帧" / "信标帧" / "选择确认帧(SACK)"
-            delim_val = delim_item[2]
             prefix = msdu_type_prefix if msdu_type_prefix else "网络层"
             summary_parts = [f"{prefix} | {delim_desc}"]
             # 信标帧：额外显示信标类型（发现/代理/中央）
@@ -13822,7 +13878,6 @@ class MainWindow(QMainWindow):
             return
 
         # 高效回填：用 QTextCursor 全选替换，减少重绘
-        doc = self.batch_input.document()
         self.batch_input.setUpdatesEnabled(False)
         cursor = self.batch_input.textCursor()
         cursor.beginEditBlock()

@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/frontend/quality-guidelines.md", "reason": "offline 测试与回归门禁要求"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "禁止重复实现长度/校验判据（单一来源）"}

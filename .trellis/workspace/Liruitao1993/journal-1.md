@@ -1685,3 +1685,119 @@ filter_batch_summaries 纯函数 + BATCH_STATUS_FILTERS；State 搜索词/状态
 ### Status
 
 [OK] **Completed**
+
+## Session 53: 档案页查询从节点信息翻页取全 + 收发机公共参数折叠窗口
+
+**Date**: 2026-11-13
+**Task**: 11-03-archive-node-info-paging（+ 收发机控制页小改动，未单独建任务）
+**Branch**: `main`
+
+### Summary
+
+① 档案管理「查询从节点信息」只显示 20/30 个：原来只发一帧 10H F2（起始1/数量50），模块单帧上限 20。
+改为按响应里的「从节点总数量/本次应答数量」翻页取全（1/20 → 21/10），跨页按地址去重、
+本次无新节点即停（防死循环）、单页 5s 超时保留已收、切协议/初始化/掉线都停翻页；
+节点 2 字节信息（D7~D4 信号品质 / D3~D0 中继级别 / D10~D8 相位 / D13~D11 协议）落到
+「电表协议 / 相位 / 其他信息」并写进档案数据。新增 test_gdw_archive_query.py 53 项。
+② 协议9「收发机控制」页公共参数区改为 CollapsibleSection（默认收起），标题栏给
+「发射机 COMx·已开｜接收机 COMx·关」摘要，折叠状态随配置落盘（DEFAULT_SETTINGS 新增 sections）。
+test_splc_transceiver.py 新增段 [10]。
+
+release_check --with-gui 全绿；两批共 11 条变异反证全部变红。版本 1.26.28 / 2026-11-13
+（顺手把早前悬空的 1.26.20 CHANGELOG 条目并到 1.26.28 并置顶）。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| — | 未提交（工作区有其它会话在途改动；base_branch=main ⇒ 归档需先切功能分支） |
+
+### Status
+
+[OK] **Completed**（代码与测试已通过门禁，待提交/归档）
+
+## Session 54: 批量详情双击嵌套报文 → 自动识别协议并弹该协议详细解析
+
+**Date**: 2026-11-30
+**Task**: 11-30-batch-detail-nested-frame-parse
+**Branch**: `main`
+
+### Summary
+
+现场诉求：批量解析右侧「选中帧详细解析」里，南网 `E8020201` 的「报文内容」格裹着一段
+645 报文（`68 73 80 06 03 19 00 68 11 0A …`），只能看到一串 HEX，要像单帧页那样双击展开。
+
+作法：新增 `nested_frame_detect.py`（纯逻辑零 Qt，单一来源）：
+`hex_cell_to_bytes`（容忍分隔符/0x/全角，拒 <8 字节与奇数位——`22字节`、`0xE8…`、`68003A`
+这类说明格必须返回 None）+ `detect_frame_protocol`（按报文结构**自证**：645 双 68H+L+12、
+依瓦12bit、698 `L+2`、南网上行 `L+8`、HDLC 7E、Wrapper 8+L；长度算术一律转调
+`frame_deframe` / `yw645_wire` / `csg_uplink_wire`，不写第二份）。南网/国网同形（校验器互判
+0 fail）⇒ 只有 `D5=1` 且 AFN 命中才判南网，其余回当前界面协议并写明「同形需确认」，不冒充识别。
+`main_gui` 只加两处接线：详情表 `cellDoubleClicked` → `_on_batch_detail_cell_double_clicked`，
+→ 复用 `_parse_and_show_dialog(data, index, detect_note=…)`（弹窗自带协议下拉，识别错可手动换）；
+弹窗顶部多一行「自动识别：<依据>」，默认空 ⇒ 既有单帧/剪贴板/串口路径逐字不变。
+
+顺带修两处**既有**门禁假红：① `test_wakeup_fe_prefix.py` 前导单一来源白名单补
+`nested_frame_detect.py`（复用 `wakeup_prefix_len` 而非另写扫描）；② `test_web_download_url.py`
+把资产体积写死 `100.62 MB`，而 1.26.32 的 version.json 已是 103.09 MB（**每次发版都会红**）
+⇒ 改为按 `exe_size_bytes` 推导。
+
+### 验证
+
+- `test/test_nested_frame_detect.py` 52 项（已进 `release_check.py:GUI_TESTS`）：HEX 矩阵 /
+  7 类识别与依据文案 / 语料库真实帧 / 坏 L 容错 / offscreen 真弹窗字段行 / 源码顺序护栏。
+- 变异反证：删 `_detect_698` 分支 ⇒ 5 项变红，还原 52/52。
+- `release_check.py` 全量：**PASS=151 FAIL=0 WARN=0**；`--sync-iss` 把两个 .iss 抬到 1.26.33。
+- offscreen 陷阱：测试里**不能** `dlg.accept()` / `win.deleteLater()`（本机 0xC0000409）⇒
+  断言完 `dlg.hide()` + `flush()` + `os._exit(...)`。
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `8921f7e` | feat(1.26.33): 批量详情双击嵌套报文自动识别协议并弹详细解析 |
+
+### Status
+
+[OK] **Completed**（已提交；版本 1.26.33 / 2026-11-30）
+
+---
+
+## 1.26.34 + 1.26.35 — 批量摘要 DI 标识 / 645 曲线多点 / 南网21 数据项全量
+
+### 目的
+
+现场两条反馈：① 批量摘要里看不出「报文内容」裹的是哪个数据项；
+② 「负荷曲线只有一个值么？」—— DI `06100300` 的 12 字节被当成 1 个值。
+
+### 做了什么
+
+- **1.26.34 摘要数据项标识**：`nested_frame_detect.summary_item_ids` 单一来源，
+  645 → `DI:<8 位书写序>`、698 → `OAD:<4 字节>`，桌面与 Web 同函数对拍。
+- **1.26.35 曲线/记录分点**：新增 `dlt645_csg21_decode.decode_body`，判据顺序
+  = fields 恰好吃完 → 首组宽度续切（`XX.XXXX` 3B/点、`XXXXXX.XXXX` 5B/点）→ 单值 + ⚠。
+- **1.26.35 南网21 数据项表**：`tools/gen_dlt645_csg21_di.py`（pdfplumber 单元格抽取
+  附录 A）→ `dlt645_csg21_di.py`（**2950 条 / 148 族**），补全曲线、记录、冻结、费率、谐波。
+
+### 踩到的坑
+
+1. **`item21 or csg21_lookup(...)` 把标准 DI 也拖进南网21 解码**：`00010000` 的值变成
+   `'123456.78 KWh'`，`test_dlt645_lme` / `test_dlt645_pv_ext` 双双变红。
+   修法：只在标准表**没有**该 DI 时才挂 `di_csg21`。
+2. **文抽法四版全错**：一行列多个 DI / 多行多值块 / `×n+` 成员枚举都会走形，
+   最终只能 pdfplumber 按单元格取，并用「列 DI 组合最多的那批行」+ `…` 行坐标回退。
+3. **费率位不是位图**：`00`=总、`01`=费率1…`3F`=费率63、`FF`=数据块。
+4. **已知缺口**：`004FFF01` 文档该行未给「数据块」名称，整组不入库（宁缺勿猜）。
+
+### 验证
+
+- 新增 `test/test_dlt645_csg21.py`：现场曲线帧 → 时标 `2026-11-25 17:30` + **4 点**
+  （1.2430 / 1.5457 / 1.6956 / 1.7259 kW）。
+- 协议6 全量 11 份测试 **全部 rc=0**（csg21 / frame_gen / tolerant_parse / lme / pv_ext /
+  pv_wireless / sim / status_word_bits / net_info_ext / table_offsets / testbench）。
+- `release_check.py --sync-iss --skip-tests`：**PASS=13 FAIL=0 WARN=0**，两个 .iss 抬到 1.26.35。
+
+### Status
+
+[OK] **Completed**（版本 1.26.35 / 2026-11-30，已提交）
+

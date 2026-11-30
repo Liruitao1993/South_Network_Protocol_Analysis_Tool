@@ -1,14 +1,22 @@
 import json
 import os
-from typing import Tuple
+from typing import Any, Dict, List, Tuple, Union, cast
+
+# 645 解析结果的字段行有两种形状（既有事实，不是笔误）：
+#   3 元组 = （名称 / 原始值 / 说明）
+#   4 元组 = （名称 / 原始值 / 解析值 / 说明）—— GUI 直接取第 3 项当「解析值」列
+# （protocol_registry.DLT645GuiParser 按 len(item) 分支处理）
+FieldRow = Union[Tuple[str, str, str], Tuple[str, str, str, str]]
 
 from lme_info_entry_parser import parse_lme_dlt645, DI_STA_VERSION_SINGLE, DI_DUAL_ENTRY
 from dlt645_data_codec import (
-    FUNC_NAMES, decode_value, decode_err,
+    FUNC_NAMES, decode_value, decode_err, decode_curve,
     split_write_request, split_change_password, split_clear_command,
 )
 from dlt645_pv_ext import merge_pv_di_map, is_pv_di, parse_pv_di
 from dlt645_net_info_ext import merge_net_info_di_map, is_net_info_di, parse_net_info
+from dlt645_csg21_di import merge_csg21_di_map, csg21_lookup
+from dlt645_csg21_decode import decode_body as decode_csg21_body
 from dlt645_pv_wireless import (
     merge_wireless_di_map, is_wireless_di, parse_wireless_di,
     control_extra, err_bits_text,
@@ -35,15 +43,21 @@ class DLT645Parser:
         try:
             with open(json_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-                return merge_net_info_di_map(
+                merged = merge_net_info_di_map(
                     merge_wireless_di_map(merge_pv_di_map(data.get('di_map', {}))))
+                # 南网21 智能电能表通信协议数据项（dlt645_csg21_di，生成物）：
+                # 只补既有表没有的 DI，绝不覆盖标准条目（冲突数由 merge 返回，忽略但保留可查）
+                merged, _csg21_conflicts = merge_csg21_di_map(merged)
+                return merged
         except Exception as e:
             print(f"加载 DLT645 DI 映射表失败: {e}")
             # 返回基本 DI 映射作为后备
-            return merge_net_info_di_map(merge_wireless_di_map(merge_pv_di_map({
-                "00010000": {"name": "当前正向有功总电能", "unit": "kWh", "data_type": "XXXXXX.XX", "length": 4},
-                "00020000": {"name": "当前反向有功总电能", "unit": "kWh", "data_type": "XXXXXX.XX", "length": 4},
-            })))
+            fallback, _csg21_conflicts = merge_csg21_di_map(
+                merge_net_info_di_map(merge_wireless_di_map(merge_pv_di_map({
+                    "00010000": {"name": "当前正向有功总电能", "unit": "kWh", "data_type": "XXXXXX.XX", "length": 4},
+                    "00020000": {"name": "当前反向有功总电能", "unit": "kWh", "data_type": "XXXXXX.XX", "length": 4},
+                }))))
+            return fallback
 
     @staticmethod
     def check_structure(data: bytes) -> Tuple[bool, str]:
@@ -102,7 +116,7 @@ class DLT645Parser:
         # `raw_hex` 保留用户原始输入（含 FE）便于追溯。单一来源 = wakeup_prefix。
         _original = data
         data, wakeup_len = strip_wakeup_prefix(data)
-        result = {
+        result: Dict[str, Any] = {
             'valid': False,
             'protocol': 'DLT645-2007',
             'raw_hex': _original.hex().upper(),
@@ -121,7 +135,8 @@ class DLT645Parser:
             'structure_error': '',
             # 前导 FE 唤醒字节数（DL/T645-2007 §5.3.1；0 = 无前导）
             'wakeup_len': wakeup_len,
-            'fields': []
+            # rows 同时出现 3 元组与 4 元组（见 FieldRow 注释），列表类型必须能容纳两种形状
+            'fields': cast(List[FieldRow], [])
         }
 
         # 加载 DI 映射表
@@ -142,11 +157,11 @@ class DLT645Parser:
             result['error'] = (f"{struct_err}，无法定位完整字段"
                                "（DL/T645-2007 最短帧：68H + 地址(6B) + 68H + 控制码"
                                " + 数据长度 + CS + 16H = 12 字节）")
-            result['fields'] = [
+            result['fields'] = cast(List[FieldRow], [
                 ('❌ 帧长度不足', f"{len(_original)} 字节",
                  'DL/T645-2007 最短帧：68H + 地址(6B) + 68H + 控制码 + 数据长度 + CS + 16H = 12 字节'),
                 ('原始数据', _original.hex().upper(), f"{len(_original)} 字节"),
-            ]
+            ])
             return result
 
         result['address'] = data[1:7][::-1].hex().upper()
@@ -191,14 +206,34 @@ class DLT645Parser:
             result['di_code'] = di_code_str
             # 从 JSON 加载的 DI_MAP 使用字符串键
             di_info = DI_MAP.get(di_code_str)
+            # 南网21 条目（单值/记录类）：**仅当标准表没有该 DI** 时用于补齐名称与字段结构。
+            # 注意：不要在这里 "or csg21_lookup(...)" 兜底 —— 那会让标准表命中的 DI
+            # （如 00010000 正向有功总电能）也走南网21 通用解码，值变成带单位的格式，
+            # 绕过 dlt645_data_codec.decode_value（已踩过：lme / pv_ext 回归变红）。
+            item21 = csg21_lookup(di_code_str) if not di_info else None
+            result['di_csg21'] = item21
             if di_info:
                 result['di_desc'] = di_info['name']
                 result['di_unit'] = di_info.get('unit', '')
                 result['di_data_type'] = di_info.get('data_type', '')
+                result['di_data_len'] = int(di_info.get('length', 0) or 0)
+            elif item21:
+                fields21 = item21.get('fields') or []
+                result['di_desc'] = item21.get('name') or '未知数据标识'
+                result['di_unit'] = item21.get('unit', '') or (fields21[0].get('unit', '') if fields21 else '')
+                result['di_data_type'] = item21.get('data_type', '') or (fields21[0].get('data_type', '') if fields21 else '')
+                # 表里的 length 可能是字符串/脏值：这里在主解析路径上，
+                # 不允许因它抛 ValueError 把整帧解析打崩（宁可回 0 让下游报长度不符）。
+                try:
+                    result['di_data_len'] = (sum(int(f.get('length') or 0) for f in fields21)
+                                            if fields21 else int(item21.get('length', 0) or 0))
+                except (TypeError, ValueError):
+                    result['di_data_len'] = 0
             else:
                 result['di_desc'] = "未知数据标识"
                 result['di_unit'] = ""
                 result['di_data_type'] = ""
+                result['di_data_len'] = 0
 
         ctrl = result['control']
         ctrl_desc = []
@@ -285,13 +320,13 @@ class DLT645Parser:
             except Exception as e:
                 pv_rows = [('  └ ⚠ 光伏扩展协议解析异常', str(e), '已回退显示原始数据')]
 
-        result['fields'] = [
+        result['fields'] = cast(List[FieldRow], [
             ('帧起始符 1', '68H', '起始符'),
             ('从站地址', result['address'], '表地址，BCD编码，低位在前'),
             ('帧起始符 2', '68H', '起始符'),
             ('控制码', f"{ctrl:02X}H", result['control_desc']),
             ('数据长度', f"{result['data_length']} 字节", '数据域字节数'),
-        ]
+        ])
 
         if result.get('data_length_mismatch'):
             actual_data_len_display = len(data) - 12
@@ -400,17 +435,32 @@ class DLT645Parser:
                     result['fields'].append(('数据内容(原始)', body.hex().upper(),
                                              '减33H后原始数据（备查）'))
             elif (ctrl & 0x80) and func_code in (0x11, 0x12) and body:
-                # 读数据应答：按DI的data_type解码数值
-                decoded = decode_value(body, result.get('di_data_type', ''),
-                                       result.get('di_unit', ''),
-                                       result.get('di_desc', ''))
-                fmt_desc = result.get('di_data_type', '')
-                result['fields'].append((
-                    '数据值', body.hex().upper(),
-                    decoded if decoded else body.hex().upper(),
-                    f"{result['di_desc']}；格式{fmt_desc or '未定'}"
-                    + (f"；单位{result['di_unit']}" if result.get('di_unit') else '')
-                    + ('' if decoded else '；按格式解码失败，显示原始hex')))
+                # 负荷曲线（0610xx）：上行数据域 = 时标(5B) + 时间点1..n 值
+                # （国网第4号补遗 附件二 2.2）—— 点数由字节数推算，不能当单值解
+                curve_rows, curve_meta = decode_curve(
+                    result.get('di_code', ''), body,
+                    result.get('di_data_type', ''), result.get('di_unit', ''),
+                    result.get('di_desc', ''), result.get('di_data_len', 0))
+                if curve_rows:
+                    result['curve'] = curve_meta
+                    result['fields'].extend(curve_rows)
+                else:
+                    # 南网21 数据项（单值可多点、记录类逐字段）—— 命中即走通用解码
+                    csg_rows = decode_csg21_body(body, result.get('di_csg21')) if result.get('di_csg21') else []
+                    if csg_rows:
+                        result['fields'].extend(csg_rows)
+                    else:
+                        # 读数据应答：按DI的data_type解码数值
+                        decoded = decode_value(body, result.get('di_data_type', ''),
+                                               result.get('di_unit', ''),
+                                               result.get('di_desc', ''))
+                        fmt_desc = result.get('di_data_type', '')
+                        result['fields'].append((
+                            '数据值', body.hex().upper(),
+                            decoded if decoded else body.hex().upper(),
+                            f"{result['di_desc']}；格式{fmt_desc or '未定'}"
+                            + (f"；单位{result['di_unit']}" if result.get('di_unit') else '')
+                            + ('' if decoded else '；按格式解码失败，显示原始hex')))
             elif not (ctrl & 0x80) and func_code == 0x14:
                 # 写数据请求：DI + 密码4B + 操作者代码4B + 写入数据
                 wr_rows = split_write_request(result['data'])
