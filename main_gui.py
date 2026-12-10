@@ -123,8 +123,8 @@ from theme_settings import ThemeManager, ThemeSettingsDialog
 #: 目前只有 698.45（协议8）实现了 parse_to_table(..., verify=False)。
 TOLERANT_PARSE_PROTOCOLS = {8}
 
-APP_VERSION = "1.26.35"
-BUILD_DATE = "2026-11-30"  # 编译日期，每次打包前更新
+APP_VERSION = "1.26.37"
+BUILD_DATE = "2026-12-10"  # 编译日期，每次打包前更新
 
 # 作者 GitHub 仓库地址 —— 「关于」对话框 Star 按钮的**唯一来源**。
 # 改地址只改这一处（按钮文案/提示/跳转都读它，不要在别处再写死一份）。
@@ -165,6 +165,89 @@ _WINDOW_STATE_TABLES = (
 )
 
 CHANGELOG = [
+    (
+        "1.26.37",
+        "2026-12-10",
+        [
+            "**协议10（国网新一代）同步协议11 的应用层分派口径（D1~D5）**：两条现场缺陷修复 + 三项口径归一",
+            "① **带安全机制的报文ID 名字与解析全丢**（实测 `0x2004` = 完整性保护的校时，旧实现显示"
+            "「未知(0x2004)」且业务数据只给「4字节 未解析」，9 个字段丢成 6 个）：现按**低 12 位业务功能码**"
+            "（`msg_id & 0x0FFF`）查表与分派，`0x0004` / `0x2004` / `0x3004` 得到同一业务解析（新增"
+            "「业务报文ID」行显示分派键，「报文ID」原始值仍保留完整 16 位以便追溯安全位）",
+            "② **表外业务ID 只给「未解析」、没有依据**：现输出「未识别的业务数据(0x347)」+「未在本规范"
+            "报文ID表中定义」，不再让现场分不清「解析器缺陷还是规范没定义」；有名字但未命中已实现分支则给"
+            "「⚠ 未按业务格式解析（端口 0xNN 未命中已实现分支）」，与「⚠ 格式未定义」两种措辞分开"
+            "（协议10 的 `MSG_ID_NO_FORMAT_DEFINED` 实测为空集 —— 28 个有名字业务全部有解析实现，"
+            "**不照抄协议11 的 {0x0A0,0x0A4}**，那是协议11 的规范事实）",
+            "③ **安全模式非 0 无提示**：报文ID `D[15:12]≠0` 时插「⚠ 安全保护」行（说明数据域受保护、按明文"
+            "解析的字段可能无效），**仍保留后续解析**（不在安全报文上直接空白）；该行已在桌面 / Web / "
+            "`batch_core` 三处 `_GW_APP_META_FIELDS` 黑名单内，不挤占批量摘要的关键字段位",
+            "④ **MSDU 类型判据单一来源**：新增模块常量 `APP_MSDU_TYPES={48,128}`（表10 标准头 / 表13 单跳头）"
+            "与 `IPV4_MSDU_TYPES={49,129}`，替换 `_parse_mac_and_msdu` / `_parse_pb_by_frame_type` 内"
+            "4 处硬编码比较；IPv4 分支文案归一为「IPv4 报文（暂不展开载荷）」（与协议11 同口径）",
+            "⑤ **`app` 级别收口为 `_parse_app_only`**（与协议11 同结构三段）：通用头命中 → 从偏移0解析；"
+            "完整 MPDU → 剥离 FC 后走管理消息/PB+MAC；两者都不命中 → 仍按应用层解释但**标注「⚠ 推测解析」**"
+            "（陷阱23：宁可解释也不空白）；`len<4` 给可读失败行。`data[3]==0` 判据必须与「不像 FC」合取"
+            "（FC 的 byte3 是网络标识高字节、取0 概率约 1/256，单看会把合法 MPDU 错位解析）",
+            "顺带零行为变更：`_looks_like_fc` 从 `parse_to_table` 内联提取为模块函数（单一来源），"
+            "`_parse_mgmt_if_direct` 的 Optional 返回值补 None 守卫，`_parse_pb_by_frame_type` 的 "
+            "`frame_type` 标注为 `Optional[int]`，安全机制名表提升为模块常量 `SECURITY_MODES`",
+            "测试：新增 `test/test_gw10_app_dispatch.py`（**45 项**：常量单一来源 / 源码无硬编码守卫 / "
+            "三组报文ID 等价 / 表外ID 依据 / 安全提示行且解析不中断 / 「报文ID」语义保持（批量摘要依赖）/ "
+            "app 级别三段与 FC 守卫 / MSDU 类型分派 / 编译守卫），登记 `release_check.py:CORE_TESTS`；"
+            "**变异反证 4 条全部变红**（分派改回完整 msg_id 3 红 / 去掉 FC 守卫 3 红 / 移除安全提示行 3 红 / "
+            "`APP_MSDU_TYPES` 丢 128 2 红），还原后逐字节一致",
+            "影响面：只改 `gw_new_gen_parser.py`（协议10 专用）；协议9/11 与批量摘要逐字符不变"
+            "（`test_gw_new_gen` 44 / `test_gw_ext_cmd` 48 / `test_gw_app_summary_detail` 44 / "
+            "`test_gw_parse_levels` / `test_gw_monitor_summary` 18 / 语料库 3 / fuzz 4 全绿）",
+        ],
+    ),
+    (
+        "1.26.36",
+        "2026-12-04",
+        [
+            "**批量详情表双击内层报文：认不出也照样弹窗**（现场报障「不能识别双击后的报文就不弹窗」，"
+            "用户口径：识别不出来就交给人来选，不能不弹）",
+            "`_on_batch_detail_cell_double_clicked` 在 `detect_frame_protocol` 返回 `None` 时"
+            "不再只写状态栏，而是以当前协议为初始值弹出详细解析，弹窗顶部注明「自动识别失败：<依据>；"
+            "已按当前协议解析，可在弹窗内切换协议」",
+            "只有单元格本身不是报文 HEX（`hex_cell_to_bytes` 返回 `None`，如 `22字节` / `68003A` 这类摘录）"
+            "才不弹窗；超长 / 结构不符的帧同样弹窗交付人工判断",
+            "**长报文按行偏移从原始帧切片再解析**（现场报障：单元格为节约显示空间把长报文截成 `...`，"
+            "双击拿到的是半截帧，解析必然失败）：详情表每行把 `(帧下标, byte_start, byte_end)` 存进"
+            "单元格 `UserRole`，双击优先按该范围从 `_input`（完整原始帧）切片；范围只给到起点/被截断时，"
+            "再由新增 `nested_frame_detect.frame_at()` 按报文自身长度域（`frame_deframe` / `yw645_wire` / "
+            "`csg_uplink_wire`，单一来源）从偏移处切出完整一帧，并在起点附近 8 字节内定位帧头（容忍透传业务码/前导）",
+            "**批量摘要同样不再被截断帧卡住**：`summary_item_ids` 新增 `frame_bytes` 参数，与详情共用 "
+            "`nested_frame_detect.cell_frame_bytes`（桌面 `_get_summary_from_table_data` 与 Web "
+            "`get_frame_summary` 同源；`parse_one_frame` 把原始帧一并传给摘要回调，旧两参回调仍兼容）",
+            "**南网21 数据项表全量派生展开：2950 → 9735 条 / 152 族**（用户口径：提供的南网645协议要 100% 支持、"
+            "不能只显示「未知数据标识」）。生成器 `tools/gen_dlt645_csg21_di.py` 新增四条派生规则："
+            "① 首/末名称 + DI 十六进制值推出的**数值序号模板**（谐波 `01…29` ↔ 1次…41次、事件 `02…64` ↔ 上2次…上100次、"
+            "「本日」= 第 0 天）；② **`ZZ` 事件族**按基准行逐字段展开「上N次」；③ **「(同上)」记录族**复制基准记录的 "
+            "`fields`（数据格式列留空时不能只剩标题）；④ **省略行 `…`** 在「起点行…终点行」之间按序号补齐（定时冻结 "
+            "`05001101 … 0500113C` 等）；另有跨页续行前缀继承（`04000A09` / `04091202` / `06100D04`）。"
+            "DI 区间上限 64 → 255（`02 … 64` 有 99 个值，旧上限把整族拒收）；要求名称可自证才生成，否则留在 pending",
+            "**统一口径**：`cell_frame_bytes` 成为「单元格/行 → 完整内层报文」的唯一实现（双击与摘要共用）；"
+            "`frame_at` 的长度规则全部转调 `frame_deframe` / `yw645_wire` / `csg_uplink_wire`，不写第二份",
+            "**按钮颜色可自定义（主题与字体设置页新增「按钮颜色」分组）**：主按钮 / 次按钮（`btnKind=\"secondary\"`）"
+            "各 4 色——背景、悬停、按下、文字；点色块用取色器选择，修改立即预览。颜色**按主题分别保存**"
+            "（`config.json` 的 `ui.button_colors = {主题id: {8 个键}}`，干净值只认 `#RRGGBB`，坏值静默丢弃），"
+            "切换主题即显示该主题自己的颜色；「恢复本主题默认颜色」只清当前主题，整体「恢复默认」清空全部。"
+            "实现：`theme_settings.button_qss_for_theme(theme_id, overrides)` 在统一按钮 QSS 上注入覆盖，"
+            "`ThemeManager.apply(..., button_colors=)` 按**所选主题**取色（深色渲染不串用），"
+            "`load_button_colors` / `to_config(..., button_colors=)` 负责读写",
+            "**标签页（Tab）颜色同样可调**：新增「标签页颜色」分组 —— 选中 / 未选中 / 悬停 各「文字 + 背景」6 色，"
+            "按主题分别存 `ui.tab_colors`；`tab_qss_for_theme()` 仅在自定义过时追加 `QTabBar::tab` / `:selected` / "
+            "`:hover:!selected` 三条规则（未自定义 ⇒ **空串，既有主题样式逐字不变**），"
+            "修改立即预览、可「恢复本主题默认颜色」（实测选中页签像素 = 自定义色 #ff8800）",
+            "测试：`test/test_nested_frame_detect.py` 的「未识别」用例改为断言「返回 True + 弹窗 + 提示含自动识别失败」，"
+            "并新增「截断单元格按偏移切出完整帧」「偏移落在报文前时附近定位帧头」「摘要按原始帧取全帧」等组；"
+            "`test/test_dlt645_csg21.py` 新增派生展开 G 组（谐波 / ZZ 事件 / 同上记录字段 / 省略行 / 续行继承 / "
+            "C相电能 / 日统计 / 端到端中文名）；`test/test_theme_settings.py` 新增「按钮颜色 + 标签页颜色」段"
+            "（默认键齐全 / 非法值过滤 / 覆盖 QSS / 配置读写 / 对话框色块 / 按主题隔离 / 取消还原），135 项全过",
+        ],
+    ),
     (
         "1.26.35",
         "2026-11-30",
@@ -216,7 +299,7 @@ CHANGELOG = [
             "「结构相符」弱判据并写明原因）/ 698.45（`L + 2` + HCS/FCS 试算）/ 依瓦定制645（`yw645_wire.frame_total_len`）/ "
             "南网上行（`csg_uplink_wire.frame_total_len`）/ HDLC 7E / DLMS Wrapper / 南网·国网（同形必须标「不确定」）",
             "**识别依据可见**：解析弹窗顶部新增 `detect_note` 行（`自动识别：DL/T645-2007：双 68H 长度自证`），"
-            "让现场判定自动识别对不对；识别不出时不弹窗、状态栏给出原因",
+            "让现场判定自动识别对不对；识别不出时同样弹窗（按当前协议解析），由用户在弹窗内手动选择协议",
             "**只对含报文的单元格生效**：`nested_frame_detect.hex_cell_to_bytes` 过滤 ``22字节`` / ``0x…`` 摘录 / "
             "``68003A`` 这类短串，避免双击说明格弹出垃圾解析；6 位以下连 HEX 都不算",
             "**复用现有解析器**：双击只调 `MainWindow._parse_and_show_dialog(data, index, detect_note=…)`，"
@@ -3831,6 +3914,10 @@ class MainWindow(QMainWindow):
             ThemeManager.load_from_config(self._app_config)
         )
         self._glass_settings = ThemeManager.load_glass_config(self._app_config)
+        # 按钮颜色（{主题id: 8 个颜色键}）：主题设置对话框里修改，按主题分别记忆
+        self._button_colors = ThemeManager.load_button_colors(self._app_config)
+        # 标签页颜色（{主题id: 6 个颜色键}）：同上
+        self._tab_colors = ThemeManager.load_tab_colors(self._app_config)
         # 外观模式（浅色 / 深色 / 跟随系统）：与主题正交，右上角太阳/月亮图标切换
         self._appearance_mode = ThemeManager.load_mode(self._app_config)
         self._system_dark = ThemeManager.detect_system_dark()
@@ -5530,7 +5617,9 @@ class MainWindow(QMainWindow):
         )
         self.batch_detail_table.setToolTip(
             "双击含报文 HEX 的单元格 → 自动识别内层协议（645 / 698.45 等）并弹出详细解析；\n"
-            "识别依据写在弹窗顶部，识别不符可在弹窗内切换协议"
+            "识别依据写在弹窗顶部，识别不符可在弹窗内切换协议；\n"
+            "自动识别失败时同样弹窗，可在弹窗内手动选择协议；\n"
+            "原始值被省略号截断的长报文，会自动按行偏移从原始帧取全帧再解析"
         )
 
         # 全屏：弹窗展示详情表（关闭即恢复）
@@ -6218,6 +6307,8 @@ class MainWindow(QMainWindow):
                     app, self._theme_id, self._font_family, self._font_size,
                     glass=self._glass_settings,
                     mode=self._appearance_mode,
+                    button_colors=getattr(self, "_button_colors", None),
+                    tab_colors=getattr(self, "_tab_colors", None),
                 )
             except Exception as e:  # noqa: BLE001 - 切主题失败不能带崩主程序
                 print(f"[外观] 应用失败: {e}")
@@ -12203,13 +12294,16 @@ class MainWindow(QMainWindow):
         return _resolve
 
     def _get_summary_from_table_data(
-        self, table_data: list, protocol_index: int = None
+        self, table_data: list, protocol_index: int = None, frame_bytes: bytes = None
     ) -> str:
         """摘要**统一入口**：核心分派 + 内层报文数据项标识（645 DI / 698 OAD）。
 
         追加片段由 `nested_frame_detect.summary_item_ids` 产出，**桌面与 Web 同源**
         （`reflex_web.web_utils.get_frame_summary` 调同一个函数）。不含内嵌报文时
         它返回空串 ⇒ 摘要与改动前**逐字相同**（既有摘要断言全部保持）。
+
+        `frame_bytes`（可选，原始完整帧）：长报文的「原始值」单元格会被省略号截断，
+        传入后按行偏移取全帧再识别数据项（与详情双击同源），否则截断帧取不出 DI/OAD。
         """
         # 测试 Host 可能只绑定了本方法（未绑定拆出的核心，甚至传 None 当 self）
         # ⇒ 缺 _summary_core 时直接以同形参数调用类上的实现（protocol_index 显式给出时
@@ -12220,7 +12314,9 @@ class MainWindow(QMainWindow):
         else:
             summary = core(table_data, protocol_index)
         proto = self.current_protocol if protocol_index is None else protocol_index
-        suffix = nested_frame_detect.summary_item_ids(table_data, proto)
+        suffix = nested_frame_detect.summary_item_ids(
+            table_data, proto, frame_bytes=frame_bytes
+        )
         if not suffix:
             return summary
         if summary in ("", "-", "空"):
@@ -14855,26 +14951,58 @@ class MainWindow(QMainWindow):
         self.batch_input.setTextCursor(cursor)
         self.batch_input.ensureCursorVisible()  # QTextEdit 滚动到光标行可见
 
+    def _detail_cell_frame_bytes(self, item) -> bytes | None:
+        """双击单元格取「完整内层报文」字节（长报文按行偏移从原始帧切片）。
+
+        解析器为节约显示空间会把长报文的原始值截断成 `...`（HDLC 数据块、协议9
+        可变区域、PLC RF 透传内容等），直接解析单元格文本只能拿到半截帧。
+        单元格在 `_populate_batch_detail` 里带上了 `(帧下标, byte_start, byte_end)`，
+        这里按它从 `batch_results[帧下标]["_input"]`（提取后的完整帧 hex）切出该字段，
+        再交给协议解析器。切片不可用（无偏移 / 越界）时才回退单元格文本。
+        """
+        meta = item.data(Qt.UserRole)
+        frame = None
+        start = end = None
+        if isinstance(meta, (tuple, list)) and len(meta) == 3:
+            idx, start, end = meta
+            try:
+                raw = str(self.batch_results[int(idx)].get("_input", "") or "")
+                clean = "".join(c for c in raw if c in "0123456789abcdefABCDEF")
+                if clean and len(clean) % 2 == 0:
+                    frame = bytes.fromhex(clean)
+            except Exception:  # noqa: BLE001 —— 原始帧不可用时按单元格文本处理
+                frame = None
+        # 取字节口径与批量摘要同源（nested_frame_detect.cell_frame_bytes）
+        return nested_frame_detect.cell_frame_bytes(
+            item.text(),
+            frame=frame,
+            start=start,
+            end=end,
+            default_index=self.current_protocol,
+        )
+
     def _on_batch_detail_cell_double_clicked(self, row: int, col: int) -> bool:
         """详情表双击含报文 HEX 的单元格 → 自动识别内层协议并弹出详细解析。
 
         识别与解析全部复用既有实现（`nested_frame_detect` 判长度、协议解析器出字段）：
         不要在这里拼字节偏移或另算校验。返回是否弹出了对话框（供测试断言）。
+
+        字节优先按该行偏移从原始帧切片（长报文原始值被省略号截断时，单元格文本
+        并不完整）；识别失败（`index is None`）时同样弹窗、按当前协议解析，由用户
+        在弹窗内手动切换协议；只有单元格不是报文 HEX（且切不出有效帧）才不弹窗。
         """
         item = self.batch_detail_table.item(row, col)
         if item is None:
             return False
-        data = nested_frame_detect.hex_cell_to_bytes(item.text())
+        data = self._detail_cell_frame_bytes(item)
         if data is None:
             return False
         index, note = nested_frame_detect.detect_frame_protocol(
             data, default_index=self.current_protocol
         )
         if index is None:
-            status_bar = getattr(self, "statusBar", None)
-            if callable(status_bar):
-                status_bar().showMessage("未识别内层报文协议：" + note, 6000)
-            return False
+            # 认不出也照样弹窗：交给用户在弹窗里手动选协议，不要静默只提示状态栏
+            note = "自动识别失败：%s；已按当前协议解析，可在弹窗内切换协议" % note
         self._parse_and_show_dialog(bytes(data), index, detect_note=note)
         return True
 
@@ -14935,10 +15063,22 @@ class MainWindow(QMainWindow):
             field_item = QTableWidgetItem(display_name)
             if is_child:
                 field_item.setForeground(QColor("#555555"))
+            raw_item = QTableWidgetItem(raw_val)
+            parsed_item = QTableWidgetItem(parsed_val)
+            comment_item = QTableWidgetItem(comment)
+            # 行偏移（byte_start, byte_end，闭区间）随单元格保存：长报文原始值会被
+            # 省略号截断，双击时要用它从原始帧切片（见 _on_batch_detail_cell_double_clicked）
+            row_meta = None
+            if len(item) > 5 and isinstance(item[4], int) and isinstance(item[5], int):
+                row_meta = (index, item[4], item[5])
+            cells = (field_item, raw_item, parsed_item, comment_item)
+            if row_meta is not None:
+                for cell in cells:
+                    cell.setData(Qt.UserRole, row_meta)
             self.batch_detail_table.setItem(r, 0, field_item)
-            self.batch_detail_table.setItem(r, 1, QTableWidgetItem(raw_val))
-            self.batch_detail_table.setItem(r, 2, QTableWidgetItem(parsed_val))
-            self.batch_detail_table.setItem(r, 3, QTableWidgetItem(comment))
+            self.batch_detail_table.setItem(r, 1, raw_item)
+            self.batch_detail_table.setItem(r, 2, parsed_item)
+            self.batch_detail_table.setItem(r, 3, comment_item)
 
     def _do_count_frames(self):
         """实时统计输入中的**真实帧数**（防抖调用）。
@@ -15685,6 +15825,8 @@ class MainWindow(QMainWindow):
             self._font_size,
             glass=getattr(self, "_glass_settings", None),
             mode=getattr(self, "_appearance_mode", None),
+            button_colors=getattr(self, "_button_colors", None),
+            tab_colors=getattr(self, "_tab_colors", None),
         )
 
         # 更新 LLM 预处理配置
@@ -16006,10 +16148,14 @@ class MainWindow(QMainWindow):
             glass=self._glass_settings,
             parent=self,
             mode=getattr(self, "_appearance_mode", "light"),
+            button_colors=getattr(self, "_button_colors", None),
+            tab_colors=getattr(self, "_tab_colors", None),
         )
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._theme_id, self._font_family, self._font_size = dialog.get_settings()
             self._glass_settings = dialog.get_glass_settings()
+            self._button_colors = dialog.get_button_colors()
+            self._tab_colors = dialog.get_tab_colors()
             self._save_app_config()
             # 应用系统集成设置（自启 / 热键 / 关闭行为）
             sys_settings = dialog.get_system_settings()

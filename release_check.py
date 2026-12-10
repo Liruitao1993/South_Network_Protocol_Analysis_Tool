@@ -22,8 +22,8 @@ from pathlib import Path
 
 # GBK 控制台容错：报告里的测试输出可能含 ✓/★ 等非 GBK 字符，避免 print 崩溃
 try:
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
 except Exception:
     pass
 
@@ -86,6 +86,7 @@ CORE_TESTS = [
     "test/test_gw_new_gen.py",
     "test/test_gw_monitor_summary.py",
     "test/test_gw_app_summary_detail.py",
+    "test/test_gw10_app_dispatch.py",
     "test/test_gw_batch_parse.py",
     "test/test_gdw_fujian.py",
     "test/test_hdc10.py",

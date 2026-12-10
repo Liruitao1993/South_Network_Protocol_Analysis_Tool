@@ -734,18 +734,40 @@ class HDC10Parser:
         return score >= _FC_BLANK_FCCS_MIN_SCORE
 
     def _detect_mac_header(self, data: bytes) -> bool:
-        """检测是否为MAC帧起始（裸MAC 或 PBH+MAC）"""
+        """检测是否为MAC帧起始（裸MAC 或 PBH+MAC）
+
+        单跳MAC（版本=1）必须**自洽**才认：表11 字节0 保留位(bit4-7)为 0、
+        消息类型(byte1)∈{0,128,129}（表12）、MSDU 长度能装进剩余帧长
+        （4B 头 + MSDU + 4B ICV）。只看低 4 位版本会把应用层端口 0x11
+        （低4位恰为 1、byte1=报文ID 低字节）误判成单跳MAC，批量强制
+        auto 时整批广播校时帧（11 04 00 00…）全错位——实测症状为
+        「消息类型=4(保留)/MSDU长度=0/ICV 校验错误」。
+        """
         if len(data) < 4:
             return False
         ver = data[0] & 0x0F
-        if ver in (0, 1):
-            return len(data) >= 16 if ver == 0 else True
+        if ver == 0:
+            return len(data) >= 16
+        if ver == 1:
+            return self._looks_like_singlehop_mac(data)
         # PBH 前缀(表37: bit7=帧结束,bit6=帧起始): 起始PB 后跟 MAC头
         if (data[0] >> 6) & 0x03:  # sof/eof 至少一个置位
             inner = data[1:]
-            if len(inner) >= 16 and (inner[0] & 0x0F) in (0, 1):
+            if len(inner) >= 16 and (inner[0] & 0x0F) == 0:
                 return True
+            if len(inner) >= 8 and (inner[0] & 0x0F) == 1:
+                return self._looks_like_singlehop_mac(inner)
         return False
+
+    @staticmethod
+    def _looks_like_singlehop_mac(data: bytes) -> bool:
+        """单跳MAC头（表11/表12）自洽判据，与 detect_hdc_frame_kind 同口径。"""
+        if len(data) < 8 or (data[0] >> 4) & 0x0F:
+            return False
+        if data[1] not in SINGLEHOP_MSG_TYPES:
+            return False
+        msdu_len = (data[2] << 3) | (data[3] & 0x07)
+        return 4 + msdu_len + 4 <= len(data)
 
     def _parse_fc(self, data: bytes, offset: int) -> List[Tuple]:
         """解析 16 字节 FC 帧控制"""

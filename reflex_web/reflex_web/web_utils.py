@@ -1162,7 +1162,9 @@ def get_frame_summary(
     try:
         from nested_frame_detect import summary_item_ids
 
-        suffix = summary_item_ids(table_data, protocol_index)
+        suffix = summary_item_ids(
+            table_data, protocol_index, frame_bytes=frame_bytes
+        )
     except Exception:  # 可选依赖/脏数据都不应让摘要报错（批量链路逐帧调用）
         suffix = ""
     if not suffix:

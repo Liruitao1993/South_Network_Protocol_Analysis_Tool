@@ -26,6 +26,39 @@ from gw_new_gen_cmd_payloads import parse_command_payload
 from gw_new_gen_mme_parser import parse_management_message, parse_singlehop_msdu
 
 
+# ── 应用层判定常量（单一来源，勿在各分支再写硬编码比较）───────────────
+# 表10（标准 MAC 头）MSDU 类型 48=应用层 / 49=IPv4；
+# 表13（单跳 MAC 头）128=应用层 / 129=IPv4。协议9/10/11 语义一致。
+APP_MSDU_TYPES = frozenset({48, 128})
+IPV4_MSDU_TYPES = frozenset({49, 129})
+
+# 报文ID D[15:12] = 信道安全机制（0=明文 … 3=全面保护）
+SECURITY_MODES = {
+    0: "明文传输",
+    1: "数据机密性保护",
+    2: "数据完整性保护",
+    3: "数据全面保护",
+}
+
+# 「规范有报文ID命名、但未给出字段格式」的业务 ID 集合。
+# 协议10 实测为空集：MSG_IDS 的 28 个键与 gw_new_gen_cmd_payloads 的
+# _COMMAND_PARSERS 28 个键完全一致（每个有名字的业务都有字段解析实现）。
+# 禁止照抄协议11 的 {0x0A0, 0x0A4} —— 那是第4-3部分（协议11）的规范事实。
+MSG_ID_NO_FORMAT_DEFINED: frozenset = frozenset()
+
+
+def _looks_like_fc(data: bytes) -> bool:
+    """输入是否像一段 MPDU 的帧控制(FC)头。
+
+    FC 特征：字节0 bit0~2 = 定界符类型(0~3)、bit3 = 接入指示 = 1。
+    仅用于 app 级别的入口判据（协议11 `_parse_app_only` 同一条口径）：
+    `data[3] == 0`（报文控制字默认值）必须与「不像 FC」合取，否则 FC 的
+    byte3（网络标识高字节，取 0 概率约 1/256）会让合法完整 MPDU 被错位
+    当作应用层解析。
+    """
+    return len(data) >= 16 and (data[0] & 0x07) <= 0x03 and ((data[0] >> 3) & 0x01) == 1
+
+
 class GWNewGenParser:
     """国网新一代双模通信互联互通协议解析器"""
 
@@ -171,48 +204,17 @@ class GWNewGenParser:
         # 表项（实测 `11 00` → 0x0011 Bitloading训练请求），整帧被当管理消息解析，
         # 应用层/MAC 帧头/协议版本判定行全部消失（test_gw_new_gen「假阳性拒绝」）。
         from gw_new_gen_mme_parser import MMETYPE_NAMES
-        _looks_like_fc = (
-            len(data) >= 16
-            and (data[0] & 0x07) <= 0x03       # 定界符类型 = 0~3
-            and ((data[0] >> 3) & 0x01) == 1   # 接入指示 = 1
-        )
+        _is_fc = _looks_like_fc(data)
         if (len(data) >= 4
                 and (data[0] | (data[1] << 8)) in MMETYPE_NAMES
                 and data[2] == 0 and data[3] == 0   # 表42 保留字段必须为 0
-                and not _looks_like_fc):
-            return self._parse_mgmt_if_direct(data, 0)
+                and not _is_fc):
+            rows = self._parse_mgmt_if_direct(data, 0)
+            return rows if rows is not None else []
 
-        # ── 应用层模式：输入即为应用层报文 ──
+        # ── 应用层模式：输入即为应用层报文（逻辑收口在 `_parse_app_only`）──
         if parse_level == "app":
-            # 如果首字节是有效端口号，直接从偏移0解析
-            known_ports = set(self.PORT_NAMES.keys())
-            if len(data) >= 1 and data[0] in known_ports:
-                direction = 0  # 默认下行
-                # 对抄表报文(0x0001/0x0002/0x0003): 选项字 bit0=方向位(0=下行,1=上行)
-                if len(data) >= 8 and data[0] in (0x11, 0x12, 0x13):
-                    _msg_id_val = data[1] | (data[2] << 8)
-                    if _msg_id_val in (0x0001, 0x0002, 0x0003):
-                        direction = data[7] & 0x01
-                return self._parse_application_layer(data, 0, direction)
-            # 若输入以MPDU FC帧头开头(可能带管理消息), 剥离FC后检测管理消息
-            stripped, fc_off = self._strip_fc_prefix_if_present(data, [])
-            if fc_off > 0:
-                mm_result = self._parse_mgmt_if_direct(stripped, fc_off)
-                if mm_result is not None:
-                    return mm_result
-                # 剥离FC后可能是PB+MAC或应用层, 交给后续逻辑
-                data = stripped
-            # 否则使用智能扫描定位应用层起始位置
-            app_result = self._parse_msdu_from_frame(data, 0, std_version)
-            if app_result:
-                return app_result
-            # 回退：强制从偏移0解析
-            direction = 0
-            if len(data) >= 8 and data[0] in (0x11, 0x12, 0x13):
-                _msg_id_val = data[1] | (data[2] << 8)
-                if _msg_id_val in (0x0001, 0x0002, 0x0003):
-                    direction = data[7] & 0x01
-            return self._parse_application_layer(data, 0, direction)
+            return self._parse_app_only(data, std_version)
 
         # ── 仅MAC帧模式：输入即 MAC 帧（不含 PBH），从字节 0 直接解析 ──
         # 契约（AGENTS §8 陷阱19 / 协议9 同口径）：不自动剥 PBH。
@@ -240,7 +242,8 @@ class GWNewGenParser:
             result = []
             # 帧类型名称
             dt_names = {0: "信标帧", 1: "SOF帧", 2: "ACK帧(SACK)", 3: "NET帧"}
-            dt_name = dt_names.get(frame_type, f"未知({frame_type})")
+            _ft = frame_type if frame_type is not None else -1
+            dt_name = dt_names.get(_ft, f"未知({frame_type})")
             result.append(("解析模式", "", f"仅PB - {dt_name}", f"帧类型={frame_type}", None, None, False))
             # 输入即PB数据, 直接从offset 0解析（用户已自行剥离FC）
             pb_result = self._parse_pb_by_frame_type(data, 0, frame_type, std_version)
@@ -859,11 +862,11 @@ class GWNewGenParser:
         version = data[mac_offset] & 0x0F
         if version == 1:
             msdu_type = data[mac_offset + 1]
-            is_app = (msdu_type == 128)
+            is_app = msdu_type in APP_MSDU_TYPES
             msdu_len = data[mac_offset + 2] | ((data[mac_offset + 3] & 0x07) << 8)
         else:
             msdu_type = data[mac_offset + 7]
-            is_app = (msdu_type == 48)
+            is_app = msdu_type in APP_MSDU_TYPES
             msdu_len = data[mac_offset + 8] | ((data[mac_offset + 9] & 0x07) << 8)
 
         msdu_start = mac_offset + mac_len
@@ -906,7 +909,8 @@ class GWNewGenParser:
                     ))
             else:
                 msdu_data = data[msdu_start:msdu_end]
-                type_name = "IP报文" if msdu_type == 49 else f"MSDU类型{msdu_type}"
+                type_name = ("IPv4 报文（暂不展开载荷）"
+                             if msdu_type in IPV4_MSDU_TYPES else f"MSDU类型{msdu_type}")
                 result.append((
                     "  MSDU数据",
                     " ".join(f"{x:02X}" for x in msdu_data),
@@ -1165,7 +1169,7 @@ class GWNewGenParser:
             base_len += 12  # 源+目的MAC各6字节
         return base_len
 
-    def _parse_pb_by_frame_type(self, data: bytes, offset: int, frame_type: int, std_version: int = 1) -> List[Tuple]:
+    def _parse_pb_by_frame_type(self, data: bytes, offset: int, frame_type: Optional[int], std_version: int = 1) -> List[Tuple]:
         """根据帧类型解析物理块(PB)
 
         Args:
@@ -1183,7 +1187,8 @@ class GWNewGenParser:
 
         # 帧类型名称
         type_names = {0: "信标帧(Beacon)", 1: "SOF帧", 2: "ACK帧(SACK)", 3: "NET帧"}
-        type_name = type_names.get(frame_type, f"未知({frame_type})")
+        _ft = frame_type if frame_type is not None else -1
+        type_name = type_names.get(_ft, f"未知({frame_type})")
 
         result.append(("物理块(PB)", "", f"{type_name}", f"帧类型={frame_type}",
                         start, len(data), False))
@@ -1246,11 +1251,11 @@ class GWNewGenParser:
             version = data[mac_offset] & 0x0F
             if version == 1:
                 msdu_type = data[mac_offset + 1]
-                is_app = (msdu_type == 128)
+                is_app = msdu_type in APP_MSDU_TYPES
                 msdu_len = data[mac_offset + 2] | ((data[mac_offset + 3] & 0x07) << 8)
             else:
                 msdu_type = data[mac_offset + 7]
-                is_app = (msdu_type == 48)
+                is_app = msdu_type in APP_MSDU_TYPES
                 msdu_len = data[mac_offset + 8] | ((data[mac_offset + 9] & 0x07) << 8)
 
             msdu_start = mac_offset + mac_len
@@ -1286,7 +1291,7 @@ class GWNewGenParser:
                                         msdu_start, msdu_end, True))
                 else:
                     msdu_data = data[msdu_start:msdu_end]
-                    type_name = "IP报文" if msdu_type == 49 else f"MSDU类型{msdu_type}"
+                    type_name = "IPv4 报文（暂不展开载荷）" if msdu_type in IPV4_MSDU_TYPES else f"MSDU类型{msdu_type}"
                     result.append(("  MSDU数据", " ".join(f"{x:02X}" for x in msdu_data),
                                     f"{len(msdu_data)}字节", type_name,
                                     msdu_start, msdu_end, True))
@@ -1359,6 +1364,64 @@ class GWNewGenParser:
 
         return result
 
+    @staticmethod
+    def _guess_app_direction(data: bytes) -> int:
+        """猜测应用层方向：抄表类报文（0001H/0002H/0003H）选项字 bit0 = 方向位。
+
+        其余报默认下行（0）；具体报文ID 的自动识别在 `_parse_application_layer` 内。
+        """
+        if len(data) >= 8 and data[0] in (0x11, 0x12, 0x13):
+            mid = data[1] | (data[2] << 8)
+            if mid in (0x0001, 0x0002, 0x0003):
+                return data[7] & 0x01
+        return 0
+
+    def _parse_app_only(self, data: bytes, std_version: int = 1) -> List[Tuple]:
+        """解析级别 app：输入即为应用层报文。
+
+        与协议11 `hdc10_parser._parse_app_only` 同结构的三段口径：
+          ① 通用头判据命中（或报文控制字=0 且不像 FC）→ 从偏移0 解析应用层；
+          ② 输入其实是完整 MPDU → 剥离 FC 后走管理消息 / PB+MAC 路径；
+          ③ 智能扫描失败 → 仍按应用层解释，但必须标「⚠ 推测解析」（陷阱23）。
+        """
+        result: List[Tuple] = []
+        if len(data) < 4:
+            result.append((
+                "❌ 解析失败", "", "",
+                "应用层报文至少需要 4 字节（报文端口号1 + 报文ID2 + 报文控制字1）",
+                None, None, False,
+            ))
+            return result
+
+        # ① 通用头判据：首字节是已知端口号，或报文控制字=0 且不像 FC 头。
+        #    `not _looks_like_fc(data)` 不可删：FC 的 byte3 是网络标识高字节、
+        #    取 0 概率约 1/256，只看「控制字=0」会把合法完整 MPDU 错位解析。
+        if data[0] in self.PORT_NAMES or (data[3] == 0 and not _looks_like_fc(data)):
+            return self._parse_application_layer(
+                data, 0, self._guess_app_direction(data))
+
+        # ② 输入以 MPDU FC 帧头开头（可能带管理消息）：剥离 FC 后检测
+        stripped, fc_off = self._strip_fc_prefix_if_present(data, [])
+        if fc_off > 0:
+            mm_result = self._parse_mgmt_if_direct(stripped, fc_off)
+            if mm_result is not None:
+                return mm_result
+            # 剥离FC后可能是PB+MAC或应用层，交给智能扫描
+            data = stripped
+        app_result = self._parse_msdu_from_frame(data, 0, std_version)
+        if app_result:
+            return app_result
+
+        # ③ 兜底：仍按应用层解释（陷阱23：宁可解释也不空白），但必须标注为推测
+        result.append((
+            "解析模式", "", "应用层报文（⚠ 推测解析）",
+            "输入未命中端口号/完整MPDU判据，已按应用层从偏移0强制解析，字段可能错位",
+            None, None, False,
+        ))
+        result.extend(self._parse_application_layer(
+            data, 0, self._guess_app_direction(data)))
+        return result
+
     def _parse_application_layer(self, data: bytes, offset: int, direction: int = 0) -> List[Tuple]:
         """解析应用层报文
 
@@ -1381,17 +1444,15 @@ class GWNewGenParser:
         offset += 1
 
         # 字节1-2: 报文ID 16bit (小端序)
+        #   D[15:12] = 安全机制（信道安全，不参与业务识别）
+        #   D[11:0]  = 业务功能码 → **名称查表与业务分派都用它**
+        # 旧实现用完整 16 位查表/分派，带安全位的报文（如 0x2004 =
+        # 「完整性保护的校时」）会被判为「未知(0x2004)」且业务数据不解析。
         msg_id = data[offset] | (data[offset + 1] << 8)
-        msg_name = self.MSG_IDS.get(msg_id, f"未知(0x{msg_id:04X})")
-        # 报文ID高4位表示安全机制
+        biz_id = msg_id & 0x0FFF
+        msg_name = self.MSG_IDS.get(biz_id, f"未知(0x{biz_id:03X})")
         security = (msg_id >> 12) & 0x0F
-        security_names = {
-            0: "明文传输",
-            1: "数据机密性保护",
-            2: "数据完整性保护",
-            3: "数据全面保护",
-        }
-        sec_name = security_names.get(security, f"保留({security})")
+        sec_name = SECURITY_MODES.get(security, f"保留({security})")
         offset += 2
 
         # 字节3: 报文控制字
@@ -1417,27 +1478,46 @@ class GWNewGenParser:
         result.append(("  安全机制", f"D[15:12]={security:04b}", sec_name,
                         "0=明文 1=机密性 2=完整性 3=全面保护",
                         app_start + 1, app_start + 3, True))
+        if security != 0:
+            # 受保护的数据域按明文解出来的字段即使“看起来正常”也可能无效，
+            # 必须显式提示；但仍保留后续解析（不在安全报文上直接空白）。
+            result.append(("  ⚠ 安全保护", f"安全机制={security}", "数据受保护",
+                            "报文ID D[15:12]≠0：数据域受保护，按明文解析的字段可能无效",
+                            app_start + 1, app_start + 3, True))
+        result.append(("  业务报文ID", f"0x{biz_id:03X}", "业务功能低12位",
+                        "报文ID D[11:0]（剥离安全位后的分派键）",
+                        app_start + 1, app_start + 3, True))
         result.append(("  报文控制字", f"0x{control:02X}", str(control), "默认设置为0",
                         app_start + 3, app_start + 4, True))
 
-        # 业务数据 - 使用 cmd_payloads 深度解析
+        # 业务数据 - 使用 cmd_payloads 深度解析（按业务功能码分派）
         if offset < len(data):
             payload = data[offset:]
-            # 调用 cmd_payloads 解析器
             payload_result = parse_command_payload(
-                payload, msg_id, direction, port, offset
+                payload, biz_id, direction, port, offset
             )
             if payload_result:
                 # 转换为 (field, raw, parsed, desc, start, end, is_child) 格式
                 for name, raw, parsed, desc, start, end in payload_result:
                     result.append((f"  {name}", raw, parsed, desc, start, end, True))
+            elif biz_id in MSG_ID_NO_FORMAT_DEFINED:
+                # 规范只给了报文ID 命名、未给字段格式（协议10 当前为空集）
+                result.append(("  业务数据", payload.hex().upper(), f"{len(payload)}字节",
+                               f"{msg_name}：⚠ 格式未定义（规范未给出该业务的字段格式）",
+                               offset, len(data), True))
+            elif biz_id in self.MSG_IDS:
+                # 有名字⇒本实现有解析器；未命中只可能是端口/方向组合未覆盖
+                result.append(("  业务数据", payload.hex().upper(), f"{len(payload)}字节",
+                               f"{msg_name}：⚠ 未按业务格式解析（端口 0x{port:02X} 未命中已实现分支）",
+                               offset, len(data), True))
             else:
-                # 未知报文ID，输出原始数据
+                # 表外业务ID：给出依据，不冒充解析
                 payload_hex = " ".join(f"{b:02X}" for b in payload[:32])
                 if len(payload) > 32:
                     payload_hex += " ..."
-                result.append(("  业务数据(未解析)", payload_hex, f"{len(payload)}字节",
-                               f"报文ID=0x{msg_id:04X} 暂不支持深度解析",
+                result.append((f"  未识别的业务数据(0x{biz_id:03X})", payload_hex,
+                               f"{len(payload)}字节",
+                               "未在本规范报文ID表中定义，按原始数据展示",
                                offset, len(data), True))
 
         return result
@@ -1452,7 +1532,8 @@ class GWNewGenParser:
         # 协议版本号(6bit) + 报文头长度(6bit) + 标志位(4bit)
         b0 = payload[0]
         version = b0 & 0x3F
-        header_len = ((b0 >> 6) & 0x03) | ((payload[1] & 0x0F) << 2) if len(payload) > 1 else 0
+        # 报文头长度(6bit) = b0 D[7:6] + b1 D[3:0] << 2，仅作字段位宽参考；
+        # 本表不单独输出该行（数据长度已覆盖报文头内的可用长度语义）。
         result.append(("    协议版本号", f"{version}", str(version), "取值固定1",
                         pos, pos + 1, True))
 

@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/frontend/quality-guidelines.md", "reason": "解析器改动的质量门禁与测试登记约定"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "单一来源原则：常量/判据不得多处硬编码"}

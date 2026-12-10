@@ -149,7 +149,8 @@ def parse_one_frame(
         index: 帧序号（仅用于 ``log_fn`` 的前 5 帧日志）
         protocol_index: 协议索引快照
         parser: 解析器实例（调用方自建，见模块 docstring 的线程安全说明）
-        summary_fn: ``(table_data, protocol_index) -> str``
+        summary_fn: ``(table_data, protocol_index[, frame_bytes=...]) -> str``
+            （兼容旧的两参回调；第三参供内层报文数据项按偏移取全帧）
         type_name_fn: ``(table_data, status, protocol_index) -> str``
         ed_parse_fn: ``(frame_bytes) -> (wrapper, rows, business, offset)``
             （协议9 ED 监控包装头解析，widget-free 闭包）
@@ -258,7 +259,16 @@ def parse_one_frame(
             table_data = parser.parse_to_table(frame_bytes)
 
             # 从表格数据生成摘要
-            summary = summary_fn(table_data, protocol_index)
+            # frame_bytes 供「内层报文数据项标识」按行偏移取全帧（长报文原始值
+            # 被省略号截断时只靠单元格文本取不出 DI/OAD）；旧的两参回调仍兼容
+            try:
+                summary = summary_fn(
+                    table_data, protocol_index, frame_bytes=frame_bytes
+                )
+            except TypeError as _exc:
+                if "frame_bytes" not in str(_exc):
+                    raise
+                summary = summary_fn(table_data, protocol_index)
             # ED 监控帧数据来源标记
             if ed_data_type:
                 summary = f"[ED:{ed_data_type}] {summary}"

@@ -518,6 +518,161 @@ except Exception:
     print("  [FAIL] 对话框测试抛异常")
     traceback.print_exc()
 
+# ---------------- 4b. 按钮颜色自定义 ----------------
+section("按钮颜色自定义")
+try:
+    from theme_settings import (
+        BUTTON_COLOR_KEYS,
+        TAB_COLOR_KEYS,
+        default_button_colors,
+        default_tab_colors,
+        normalize_button_colors_map,
+        normalize_tab_colors_map,
+        sanitize_button_colors,
+        sanitize_tab_colors,
+        tab_qss_for_theme,
+    )
+
+    # 默认 8 键齐全（主/次各 背景/悬停/按下/文字）
+    d_pal = default_button_colors("dark")
+    check("默认按钮色 8 键", set(d_pal) == set(BUTTON_COLOR_KEYS), sorted(d_pal))
+    check("默认主按钮色取自调色板", d_pal["primary"] == "#42a5f5", d_pal["primary"])
+
+    # 非法色值过滤（只认 #RRGGBB）；未知键丢弃
+    clean = sanitize_button_colors(
+        {"primary": "red", "secondary": "#00ff00", "bogus": "#123456"}
+    )
+    check("非法色值被丢弃", clean == {"secondary": "#00ff00"}, clean)
+    check("映射清洗", normalize_button_colors_map(
+        {"dark": {"primary": "#112233"}, "": {"primary": "#445566"}}
+    ) == {"dark": {"primary": "#112233"}})
+
+    # QSS：无覆盖时与改动前逐字一致；有覆盖时写出自定义色
+    check("无覆盖 QSS 不变",
+          button_qss_for_theme("dark") == button_qss_for_theme("dark", {}))
+    _custom = {
+        "primary": "#ff0000", "primary_h": "#ee0000", "primary_p": "#dd0000",
+        "primary_text": "#ffff00",
+        "secondary": "#00ff00", "secondary_h": "#00ee00",
+        "secondary_p": "#00dd00", "secondary_text": "#000000",
+    }
+    q_custom = button_qss_for_theme("dark", _custom)
+    check("主按钮背景生效", "background-color: #ff0000" in q_custom)
+    check("主按钮文字生效", "color: #ffff00" in q_custom)
+    check("次按钮背景生效", "background-color: #00ff00" in q_custom)
+    check("次按钮文字生效", "color: #000000" in q_custom)
+    check("悬停/按下生效",
+          "#ee0000" in q_custom and "#dd0000" in q_custom, "")
+
+    # 配置读写：to_config 带 button_colors，load 能读回
+    ui_cfg = ThemeManager.to_config(
+        "dark", "Microsoft YaHei", 10, button_colors={"dark": _custom}
+    )
+    check("to_config 写入按钮颜色", ui_cfg.get("button_colors", {}).get("dark") == _custom)
+    check("load_button_colors 读回",
+          ThemeManager.load_button_colors({"ui": ui_cfg}) == {"dark": _custom})
+    check("空配置不写键",
+          "button_colors" not in ThemeManager.to_config("dark", "x", 10, button_colors={}))
+
+    # 应用：选中主题的颜色被写进全局 QSS；切主题不复用别的主题颜色
+    ThemeManager.apply(app, "dark", "Microsoft YaHei", 10,
+                       button_colors={"dark": _custom})
+    check("apply 使用自定义色", "background-color: #ff0000" in app.styleSheet())
+    ThemeManager.apply(app, "default", "Microsoft YaHei", 10,
+                       button_colors={"dark": _custom})
+    check("其它主题不受影响", "background-color: #ff0000" not in app.styleSheet())
+
+    # 对话框：8 个色块、按主题显示、取消还原
+    dlgc = ThemeSettingsDialog(
+        "dark", "Microsoft YaHei", 10,
+        button_colors={"dark": _custom},
+    )
+    check("对话框 8 个色块", len(dlgc._color_buttons) == 8, len(dlgc._color_buttons))
+    check("对话框读回自定义色",
+          dlgc.get_button_colors().get("dark", {}).get("primary") == "#ff0000")
+    _sw = dlgc._color_buttons["primary"].styleSheet()
+    check("色块显示当前颜色", "#ff0000" in _sw, _sw)
+    # 切到 default：色块回到该主题默认色（主色 #2196F3），不串用 dark 的自定义
+    _default_idx = next(i for i, t in enumerate(THEMES) if t["id"] == "default")
+    dlgc.theme_combo.setCurrentIndex(_default_idx)
+    check("切换主题显示各自颜色",
+          "#2196F3" in dlgc._color_buttons["primary"].styleSheet())
+    # 只重置当前主题的颜色：dark 的自定义仍在
+    dlgc._reset_theme_button_colors()
+    check("重置仅影响当前主题",
+          "dark" in dlgc.get_button_colors(), dlgc.get_button_colors())
+    dlgc.reject()
+    # 取消回到进入对话框时的状态（当时 dark 主题 + 红色自定义）
+    check("取消还原按钮颜色",
+          "background-color: #ff0000" in app.styleSheet() and
+          app.styleSheet().startswith(get_theme("dark")["qss"]))
+    dlgc.deleteLater()
+
+    # ---- 标签页颜色 ----
+    d_tab = default_tab_colors("dark")
+    check("默认标签页色 6 键", set(d_tab) == set(TAB_COLOR_KEYS), sorted(d_tab))
+    check("默认选中标签页色", d_tab["tab_selected_bg"] == "#42a5f5", d_tab)
+    check("标签页非法值过滤",
+          sanitize_tab_colors({"tab_text": "black", "tab_bg": "#112233"})
+          == {"tab_bg": "#112233"})
+    check("标签页映射清洗", normalize_tab_colors_map(
+        {"dark": {"tab_bg": "#112233"}, "": {"tab_bg": "#445566"}}
+    ) == {"dark": {"tab_bg": "#112233"}})
+    check("无自定义标签页 QSS 为空", tab_qss_for_theme("dark") == "")
+    _tab_custom = {
+        "tab_text": "#111111", "tab_bg": "#eeeeee",
+        "tab_selected_text": "#222222", "tab_selected_bg": "#ff8800",
+        "tab_hover_text": "#333333", "tab_hover_bg": "#dddddd",
+    }
+    _tq = tab_qss_for_theme("dark", _tab_custom)
+    check("标签页选中色生效",
+          "QTabBar::tab:selected" in _tq and "#ff8800" in _tq, _tq[:120])
+    check("标签页未选中色生效",
+          "color: #111111" in _tq and "#eeeeee" in _tq)
+    check("标签页悬停色生效",
+          "QTabBar::tab:hover:!selected" in _tq and "#dddddd" in _tq)
+    # 配置读写
+    _ui_tab = ThemeManager.to_config(
+        "dark", "Microsoft YaHei", 10, tab_colors={"dark": _tab_custom}
+    )
+    check("to_config 写入标签页颜色",
+          _ui_tab.get("tab_colors", {}).get("dark") == _tab_custom)
+    check("load_tab_colors 读回",
+          ThemeManager.load_tab_colors({"ui": _ui_tab}) == {"dark": _tab_custom})
+    check("空标签页配置不写键",
+          "tab_colors" not in ThemeManager.to_config("dark", "x", 10))
+    # 应用：仅所选主题生效
+    ThemeManager.apply(app, "dark", "Microsoft YaHei", 10,
+                       tab_colors={"dark": _tab_custom})
+    check("apply 使用标签页自定义色", "#ff8800" in app.styleSheet())
+    ThemeManager.apply(app, "default", "Microsoft YaHei", 10,
+                       tab_colors={"dark": _tab_custom})
+    check("标签页颜色不串主题", "#ff8800" not in app.styleSheet())
+    # 对话框：6 个色块 / 按主题显示 / 重置 / 取消还原
+    dlg_t = ThemeSettingsDialog("dark", "Microsoft YaHei", 10,
+                                tab_colors={"dark": _tab_custom})
+    check("对话框 6 个标签页色块", len(dlg_t._tab_color_buttons) == 6,
+          len(dlg_t._tab_color_buttons))
+    check("对话框读回标签页色",
+          dlg_t.get_tab_colors().get("dark", {}).get("tab_selected_bg") == "#ff8800")
+    check("标签页色块显示当前色",
+          "#ff8800" in dlg_t._tab_color_buttons["tab_selected_bg"].styleSheet())
+    dlg_t.theme_combo.setCurrentIndex(_default_idx)
+    check("切换主题显示各自标签页色",
+          "#2196F3" in dlg_t._tab_color_buttons["tab_selected_bg"].styleSheet())
+    dlg_t._reset_theme_tab_colors()
+    check("标签页重置仅影响当前主题",
+          "dark" in dlg_t.get_tab_colors(), dlg_t.get_tab_colors())
+    dlg_t.reject()
+    check("取消还原标签页颜色",
+          "#ff8800" in app.styleSheet() and
+          app.styleSheet().startswith(get_theme("dark")["qss"]))
+    dlg_t.deleteLater()
+except Exception:
+    failed += 1
+    print("  [FAIL] 按钮颜色测试抛异常")
+    traceback.print_exc()
+
 # ---------------- 5. MainWindow 集成 ----------------
 section("MainWindow 集成")
 try:

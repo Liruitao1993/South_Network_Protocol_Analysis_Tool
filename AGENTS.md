@@ -415,7 +415,10 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
 │   │                               #   API 直连（真自动）与浏览器预填（免令牌）双通道，自动带入当前协议/最近报文 hex/运行环境（1.23.94 起）
 │   ├── share_dialog.py              # 报文分享对话框 (ShareDialog) - 单帧解析「分享此帧」，JSON POST /api/frameshare（1.21.0 起）
 │   ├── enhanced_export.py           # 增强导出功能 (EnhancedBatchResultExporter) - Excel/CSV/TXT/JSON
-│   ├── theme_settings.py            # 主题与字体设置 (ThemeManager + ThemeSettingsDialog) - 7套主题(含Win11云母Mica)/QSS/字体持久化
+│   ├── theme_settings.py            # 主题与字体设置 (ThemeManager + ThemeSettingsDialog) - 7套主题(含Win11云母Mica)/QSS/字体持久化；
+│   │                                 #   按钮颜色自定义：主/次按钮各 4 色（背景/悬停/按下/文字），按主题存 config.json `ui.button_colors`；
+│   │                                 #   标签页颜色：选中/未选中/悬停 × 文字/背景 共 6 色，存 `ui.tab_colors`（未自定义不加 QTabBar 规则）；
+│   │                                 #   apply 时按**所选主题**注入（1.26.36）
 │   ├── meter_sim_widget.py         # 虚拟表 tab (VirtualMeterWidget) - 698.45 从站模拟器（离线/串口从站，仅协议8，1.16.0 起）
 │   ├── dlt698_upgrade_widget.py    # 「光伏升级」tab (Dlt698UpgradeWidget) - 协议8 文件传输升级（拖入升级包/分包/逐包确认/进度，
 │   │                               #   可选升级前/后读版本信息：通用 OAD 43000300 / 厂家扩展内部版本 FF100400 二选一，失败不阻断；
@@ -693,13 +696,24 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
   - 回归：`test/test_dlt645_net_info_ext.py`（40 项：两帧逐字段、CS、边界/告警/长度不足/多余字节/非 BCD、DI 表并入与查询页命中）。
 - **南网21 数据项全面扩展（1.26.36，`dlt645_csg21_di.py` + `dlt645_csg21_decode.py`）**：
   《南网21智能电能表通信协议》（`协议文档/6.645协议/南网21智能电能表通信协议 (2).pdf`，附录 A 数据编码表）
-  里协议6 原先不认识的数据项全部补入，**2950 条 / 148 个族**；曲线、记录、冻结、费率、谐波一次到位。
+  里协议6 原先不认识的数据项全部补入；**现 9735 条 / 152 个族**（1.26.36 起由 2950 条派生展开而来），
+  曲线、记录、冻结、费率、谐波、事件「上N次」一次到位。
   - **生成物只由 `tools/gen_dlt645_csg21_di.py` 产出**（pdfplumber 按**单元格**抽 p12~p68；
     文本流抽法在「一行列多个 DI」「多行多值块」「曲线族 ×n+成员枚举」上系统性走形，别再退回）。
     `CSG21_DI` 的键是 **4 位组合键、书写序**（`004E01BF` = DI3 00 / DI2 4E / DI1 01 / DI0 BF）。
   - **表规则（改生成器前必读）**：DI0 = 时间序号（`00` 当前…`B7` 上 182 个周期）、DI1 = 费率位或时间单位、
     DI1=`FF` = 数据块；费率位是 `00`(总)/`01`(费率1)/…/`3F`(费率63)/`FF`(数据块)，**不是二进制位**。
     名称跨行时只有分叉分支才逐行给，其余用 `…` 省略 ⇒ 只取列 DI 组合最多的那批行（`…` 行坐标回退）。
+  - **四条派生展开（1.26.36，生成器里都要求「首/末名称可自证」才生成，否则进 pending）**：
+    ① **数值序号模板**（`_numeric_template_names`）：首/末名称夹省略号且序号 == DI 十六进制值
+    （`01 … 29` ↔ `1次 … 41次`、`02 … 64` ↔ `上2次 … 上100次`），含 `FF` 数据块与「本日 = 第 0 天」；
+    ② **`ZZ` 事件族**（`expand_same_row`）：`03 | 11 | ZZ | 02 … 64` 按基准行的每个 DI1 字段复制名称，
+    只换「上N次」（跳过没有「上N次」的 `00` 总次数行）；③ **「(同上)」记录族**：数据格式/长度列留空时
+    复制基准记录的 `fields`（`_borrow_record_fields`），否则只剩标题、解析不出内容；
+    ④ **省略行 `…`**（`detect_gap_row` + `expand_gap_middle`）：`起点行 … 终点行` 之间按序号补齐，
+    并校验终点名称 == 起点名称换序号后的结果（如定时冻结 `05001101 … 0500113C` 补 02..3B）；
+    另有 **跨页续行继承**：DI3/DI2/DI1 三列全空、或只给 DI2 的续行按 `00`/上一前缀补齐。
+    DI 数值区间上限 **255**（`02 … 64` = 99 个值，旧的 64 上限会把整族拒收）。
   - **解码三条（`decode_body`）**：① 记录类按 `fields` 逐字段切（操作者代码/事件时间/事件类型…）；
     ② **曲线多点 = 同格式重复切**（`XX.XXXX` 3 字节/点、`XXXXXX.XXXX` 5 字节/点），长度超出时给
     「解析点数」行而不是报错；③ `×n+` 循环、`BB/BS/BCD/BCD_YYMMDDhhmmss`、`(NN)` 枚举按表内写法解。
@@ -710,8 +724,10 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
   - **接线**：`dlt645_parser.py` 的 DI 名称查询顺序为 标准表 → 光伏/无线扩展 → **南网21** → LME；
     表用 `merge_csg21_di_map()` 并入（**不覆盖既有键**，冲突键返回给调用方），解析器与
     `dlt645_di_lookup` 查询页走同一函数（同 §5.4 其它扩展的模式，禁止只改一处）。
-  - **已知缺口**：`004FFF01`（004F 族·上1日·数据块）文档该行未给「数据块」名称，整组不入库；
-    生成器诊断报的 18 条「费率数不一致」全是误报（名称写出「乘以费率 N」、DI2 实际只用 3 个取值）。
+  - **已知缺口**：`004FFF01`（004F 族·上1日·数据块）文档该行只给 DI1=`FF`、DI3/DI2/DI0 全空，
+    无法自证前缀，仍不入库（其余 `…` 续行已由派生展开补齐）；生成器剩余 pending 见
+    `.trellis/tasks/11-30-dlt645-csg21-di/pending_csg21.tsv`（多为注释/纯省略占位行）。
+    **改生成器后先看 pending 数量与拒绝原因分布**，新增拒绝要先确认是文档缺失而不是规则写错。
   - 回归：`test/test_dlt645_csg21.py`（表结构不变量 / 费率族 / 时间序号与 DI0 一致 / lookup / merge 不覆盖 /
     记录类解码 / 重复切点 / 现场曲线帧 4 点 / GUI 转表）。
 - **查询**：`dlt645_di_lookup.py` + `dlt645_di.json`
@@ -1443,6 +1459,13 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
 - **校验器**：`validator/gw_new_gen_validator.py` (GWNewGenValidator)
 - **GUI 特性**：协议索引 10 时显示解析级别下拉（auto / fc_pb / fc_only / mac_only / pb_only / fc_mac / app），pb_only 模式可指定帧类型；由 `_gwcsg_parse_level` 控制
 - **解析重点**：MPDU = FC(16B) + PB；PB = PBH(1B) + MAC帧头 + MSDU + [ICV] + [填充] + [PBCS]，FC 末 3 字节为 FCCS，其后直接为 PB；MME 报文支持 FC 后直接管理消息与 0x0008 发现列表等特殊类型
+- **应用层分派（1.26.37 起，与协议11 同口径）**：
+  - **MSDU 类型判据单一来源**：模块常量 `APP_MSDU_TYPES = frozenset({48, 128})`（表10 标准头 / 表13 单跳头）与 `IPV4_MSDU_TYPES = frozenset({49, 129})`。**禁止**再写 `msdu_type == 48/128/49` 硬编码（`test_gw10_app_dispatch.py` 有源码守卫）。
+  - **业务 ID = 报文ID 低 12 位**：`biz_id = msg_id & 0x0FFF`，名称查表与 `parse_command_payload` 分派都用它。依据：报文ID `D[15:12]` 是信道安全机制，不参与业务识别（旧实现用完整 16 位，带安全位的报文如 `0x2004`（完整性保护的校时）会显示「未知(0x2004)」且业务数据不解析）。**「报文ID」行解析值仍必须是业务名**（批量摘要 `_gw_app_biz_summary` 的协议10 分支依赖它，见 `test_gw_app_summary_detail.py`）；新增「业务报文ID」行显示分派键。
+  - **安全模式提示**：`security != 0` 时插 `⚠ 安全保护` 行，**仍保留后续解析**（不在安全报文上直接空白）；安全机制名表是模块常量 `SECURITY_MODES`（勿在各分支内联字典）。
+  - **fallback 三分**：命中 `MSG_ID_NO_FORMAT_DEFINED`（协议10 实测**空集**，28 个有名字业务全部有实现 ⇒ **不要照抄协议11 的 `{0x0A0, 0x0A4}`**）→「⚠ 格式未定义」；有名字但未命中分支 →「⚠ 未按业务格式解析（端口 0xNN …）」；无名字 →「未识别的业务数据(0xNNN)：未在本规范报文ID表中定义」+ 原始数据。
+  - **`app` 级别收口在 `_parse_app_only`**（与协议11 同结构）：端口命中 / `data[3]==0 且不像 FC` → 从 0 解析；完整 MPDU → 剥 FC 后走管理消息/PB+MAC；都不命中 → 仍解析但标 `⚠ 推测解析`（陷阱23）。**`and not _looks_like_fc(data)` 不可删**（FC 的 byte3 是网络标识高字节，取 0 概率约 1/256）。`_looks_like_fc` 是模块函数（单一来源）。
+  - **已知重复（待独立任务）**：`_parse_mac_and_msdu` 与 `_parse_pb_by_frame_type` 各写一份「MSDU 类型 → 应用层/MME/单跳/IPv4」分派（约 40 行 ×2）。目前只保证两处常量同源，**未合并** —— 合并会改变两条路径的异常/回退行为，需单独评审。
 - **参考文档**（位于 `国网新一代协议/` 目录）：
   - `双模通信互联互通技术规范 第1部分：总则.md` — 总则
   - `双模通信互联互通技术规范 第2部分：技术要求20251229.md` — 技术要求
@@ -2387,6 +2410,8 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
 
 101. **批量详情表双击「内层报文」：识别必须按结构自证、且只认真正的报文单元格（1.26.33 起，改 `nested_frame_detect.py` / `_on_batch_detail_cell_double_clicked` 前必读）**：
     - **需求**：南网/国网/依瓦等帧的「报文内容」格里裹着一段 645/698 报文，现场只能看到一串 HEX ⇒ 双击展开成该协议的详细解析（复用单帧页那套解析器，**不要新建第二套弹窗**），识别错时用户可以手动换协议。
+    - **长报文必须先按行偏移从原始帧取全帧，不能直接解析单元格文本（1.26.36，用户报障「双击取到的报文不完整」）**：解析器为节约显示空间会把长报文的原始值截断成 `...`（HDLC 数据块、协议9 可变区域、PLC RF 透传内容等）。`_populate_batch_detail` 给每行单元格 `setData(Qt.UserRole, (帧下标, byte_start, byte_end))`；双击时 `_detail_cell_frame_bytes` 优先按该范围从 `batch_results[idx]["_input"]`（完整原始帧）切片；范围只覆盖起点或被截断时，用 `nested_frame_detect.frame_at()` 按报文自身长度域（`frame_deframe` / `yw645_wire` / `csg_uplink_wire`，单一来源）切出完整一帧，并在起点后 8 字节内定位帧头（容忍透传业务码/前导）。**不要**回到「直接 `hex_cell_to_bytes(item.text())` 就解析」——截断帧必然解析失败。
+    - **认不出也必须弹窗（1.26.36，用户口径「识别不出来就交给人来选，不能不弹」）**：`detect_frame_protocol` 返回 `None`（结构不符 / 超长）时，`_on_batch_detail_cell_double_clicked` 仍以当前协议为初始值调 `_parse_and_show_dialog`，`detect_note` 前置「自动识别失败：<依据>；已按当前协议解析，可在弹窗内切换协议」，并返回 `True`。**只有 `hex_cell_to_bytes` 返回 `None`（说明格/短串）才不弹窗** —— 不要在 `index is None` 时静默只写状态栏。
     - **单一来源** = `nested_frame_detect.py`（纯逻辑无 Qt）：`hex_cell_to_bytes` + `detect_frame_protocol`。**长度算术一律转调既有实现**（645 → `frame_deframe.dlt645_frame_len`、698 → `frame_deframe.frame_length_for("dlt698_45")`、依瓦 → `yw645_wire.frame_total_len`、南网上行 → `csg_uplink_wire.frame_total_len`）；**不要在这里再写一份长度公式**。
     - **判据顺序有依赖，别乱换**：645 的「严格自证」（b7==0x68 + 整帧 == `L+12` + 末字节 16H）**必须排在 ft12（南网/国网 `L == 整帧`）之上** —— 645 帧的 `b1 b2` 当 `L` 读往往也是合法整数，且 `L+12` 恰好能“刚好齐”于某些长度，排反了会把 645 误判成南网。测试有源码顺序守卫。
     - **南网 / 国网同形只能给「不确定」**：两者都是 `68 L L …`（L=整帧），只能靠末字节 16H 自证；末字节不符则**先试 698**，都不成立就回当前界面协议，并在依据文案里写「南网/国网结构相符、需现场确认」，**不得静默二选一**。

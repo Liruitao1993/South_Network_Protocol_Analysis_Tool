@@ -17,6 +17,7 @@ import _path_setup  # noqa: E402,F401
 # 先切 offscreen：本文件 C 组要构造真实 MainWindow（不应弹真窗口）
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QDialog,
@@ -130,6 +131,14 @@ eq(
     ),
     F645_REQ,
 )
+check("截断判据：半角三点", nfd.is_truncated_hex_text("68 0E 00 ... 16"))
+check("截断判据：全角省略号", nfd.is_truncated_hex_text("68 0E 00…16"))
+eq("截断判据：完整文本", nfd.is_truncated_hex_text("68 0E 00 16"), False)
+eq("截断判据：None", nfd.is_truncated_hex_text(None), False)
+eq("frame_at：帧起点切出整帧", nfd.frame_at(F645_REQ + b"\xff\xff", 0), F645_REQ)
+eq("frame_at：非帧起点返回 None", nfd.frame_at(b"\x00\x01" + F645_REQ, 0), None)
+eq("frame_at：偏移落在内层帧起点",
+   nfd.frame_at(b"\xaa\xbb\xcc" + F645_REQ + b"\x11", 3), F645_REQ)
 eq("空串", nfd.hex_cell_to_bytes(""), None)
 eq("None", nfd.hex_cell_to_bytes(None), None)
 eq("中文「22字节」", nfd.hex_cell_to_bytes("22字节"), None)
@@ -249,10 +258,44 @@ for text in ("添加任务", "22字节", "", "0xE8020201"):
     win.batch_detail_table.cellDoubleClicked.emit(0, 2)
 check("非报文单元格不触发弹窗", len(captured) == 2, "captured=%d" % len(captured))
 
-# ④ 结构像 68 但协议认不出：不弹窗（只状态栏提示）
+# ④ 结构像 68 但协议认不出：仍要弹窗，交给用户在弹窗内选协议（用户口径：不能不弹）
 put_cell(BROKEN.hex().upper())
 win.batch_detail_table.cellDoubleClicked.emit(0, 2)
-check("认不出协议时不弹窗", len(captured) == 2, "captured=%d" % len(captured))
+check("认不出协议时同样弹窗", len(captured) == 3, "captured=%d" % len(captured))
+check("认不出时以当前协议为初始值（None = 弹窗回落当前协议）",
+      len(captured) == 3 and captured[2][1] is None, str(captured[2:3]))
+check("认不出时提示写明自动识别失败",
+      len(captured) == 3 and "自动识别失败" in captured[2][2], str(captured[2:3]))
+
+# ④b 长报文原始值被省略号截断：按行偏移从原始帧切片，取到完整帧再解析
+win.batch_results.append({"_input": F645_REQ.hex().upper()})
+_idx_trunc = len(win.batch_results) - 1
+_trunc_text = (
+    " ".join(F645_REQ[i : i + 6].hex().upper() for i in (0,))
+    + " ... "
+    + F645_REQ[-1:].hex().upper()
+)
+put_cell(_trunc_text)
+win.batch_detail_table.item(0, 2).setData(
+    Qt.UserRole, (_idx_trunc, 0, len(F645_REQ) - 1)
+)
+win.batch_detail_table.cellDoubleClicked.emit(0, 2)
+check("截断单元格按偏移切出完整帧",
+      len(captured) == 4 and captured[3][0] == F645_REQ,
+      "captured=%d len=%s" % (len(captured), captured[3][0][:6] if len(captured) > 3 else "-"))
+check("截断单元格识别为 645",
+      len(captured) == 4 and captured[3][1] == 6, str(captured[3:4]))
+
+# ④c 行偏移落在报文前（如透传业务码/前导）：在起点附近定位帧头并按自身长度切帧
+_prefixed = b"\xaa\xbb" + F645_REQ
+win.batch_results.append({"_input": _prefixed.hex().upper()})
+_idx_off = len(win.batch_results) - 1
+put_cell(_trunc_text)
+win.batch_detail_table.item(0, 2).setData(Qt.UserRole, (_idx_off, 0, 0))
+win.batch_detail_table.cellDoubleClicked.emit(0, 2)
+check("偏移落在报文前时附近定位帧头",
+      len(captured) == 5 and captured[4][0] == F645_REQ and captured[4][1] == 6,
+      str(captured[4:5])[:80])
 
 # ⑤ 真实弹窗跑一遍：645 必须解析出字段，并显示「自动识别：」依据行
 # 注意：上面把 win._parse_and_show_dialog 换成了捕获用的假函数，pyright 会把该属性
@@ -338,6 +381,17 @@ def row(name, raw):
 # D4/D5 摘要后缀：报文内容 / 数据内容两种行名都能命中
 eq("摘要追加 DI", nfd.summary_item_ids([row("报文内容", spaced(F645_DI1))]), " | DI:10030000")
 eq("摘要追加 OAD", nfd.summary_item_ids([row("数据内容", spaced(F698_OAD))]), " | OAD:00100200")
+
+# D5b 长报文单元格被省略号截断：传原始帧后按行偏移取全帧再识别（摘要与详情同源）
+_outer_trunc = b"\x00" * 10 + F645_DI1 + b"\xff\xff"
+_trunc_raw = spaced(F645_DI1[:6]) + " ..."
+_row_trunc = ("报文内容", _trunc_raw, "", "", 10, 10 + len(F645_DI1) - 1)
+eq("截断且无原始帧：取不出标识", nfd.summary_item_ids([_row_trunc]), "")
+eq("截断但传原始帧：按偏移取全帧",
+   nfd.summary_item_ids([_row_trunc], 0, frame_bytes=_outer_trunc), " | DI:10030000")
+eq("cell_frame_bytes 与摘要同源",
+   nfd.cell_frame_bytes(_trunc_raw, frame=_outer_trunc, start=10, end=10 + len(F645_DI1) - 1),
+   F645_DI1)
 
 # D6 无内嵌报文 ⇒ 一个字都不加（PRD R1）
 no_nested = [

@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/frontend/quality-guidelines.md", "reason": "check 阶段复核质量门禁与回归覆盖"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "跨层影响：解析器输出→摘要/GUI/Web 消费方"}

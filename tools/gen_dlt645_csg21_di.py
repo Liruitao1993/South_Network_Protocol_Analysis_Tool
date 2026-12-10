@@ -97,7 +97,7 @@ def di_tokens(cell: str) -> Optional[List[str]]:
             if (i + 2 < len(parts) and parts[i + 1] in "…-"
                     and re.fullmatch(r"[0-9A-F]{2}", parts[i + 2])):
                 lo, hi = int(token, 16) + 1, int(parts[i + 2], 16)
-                if lo > hi or hi - lo > 64:
+                if lo > hi or hi - lo > 255:
                     return None
                 values.extend("{:02X}".format(v) for v in range(lo, hi + 1))
                 i += 3
@@ -107,7 +107,7 @@ def di_tokens(cell: str) -> Optional[List[str]]:
         m = RANGE_RE.fullmatch(token)
         if m:
             lo, hi = int(m.group(1), 16), int(m.group(2), 16)
-            if lo > hi or hi - lo > 64:
+            if lo > hi or hi - lo > 255:
                 return None
             values.extend("{:02X}".format(v) for v in range(lo, hi + 1))
             i += 1
@@ -202,7 +202,215 @@ def _combo_names(names: List[str], multi_tokens: List[str], combos: int) -> Opti
         return out if len(out) == combos else None
     if len(names) == combos:
         return names
+    # 数值序号模板（谐波次数 / 第N次 等）：首/末名称夹住省略号，按 DI 十六进制值命名
+    numeric = _numeric_template_names(names, multi_tokens)
+    if numeric is not None and len(numeric) == combos:
+        return numeric
     return None
+
+
+#: 「（上1次）/（上1日）」里的序号位置（改名时保留原括号风格）
+_UP_INDEX_RE = re.compile(r"([（(])上\s*1\s*次([)）])")
+#: 「第1类…」「1次…」这类序号模板（首/末名称共有前后缀，仅数字不同）
+_INDEX_NAME_RE = re.compile(r"^(.*?)(\d+)(\D*)$")
+
+
+#: 「本日」= 上0日（文档里统计表以「本日」作为第 0 个点）
+_TODAY_RE = re.compile(r"([（(])本日([)）])")
+
+
+def _rename_index(name: str, n: int) -> Optional[str]:
+    """把名称里的「上1次/上1日」改成「上N次/上N日」；含「本日」也视为第 0 天。
+
+    不含序号返回 None（不猜）。
+    """
+    new, cnt = _UP_INDEX_RE.subn(
+        lambda m: "{0}上{1}次{2}".format(m.group(1), n, m.group(2)), name, count=1
+    )
+    if cnt:
+        return new
+    new, cnt = _TODAY_RE.subn(
+        lambda m: "{0}上{1}日{2}".format(m.group(1), n, m.group(2)), name, count=1
+    )
+    return new if cnt else None
+
+
+def _numeric_template_names(
+    names: List[str], tokens: List[str]
+) -> Optional[List[str]]:
+    """省略号行：由首/末名称与首/末 DI 数值推出「序号模板」并逐值命名。
+
+    典型形态（p23~p26 谐波群）：`01 … 29 FF`，名称
+    `A相电压1次谐波群含有率 … A相电压41次谐波群含有率 A相电压谐波群含有率数据块`。
+    只有同时满足三条才生成（否则返回 None，宁缺勿猜）：
+
+    1. 首/末名称的非数字前后缀完全一致；
+    2. 首/末名称的序号 == ``int(首个DI, 16)`` / ``int(末个DI, 16)``
+       （文档序号就是 DI 的十六进制值，如 0x3C=60、0x29=41）；
+    3. 数值区间与 DI 个数逐一对应（线性、无跳号）。
+    """
+    real = [n.strip() for n in names if n.strip() and n.strip() not in ELLIPSIS]
+    if len(real) < 2:
+        return None
+    exec_tokens = [t for t in tokens if t.upper() != "FF"]
+    if len(exec_tokens) < 2:
+        return None
+    # 末名称取「非数据块」的最后一个（数据块名称无序号）
+    exec_names = [n for n in real if "数据块" not in n]
+    if len(exec_names) < 2:
+        return None
+    first, last = exec_names[0], exec_names[-1]
+    # 文档笔误（如「（上92日）B相上电压合格率」多一个「上」）：只在「相上电压/相上电流」
+    # 这一处归一，其余一字不改
+    first = first.replace("相上电压", "相电压").replace("相上电流", "相电流")
+    last = last.replace("相上电压", "相电压").replace("相上电流", "相电流")
+    # 「本日」是第 0 天（统计表首位）：先归一成「上0日」再套数字模板；
+    # 最终为 0 号 token 输出时仍用文档原词「本日」。
+    first_today = False
+    if "本日" in first and int(exec_tokens[0], 16) == 0:
+        first_norm = _TODAY_RE.sub(
+            lambda m: "{0}上0日{1}".format(m.group(1), m.group(2)), first, count=1
+        )
+        if first_norm != first:
+            first = first_norm
+            first_today = True
+    m1, m2 = _INDEX_NAME_RE.match(first), _INDEX_NAME_RE.match(last)
+    if not m1 or not m2:
+        return None
+    if m1.group(1) != m2.group(1) or m1.group(3) != m2.group(3):
+        return None
+    try:
+        n1, n2 = int(m1.group(2)), int(m2.group(2))
+        t1, t2 = int(exec_tokens[0], 16), int(exec_tokens[-1], 16)
+    except ValueError:
+        return None
+    if n1 != t1 or n2 != t2 or len(exec_tokens) != n2 - n1 + 1:
+        return None
+    template = m1.group(1) + "{n}" + m1.group(3)
+    block = next((n for n in real if "数据块" in n), None)
+    out: List[str] = []
+    for token in tokens:
+        tok = token.upper()
+        if tok == "FF":
+            if block is None:
+                return None
+            out.append(block)
+        elif tok == "00" and first_today:
+            out.append(exec_names[0])
+        else:
+            out.append(template.replace("{n}", str(int(tok, 16))))
+    return out if len(out) == len(tokens) else None
+
+
+def _di_single(cell: str) -> Optional[str]:
+    toks = di_tokens(cell)
+    return toks[0] if toks and len(toks) == 1 else None
+
+
+def expand_same_row(
+    cells: List[str], base_by_field: Dict[Tuple[str, str], Dict[str, Tuple[str, Dict[str, object]]]]
+) -> Optional[List[Tuple[str, Dict[str, object]]]]:
+    """「(同上)」行：按同前缀的基准条目复制名称/字段，只换「上N次」序号。
+
+    覆盖两类文档写法：
+
+    - ``03 | 11 | ZZ | 02 … 64``：ZZ = 基准行里列出的全部 DI1（逐事件字段），
+      每个 DI1 各展开 上2..上100次；
+    - ``03 | 30 | 01 | 02 … 0A``：DI1 固定，基线条目是记录（含 fields），
+      展开的每条记录沿用同一字段结构，仅标题换成 上N次。
+    """
+    name_cell = cells[9] if len(cells) > 9 else ""
+    if "同上" not in name_cell:
+        return None
+    d3, d2 = _di_single(cells[0]), _di_single(cells[1])
+    if not d3 or not d2:
+        return None
+    group = base_by_field.get((d3, d2))
+    if not group:
+        return None
+    d0_tokens = di_tokens(cells[3])
+    if not d0_tokens:
+        return None
+    di1_cell = (cells[2] or "").strip().upper()
+    if di1_cell == "ZZ":
+        # ZZ = 基准行里所有「上N次」字段；DI1=00 这类总次数/累计时间没有「上N次」，
+        # 不在 ZZ 的语义内，跳过而不是让整行失败
+        di1_tokens = [
+            k for k, (bn, _bi) in group.items() if _rename_index(bn, 2) is not None
+        ]
+    else:
+        di1_tokens = di_tokens(cells[2]) or []
+    if not di1_tokens:
+        return None
+    out: List[Tuple[str, Dict[str, object]]] = []
+    for di1 in di1_tokens:
+        base = group.get(di1)
+        if base is None:
+            return None
+        bname, binfo = base
+        for tok in d0_tokens:
+            try:
+                n = int(tok, 16)
+            except ValueError:
+                return None
+            new_name = _rename_index(bname, n)
+            if new_name is None:
+                return None
+            info = dict(binfo)
+            info["name"] = new_name
+            out.append((d3 + d2 + di1 + tok, info))
+    return out or None
+
+
+def detect_gap_row(cells: List[str]) -> Optional[Dict[str, str]]:
+    """识别「中间省略行」：DI0 只有省略号、名称为空（如 ``05 | 00 | 11 | …``）。
+
+    DI3/DI2/DI1 必须各为单值，否则视为普通无法解析行（不猜前缀）。
+    """
+    if len(cells) > 9 and lines(cells[9]):
+        return None
+    d3, d2, d1 = _di_single(cells[0]), _di_single(cells[1]), _di_single(cells[2])
+    if not d3 or not d2 or not d1:
+        return None
+    if not re.fullmatch(r"[.…\s]+", (cells[3] or "").strip()):
+        return None
+    return {"prefix": d3 + d2 + d1, "d3": d3, "d2": d2, "d1": d1}
+
+
+def expand_gap_middle(
+    gap: Dict[str, str],
+    start_d0: str,
+    start_name: str,
+    start_info: Dict[str, object],
+    end_row_cells: List[str],
+) -> Optional[List[Tuple[str, Dict[str, object]]]]:
+    """把「起点行 … 终点行」之间缺失的 DI 按序号模板补齐（不含两端）。"""
+    ed3, ed2, ed1 = _di_single(end_row_cells[0]), _di_single(end_row_cells[1]), _di_single(end_row_cells[2])
+    if (ed3, ed2, ed1) != (gap["d3"], gap["d2"], gap["d1"]):
+        return None
+    end_d0 = _di_single(end_row_cells[3])
+    if not end_d0:
+        return None
+    try:
+        lo, hi = int(start_d0, 16), int(end_d0, 16)
+    except ValueError:
+        return None
+    if hi <= lo + 1:
+        return None
+    # 终点行的名称必须与「起点名称换序号到 hi」一致，否则不猜
+    end_name = lines(end_row_cells[9])[0] if len(end_row_cells) > 9 and lines(end_row_cells[9]) else ""
+    expected_end = _rename_index(start_name, hi)
+    if expected_end is None or end_name.rstrip("：: ") != expected_end.rstrip("：: "):
+        return None
+    out: List[Tuple[str, Dict[str, object]]] = []
+    for n in range(lo + 1, hi):
+        new_name = _rename_index(start_name, n)
+        if new_name is None:
+            return None
+        info = dict(start_info)
+        info["name"] = new_name
+        out.append((gap["prefix"] + "{:02X}".format(n), info))
+    return out or None
 
 
 def expand_row(cells: List[str]) -> Optional[List[Tuple[str, Dict[str, object]]]]:
@@ -366,9 +574,53 @@ def render(rows_ok: Dict[str, Dict[str, object]]) -> str:
     return "\n".join(lines_out)
 
 
+def _borrow_record_fields(
+    expanded: List[Tuple[str, Dict[str, object]]],
+    cells: List[str],
+    base_by_field: Dict[Tuple[str, str], Dict[str, Tuple[str, Dict[str, object]]]],
+) -> List[Tuple[str, Dict[str, object]]]:
+    """续行（同上/同A相）缺格式列时，借用同前缀基准记录的 fields。
+
+    只在「本行没有任何数据格式/长度，且展开结果也没有字段」时生效；优先借
+    DI0=00（本日）或 01（上1次）的基准记录（文档里这类续行声明「同上」）。
+    """
+    if not expanded:
+        return expanded
+    if any(info.get("fields") or info.get("data_type") for _di, info in expanded):
+        return expanded
+    d3, d2 = _di_single(cells[0]), _di_single(cells[1])
+    if not d3 or not d2:
+        return expanded
+    group = base_by_field.get((d3, d2)) or {}
+    donor = None
+    for key in ("00", "01"):
+        cand = group.get(key)
+        if cand is not None and cand[1].get("fields"):
+            donor = cand[1]
+            break
+    if donor is None:
+        donor = next((bi for _bn, bi in group.values() if bi.get("fields")), None)
+    if donor is None:
+        return expanded
+    out: List[Tuple[str, Dict[str, object]]] = []
+    for di, info in expanded:
+        if not info.get("fields") and not info.get("data_type"):
+            info = dict(info)
+            info["fields"] = [dict(f) for f in (donor.get("fields") or [])]
+            info["data_type"] = ""
+            info["length"] = 0
+        out.append((di, info))
+    return out
+
+
 def main() -> int:
     rows_ok: Dict[str, Dict[str, object]] = {}
     pending: List[Tuple[int, str]] = []
+    # 同前缀基准条目（DI0=01 时的名称/字段）：「(同上)」行按它复制（DI1 可为 ZZ）
+    base_by_field: Dict[Tuple[str, str], Dict[str, Tuple[str, Dict[str, object]]]] = {}
+    last_single: Optional[Dict[str, object]] = None   # 上一行唯一展开的条目（供省略行取起点）
+    gap: Optional[Dict[str, str]] = None              # 已见「中间省略行」的待补前缀
+    last_prefix: Optional[str] = None                 # 上一个显式 DI3/DI2/DI1（跨页续行继承）
     with pdfplumber.open(str(PDF)) as pdf:
         for pno in PAGES:
             if pno > len(pdf.pages):
@@ -384,10 +636,57 @@ def main() -> int:
                     note += " | " + re.sub(r"\s+", " ", cells[9])[:70]
                     if not re.search(r"[0-9A-F]{2}", cells[0] + cells[1] + cells[2] + cells[3]):
                         continue
-                    expanded = expand_row(cells)
+                    # 跨页续行：DI3/DI2/DI1 三列全空而 DI0 有值 ⇒ 继承上一显式前缀
+                    # （文档只在表首/换族时写前三列，续行留空）
+                    if (not cells[0].strip() and not cells[1].strip()
+                            and not cells[2].strip() and cells[3].strip()
+                            and last_prefix is not None):
+                        cells = list(cells)
+                        cells[0] = last_prefix[0:2]
+                        cells[1] = last_prefix[2:4]
+                        cells[2] = last_prefix[4:6]
+                    elif (len(cells) > 9 and lines(cells[9])
+                            and not cells[0].strip() and cells[1].strip()
+                            and not cells[2].strip() and not cells[3].strip()):
+                        # 只给 DI2 的续行（p14 C相电能：`(空) | 3E…44 | (空) | (空)`）：
+                        # 其余三列按文档口径为 00（当前/总/无费率）
+                        cells = list(cells)
+                        cells[0], cells[2], cells[3] = "00", "00", "00"
+                    else:
+                        _d3, _d2, _d1 = _di_single(cells[0]), _di_single(cells[1]), _di_single(cells[2])
+                        if _d3 and _d2 and _d1:
+                            last_prefix = _d3 + _d2 + _d1
+                    name_cell = cells[9] if len(cells) > 9 else ""
+                    if "同上" in name_cell:
+                        # 「(同上)」行优先复制基准条目的字段结构（记录类不能丢 fields），
+                        # 基准缺失时才退回按名称的序号模板
+                        expanded = expand_same_row(cells, base_by_field) or expand_row(cells)
+                    else:
+                        expanded = expand_row(cells)
+                    if expanded is not None and gap is not None and last_single is not None:
+                        # 省略行之后的终点行：把「起点 … 终点」之间缺失的 DI 按序号模板补齐
+                        mid = expand_gap_middle(
+                            gap,
+                            str(last_single["d0"]),
+                            str(last_single["name"]),
+                            last_single["info"],  # type: ignore[arg-type]
+                            cells,
+                        )
+                        if mid:
+                            expanded = mid + expanded
                     if expanded is None:
+                        g = detect_gap_row(cells)
+                        if g is not None and last_single is not None \
+                                and last_single.get("prefix") == g["prefix"]:
+                            gap = g
+                            continue
                         pending.append((pno, note))
                         continue
+                    gap = None
+                    # 「同上/同A相」续行常常只给名称、不给数据格式/长度列 ⇒ 字段结构
+                    # 借用同前缀基准记录（否则这批 DI 只有名字、解析不出内容）
+                    if (not lines(cells[4]) and not lines(cells[5])) or "同" in name_cell:
+                        expanded = _borrow_record_fields(expanded, cells, base_by_field)
                     for di, info in expanded:
                         if di in rows_ok:
                             pending.append((pno, "重复 {}: {}".format(di, note)))
@@ -395,6 +694,20 @@ def main() -> int:
                         item = dict(info)
                         item["page"] = pno
                         rows_ok[di] = item
+                        # 基准登记：DI0=00/01 的行供「(同上)」展开（DI1 作为事件字段键）；
+                        # 后者覆盖前者（01 才是记录本体，00 常是「总次数」计数项）
+                        if di[6:8] in ("00", "01"):
+                            base_by_field.setdefault((di[0:2], di[2:4]), {})[
+                                di[4:6]
+                            ] = (str(info.get("name") or ""), info)
+                    if len(expanded) == 1:
+                        di, info = expanded[0]
+                        last_single = {
+                            "prefix": di[:6],
+                            "d0": di[6:8],
+                            "name": str(info.get("name") or ""),
+                            "info": info,
+                        }
     OUT.write_text(render(rows_ok), encoding="utf-8")
     PENDING.parent.mkdir(parents=True, exist_ok=True)
     PENDING.write_text("\n".join("p{}\t{}".format(p, t) for p, t in pending), encoding="utf-8")

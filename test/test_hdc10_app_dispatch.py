@@ -47,6 +47,7 @@ import hashlib  # noqa: E402
 import inspect  # noqa: E402
 import json  # noqa: E402
 import pickle  # noqa: E402
+import zlib  # noqa: E402 —— 单跳MAC 自洽用例构造 ICV（crc32）时需要
 from pathlib import Path  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -183,6 +184,20 @@ def try_find(rows, name):
         if str(r[0]).strip() == name:
             return r
     return None
+
+
+def row_val(row, idx: int = 2) -> str:
+    """表格行取值（行不存在时返回空串）。
+
+    与 `try_find` 同一个契约：查不到就空，**不得抛 TypeError** ——
+    否则变异反证时套件会在首个缺失行就崩，后面的 FAIL 清单全丢。
+    """
+    return "" if row is None else str(row[idx])
+
+
+def try_val(rows, name, idx: int = 2) -> str:
+    """先找行再取值（行不存在返回空串），供「字段 == 预期」类断言使用。"""
+    return row_val(try_find(rows, name), idx)
 
 
 def all_comments(rows):
@@ -641,22 +656,22 @@ def main():
     names_036 = row_names(rows_036)
     check("0x036 解出方向 = 上行（结构自证）",
           try_find(rows_036, "方向") is not None
-          and "上行" in str(try_find(rows_036, "方向")[2]),
+          and "上行" in try_val(rows_036, "方向"),
           str(try_find(rows_036, "方向")))
     check("0x036 解出元素个数 = 6",
-          str(try_find(rows_036, "信息列表元素个数")[2]) == "6",
+          try_val(rows_036, "信息列表元素个数") == "6",
           str(try_find(rows_036, "信息列表元素个数")))
     check("0x036 解出升级ID = 0",
-          str(try_find(rows_036, "升级ID")[2]) == "0",
+          try_val(rows_036, "升级ID") == "0",
           str(try_find(rows_036, "升级ID")))
     check("0x036 元素1 厂商编号 = HL",
-          str(try_find(rows_036, "元素1 厂商编号")[2]) == "HL",
+          try_val(rows_036, "元素1 厂商编号") == "HL",
           str(try_find(rows_036, "元素1 厂商编号")))
     check("0x036 元素4 CRC32 = 0xB340484D",
-          "0xB340484D" in str(try_find(rows_036, "元素4 CRC 32")[2]),
+          "0xB340484D" in try_val(rows_036, "元素4 CRC 32"),
           str(try_find(rows_036, "元素4 CRC 32")))
     check("0x036 元素5 文件长度 = 420820 字节",
-          "420820" in str(try_find(rows_036, "元素5 文件长度")[2]),
+          "420820" in try_val(rows_036, "元素5 文件长度"),
           str(try_find(rows_036, "元素5 文件长度")))
     check("0x036 六个元素全部展开（元素1~6 都在）",
           sum(1 for n in names_036 if n.startswith("元素")) == 6,
@@ -667,15 +682,15 @@ def main():
     # 非合法 BCD 的版本信息不许硬解成十进制（现场 0C C3）
     ver_row = try_find(rows_036, "元素2 版本信息")
     check("0x036 非 BCD 版本信息原样保留",
-          "非 BCD" in str(ver_row[2]), str(ver_row[2]))
+          "非 BCD" in row_val(ver_row), row_val(ver_row))
 
     # 下行（表42）：只带元素 ID 列表，8 字节，无元素值
     rows_036d = parse_hex("12 36 00 00 01 02 00 03 00 01 04")
     check("0x036 下行方向 = 下行(CCO→STA)",
-          "下行" in str(try_find(rows_036d, "方向")[2]),
+          "下行" in try_val(rows_036d, "方向"),
           str(try_find(rows_036d, "方向")))
     check("0x036 下行列出 3 个元素 ID 且带名称",
-          [str(try_find(rows_036d, f"元素{i} ID")[2]) for i in (1, 2, 3)]
+          [try_val(rows_036d, f"元素{i} ID") for i in (1, 2, 3)]
           == ["厂商编号", "版本信息", "文件长度"],
           str([try_find(rows_036d, f"元素{i} ID") for i in (1, 2, 3)]))
 
@@ -833,6 +848,40 @@ def main():
               for n in ("报文端口号", "报文ID", "安全模式", "业务报文ID", "报文控制字")))
     check("hdc10_parser 无未定义名（F821 守卫，复用 1.23.19 的手段）",
           "F821" not in _ruff_f821())
+
+    # ── [11] auto：裸应用层帧不得被误判单跳MAC（批量广播校时报障） ──
+    section("[11] auto 优先应用层、单跳MAC 自洽才认")
+    rows_auto = parse_hex(APP_TS_SEC0, level="auto")
+    check("auto 校时帧走应用层（无 MAC帧 头行）",
+          "── MAC帧 ──" not in row_names(rows_auto)
+          and "报文端口号" in row_names(rows_auto),
+          str(row_names(rows_auto)[:4]))
+    check("auto 校时帧解出校时报文且与 app 级别逐行一致",
+          rows_auto == parse_hex(APP_TS_SEC0, level="app")
+          and "校时报文" in row_names(rows_auto),
+          str(row_names(rows_auto)))
+    rows_auto2 = parse_hex("11 04 00 00 01 20 68 00 43 85 31 84 15 12 23 20 01 AF",
+                           level="auto")
+    check("auto 现场长校时帧同样走应用层",
+          "报文端口号" in row_names(rows_auto2)
+          and "── MAC帧 ──" not in row_names(rows_auto2),
+          str(row_names(rows_auto2)[:4]))
+    # 真单跳MAC 不得被误伤：01 80 <len=12 编码01 04> + MSDU(12B) + ICV(crc32)
+    _msdu = bytes.fromhex(APP_TS_SEC0.replace(" ", ""))
+    _icv = zlib.crc32(_msdu).to_bytes(4, "little")
+    _single = bytes([0x01, 0x80, 0x01, 0x04]) + _msdu + _icv
+    rows_single = PARSER.parse_to_table(_single, parse_level="auto")
+    check("auto 真单跳MAC 仍走 MAC 路径",
+          "── MAC帧 ──" in row_names(rows_single)
+          and "消息类型" in row_names(rows_single),
+          str(row_names(rows_single)[:5]))
+    rows_pb_single = PARSER.parse_to_table(bytes([0xC2]) + _single,
+                                             parse_level="auto")
+    check("auto PBH+单跳MAC 仍走 MAC 路径",
+          "── MAC帧 ──" in row_names(rows_pb_single),
+          str(row_names(rows_pb_single)[:5]))
+    check("旧无条件判据已移除（版本1 不再恒 True）",
+          "_looks_like_singlehop_mac" in inspect.getsource(HDC10Parser._detect_mac_header))
 
     print(f"\n结果：PASS={PASS}  FAIL={len(FAILURES)}")
     if FAILURES:

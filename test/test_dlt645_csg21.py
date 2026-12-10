@@ -112,6 +112,58 @@ if len(points) == 4:
 # ---------- F. 转表偏移不越界 ----------
 check(all(isinstance(r[4], int) and r[4] >= 0 for r in rows), "F1 偏移为非负整数")
 
+# ---------- G. 三类派生展开（省略号模板 / ZZ+同上 / 跨页续行） ----------
+def _name(di):
+    item = tbl.csg21_lookup(di)
+    return (item or {}).get("name") or ""
+
+# G1 数值序号模板：谐波群 01…29(41次) + FF 数据块
+check("1次谐波群" in _name("020A0101"), "G1 谐波首点", _name("020A0101"))
+check("41次谐波群" in _name("020A0129"), "G2 谐波末点", _name("020A0129"))
+check("数据块" in _name("020A01FF"), "G3 谐波数据块", _name("020A01FF"))
+check("间谐波" in _name("021B0101"), "G4 间谐波族", _name("021B0101"))
+# G5 数据块不参与序号校验（只有执行点参与）
+
+# G6/G7/G8 「ZZ + (同上)」事件族：按基准行逐字段复制，序号 2..100
+check("上2次" in _name("03110102"), "G6 上2次事件", _name("03110102"))
+check("上100次" in _name("03112264"), "G7 上100次事件", _name("03112264"))
+check("数据块" in _name("0311FF64"), "G8 上N次数据块", _name("0311FF64"))
+
+# G9 记录类「(同上)」必须带完整字段结构（不能只剩标题）
+rec_clear = tbl.csg21_lookup("03300102")
+check(rec_clear is not None and len(rec_clear.get("fields") or []) >= 9,
+      "G9 同上记录保留字段", len((rec_clear or {}).get("fields") or []))
+
+# G10 省略行（起点 … 终点）补齐中间序号
+mid = tbl.csg21_lookup("05001102")
+check(mid is not None and "上2次" in mid.get("name", ""), "G10 冻结曲线中间点", _name("05001102"))
+check(len((mid or {}).get("fields") or []) ==
+      len((tbl.csg21_lookup("05001101") or {}).get("fields") or []), "G11 中间点沿用字段结构")
+
+# G12 跨页续行继承 DI3/DI2/DI1
+check("负荷记录间隔" in _name("04000A09"), "G12 续行继承(04000A09)", _name("04000A09"))
+check("低电压" in _name("04091202"), "G13 续行继承(04091202)", _name("04091202"))
+check("组合有功费率8" in _name("06100D04"), "G14 续行继承(06100D04)", _name("06100D04"))
+
+# G15 C 相电能族（只给 DI2 的续行按 00 补齐）
+check("C相" in _name("003E0000"), "G15 C相电能", _name("003E0000"))
+check("C相" in _name("00440000"), "G16 C相电能末点", _name("00440000"))
+
+# G17 日统计族（本日 = 第 0 天，上N日模板）
+check("本日" in _name("03700200"), "G17 本日统计", _name("03700200"))
+check("上92日" in _name("0370025C"), "G18 上92日统计", _name("0370025C"))
+check(len((tbl.csg21_lookup("03700205") or {}).get("fields") or []) >= 5,
+      "G19 统计记录字段")
+
+# G20 端到端：新事件 DI 解析出中文名（不落「未知数据标识」）
+from dlt645_frame_gen import DLT645FrameGenerator  # noqa: E402
+
+_evt = bytes(DLT645FrameGenerator().build_frame(
+    "123456789012", 0x91, bytes.fromhex("02011103") + b"\x00" * 12))
+_evt_res = DLT645Parser().parse(_evt)
+check(_evt_res.get("di_code") == "03110102", "G20 事件 DI", _evt_res.get("di_code"))
+check("停电发生" in (_evt_res.get("di_desc") or ""), "G21 事件中文名", _evt_res.get("di_desc"))
+
 print("=" * 60)
 if FAILS:
     print("失败 {} 项".format(len(FAILS)))

@@ -16,6 +16,7 @@
 
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 import _path_setup  # noqa: E402,F401
@@ -155,26 +156,44 @@ def test_msg_id_003_is_concurrent_meter_reading():
     assert "终端主动并发抄表报文头" in [str(r[0]).strip() for r in rows]
 
 
-# ── 4. auto 级别回归（修复不得改变既有路径）────────────────────────────
+# ── 4. auto 级别回归（与 MAC 路径分支面区分）──────────────────────────────
 
 
 def test_auto_level_output_unchanged():
-    """auto 级别走 MAC 帧路径（不进 _parse_meter_reading），输出为修复前基线"""
+    """auto 级别对「裸应用层帧」应走应用层路径并展开抄表报文头
+
+    旧基线（7 行、`── MAC帧 ──`）钉的是**旧判据的缺陷**：`_detect_mac_header`
+    只看 MAC 头低 4 位版本号，而应用层端口 `0x11`（低 4 位恰为 1）+ 报文ID 低字节
+    使其被误判成「单跳帧协议(MAC 头)」，于是整帧按 4 字节 MAC 头错位解析。
+    1.26.37 起的 `_looks_like_singlehop_mac` 自洽校验（表11 保留位为 0、
+    消息类型∈{0,128,129}、MSDU 长度能装进帧长）后，本帧正确落应用层 ⇒ 17 行。
+    """
     rows = _parse(USER_FRAME_CONCURRENT, "auto")
-    assert len(rows) == 7, f"auto 级别行数基线为 7，实际 {len(rows)}"
+    assert len(rows) == 17, f"auto 级别行数基线为 17，实际 {len(rows)}"
     names = [str(r[0]).strip() for r in rows]
-    for expected in ("── MAC帧 ──", "版本", "消息类型", "MSDU长度", "── MSDU + ICV ──"):
+    for expected in ("报文端口号", "报文ID", "终端主动并发抄表报文头", "数据(DATA)"):
         assert expected in names, f"auto 基线缺少字段「{expected}」：{names}"
-    assert _val(rows, "版本") == "1", "单跳帧协议（短帧头）"
+    assert "── MAC帧 ──" not in names, "裸应用层帧不得被当成单跳MAC帧"
 
 
-def test_auto_level_does_not_hit_meter_reading_branch():
-    """auto 级别不应出现抄表报文头字段（证明两级别路径确实不同）"""
-    rows = _parse(USER_FRAME_CONCURRENT, "auto")
+def test_auto_level_rejects_fake_singlehop_mac():
+    """反向：真单跳 MAC（表11/表12 自洽）必须仍走 MAC 路径，不被应用层抢走
+
+    构造：`01 80 <len_hi> <len_lo>`（版本1 / 保留位0 / 消息类型0x80 应用层 / MSDU 长度）
+    + 本帧 88 字节 MSDU + crc32 ICV。与 `test_hdc10_app_dispatch.py`
+    的「auto 真单跳MAC 仍走 MAC 路径」同口径。
+    """
+    msdu = bytes.fromhex(USER_FRAME_CONCURRENT.replace(" ", ""))
+    n = len(msdu)
+    single = bytes([0x01, 0x80, (n >> 3) & 0x1F, n & 0x07]) + msdu
+    single += zlib.crc32(msdu).to_bytes(4, "little")
+    rows = _parse(single.hex().upper(), "auto")
     names = [str(r[0]).strip() for r in rows]
-    assert not any("报文头" in n for n in names), (
-        f"auto 级别不应展开抄表报文头：{names}"
-    )
+    assert "── MAC帧 ──" in names, f"真单跳MAC 应走 MAC 路径：{names}"
+    assert "消息类型" in names, f"单跳MAC 头字段缺失：{names}"
+    # 注意：MSDU 内部本身是应用层上报，所以后面接「应用层报文」+抄表报文头**是正常的**
+    # （MAC 路径解析完头部会继续展开 MSDU）——本用例只验“头部走 MAC 路径”，
+    # 不能拿「不得出现报文头」当判据，否则会把正确行为错判成缺陷。
 
 
 # ── 5. 异常路径容错 ───────────────────────────────────────────────────

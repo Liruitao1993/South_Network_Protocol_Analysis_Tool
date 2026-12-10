@@ -59,6 +59,56 @@ ITEM_IDS_MAX = 3
 _HEX_RUN = re.compile(r"[0-9A-Fa-f]+")
 _HEX_PREFIX = re.compile(r"(?:^|[\s,;:、/|(（])(?:0[xX])")
 
+#: 解析器为「节约显示空间」给长报文的原始值加的省略号（半角三点 / 全角省略号）
+_TRUNCATED = re.compile(r"\.{3,}|…")
+
+
+#: 从原始帧偏移处切帧时依次尝试的长度规则（全部转调 `frame_deframe`）
+_LENGTH_STRATEGIES = ("ft12_68", "dlt645", "dlt698_45", "hdlc_7e", "dlms_wrapper")
+
+
+def frame_at(frame: bytes, start: int) -> Optional[bytes]:
+    """从原始帧的 ``start`` 处切出**一条完整报文**（依据报文自身声明的长度）。
+
+    长报文在表格里被省略号截断时，行偏移只给「字段起点」，长度必须按报文自身
+    的长度域取。这里依次套用既有长度规则（`frame_deframe` / `yw645_wire` /
+    `csg_uplink_wire`），只有切出的字节能被 :func:`detect_frame_protocol` 识别
+    才采纳；都不成立返回 ``None``（不猜、不截半截）。
+    """
+    if not frame or not isinstance(start, int) or start < 0 or start >= len(frame):
+        return None
+    src = bytes(frame[start:])
+    lengths = []
+    for strategy in _LENGTH_STRATEGIES:
+        try:
+            lengths.append(frame_deframe.frame_length_for(strategy, src))
+        except Exception:
+            continue
+    for fn in (yw645_wire.frame_total_len, csg_uplink_wire.frame_total_len):
+        try:
+            lengths.append(fn(src))
+        except Exception:
+            continue
+    for n in lengths:
+        if not isinstance(n, int) or n <= 0 or n > len(src):
+            continue
+        candidate = src[:n]
+        if detect_frame_protocol(candidate)[0] is not None:
+            return candidate
+    return None
+
+
+def is_truncated_hex_text(text: object) -> bool:
+    """单元格文本是否被省略号截断（`...` / `…`）。
+
+    长报文（HDLC 数据块、协议9 可变区域、PLC RF 透传内容等）在表格「原始值」
+    里只显示前若干个字节，其余用省略号代替 —— 这种文本**不能直接当整帧解析**。
+    调用方（批量详情双击 / 批量摘要）应改用该行在原始帧中的偏移/长度切片。
+    """
+    if text is None:
+        return False
+    return bool(_TRUNCATED.search(str(text)))
+
 
 def hex_cell_to_bytes(text: object) -> Optional[bytes]:
     """把单元格文本按 HEX 解析成字节。
@@ -203,8 +253,8 @@ def detect_frame_protocol(
 ) -> Tuple[Optional[int], str]:
     """识别内层报文的协议索引。
 
-    返回 ``(协议索引 | None, 依据/不确定性说明)``。``None`` 表示认不出
-    （调用方不应弹窗，只在状态栏提示说明）。
+    返回 ``(协议索引 | None, 依据/不确定性说明)``。``None`` 表示认不出，
+    但调用方仍应弹窗让用户手动选协议（以当前协议为初始值，用户在弹窗内切换）。
 
     ``default_index`` 用于「南网/国网」这一组同形结构：它是当前主界面所选协议，
     仅取 0/7 有效，其余情况回落 0。
@@ -247,6 +297,69 @@ def detect_frame_protocol(
             return idx, why + head_note
 
     return None, "68 家族长度域与 645 / 698.45 / 南网·国网三种结构都不符，无法确定协议"
+
+
+def cell_frame_bytes(
+    text: object,
+    frame: Optional[bytes] = None,
+    start: Optional[int] = None,
+    end: Optional[int] = None,
+    default_index: Optional[int] = None,
+) -> Optional[bytes]:
+    """单元格/表格行 → 完整内层报文字节（长报文被省略号截断时按行偏移切片）。
+
+    字节来源优先级：
+
+    1. 行偏移 ``start..end`` 落在原始帧 ``frame`` 内 ⇒ 先取该切片（行范围通常就是
+       报文本身）；
+    2. 切片不可用或识别不出 ⇒ :func:`frame_at` 按报文自身长度域从 ``frame[start:]``
+       切完整一帧；起点前 1~8 字节若像帧头（透传业务码/前导）也在附近定位；
+    3. 单元格文本被省略号截断时**只信切片**（文本不完整，直接解析必然失败）；
+    4. 文本完整 ⇒ 原样使用（切片只是兜底，不改变既有识别结果）。
+
+    桌面（批量详情双击 / 批量摘要）与 Web（``get_frame_summary``）共用本函数，
+    **不要另写一份「按单元格文本解析」或「按偏移切片」的实现**。
+    """
+    cell_bytes = hex_cell_to_bytes(text)
+    sliced = None
+    if isinstance(frame, (bytes, bytearray)) and frame:
+        frame = bytes(frame)
+        if (
+            isinstance(start, int)
+            and isinstance(end, int)
+            and start >= 0
+            and end >= start
+            and end < len(frame)
+        ):
+            candidate = frame[start : end + 1]
+            if len(candidate) >= MIN_BYTES:
+                sliced = candidate
+        if isinstance(start, int) and (
+            sliced is None
+            or detect_frame_protocol(sliced, default_index=default_index)[0] is None
+        ):
+            refined = frame_at(frame, start)
+            if refined is None:
+                # 行偏移偶尔落在报文前 1~8 字节（如透传业务码/前导），附近找帧头
+                for pos in range(start + 1, min(len(frame), start + 9)):
+                    if frame[pos] in (0x68, 0x7E, 0xED, 0xFE, 0x00):
+                        refined = frame_at(frame, pos)
+                        if refined is not None:
+                            break
+            if refined is not None:
+                sliced = refined
+    if is_truncated_hex_text(text):
+        return sliced if sliced is not None else cell_bytes
+    if cell_bytes is None:
+        return sliced
+    if sliced is not None:
+        # 文本完整却认不出、按偏移切出的帧能认出 ⇒ 以切片为准（偏移比文本更可信）
+        if (
+            detect_frame_protocol(cell_bytes, default_index=default_index)[0] is None
+            and detect_frame_protocol(sliced, default_index=default_index)[0] is not None
+        ):
+            return sliced
+    return cell_bytes
 
 
 # ══════════════════════════════════════════════════════
@@ -410,7 +523,11 @@ def _cap(ids: list, kind: str) -> str:
     return "%s:%s(+%d)" % (kind, text, extra) if extra else "%s:%s" % (kind, text)
 
 
-def summary_item_ids(table_data, default_index: Optional[int] = None) -> str:
+def summary_item_ids(
+    table_data,
+    default_index: Optional[int] = None,
+    frame_bytes: Optional[bytes] = None,
+) -> str:
     """从解析表提取内层报文的数据项标识，供**批量摘要末尾**追加。
 
     返回空串 = 这帧不含内嵌 645/698 报文（调用方一个字都不加，PRD R1）；
@@ -418,6 +535,10 @@ def summary_item_ids(table_data, default_index: Optional[int] = None) -> str:
 
     只在字段名含「报文内容 / 数据内容」的单元格上做识别（批量逐帧调用，
     不扫全表做 HEX 解析）；识别不到（含南网/国网这种同形不确定）不加标识。
+
+    ``frame_bytes``（可选，原始完整帧）：长报文的「原始值」单元格会被省略号截断，
+    传入它后按行偏移从原始帧取全帧（与详情双击同一实现 `cell_frame_bytes`），
+    否则截断帧取不出数据项标识。
     """
     if not table_data:
         return ""
@@ -432,7 +553,19 @@ def summary_item_ids(table_data, default_index: Optional[int] = None) -> str:
                 continue
             if len(row) < 2:
                 continue
-            data = hex_cell_to_bytes(row[1])
+            start = row[4] if len(row) > 4 else None
+            end = row[5] if len(row) > 5 else None
+            if not isinstance(start, int):
+                start = None
+            if not isinstance(end, int):
+                end = None
+            data = cell_frame_bytes(
+                row[1],
+                frame=frame_bytes,
+                start=start,
+                end=end,
+                default_index=default_index,
+            )
             if not data:
                 continue
             idx, _note = detect_frame_protocol(data, default_index)

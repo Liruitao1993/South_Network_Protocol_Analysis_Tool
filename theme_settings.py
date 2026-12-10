@@ -18,6 +18,7 @@
 """
 
 import json
+import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -25,8 +26,8 @@ from PySide6.QtGui import QColor, QFont, QGuiApplication, QPalette
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QColorDialog, QDialog, QFileDialog, QFontComboBox,
-    QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QSlider, QSpinBox,
-    QStyleFactory, QVBoxLayout,
+    QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QPushButton,
+    QScrollArea, QSlider, QSpinBox, QStyleFactory, QVBoxLayout, QWidget,
 )
 
 from system_integration.system_settings import SystemIntegrationSettings
@@ -1750,7 +1751,7 @@ def build_button_qss(p: Dict[str, str]) -> str:
         border-radius: 4px;
         padding: 3px 10px;
         font-weight: bold;
-        color: {p['text']};
+        color: {p.get('primary_text', p['text'])};
         background-color: {p['primary']};
         min-height: 22px;
         min-width: 48px;
@@ -1785,7 +1786,7 @@ def build_button_qss(p: Dict[str, str]) -> str:
 
     QPushButton[btnKind="secondary"] {{
         background-color: {p['secondary']};
-        color: {p['text']};
+        color: {p.get('secondary_text', p['text'])};
     }}
     QPushButton[btnKind="secondary"]:hover {{ background-color: {p['secondary_h']}; }}
     QPushButton[btnKind="secondary"]:pressed {{ background-color: {p['secondary_p']}; }}
@@ -1863,15 +1864,206 @@ BUTTON_PALETTE_MICA = {
     "dis_bg": "#cccccc", "dis_text": "#8a8a8a",
 }
 
-def button_qss_for_theme(theme_id: str) -> str:
-    """按主题 id 返回统一按钮 QSS。fusion/vista 用浅色调色板。"""
+#: 按钮颜色可自定义的键（主/次各 4：背景 / 悬停 / 按下 / 文字）
+BUTTON_COLOR_KEYS = (
+    "primary", "primary_h", "primary_p", "primary_text",
+    "secondary", "secondary_h", "secondary_p", "secondary_text",
+)
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_RGBA_COLOR_RE = re.compile(
+    r"rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)"
+)
+
+
+def _button_palette_for_theme(theme_id: str) -> Dict[str, str]:
+    """主题 id → 内置按钮调色板副本（未知 id 按浅色）。"""
     if theme_id == "dark":
-        return build_button_qss(BUTTON_PALETTE_DARK)
+        return dict(BUTTON_PALETTE_DARK)
     if theme_id == "glass":
-        return build_button_qss(BUTTON_PALETTE_GLASS)
+        return dict(BUTTON_PALETTE_GLASS)
     if theme_id == "mica":
-        return build_button_qss(BUTTON_PALETTE_MICA)
-    return build_button_qss(BUTTON_PALETTE_LIGHT)
+        return dict(BUTTON_PALETTE_MICA)
+    return dict(BUTTON_PALETTE_LIGHT)
+
+
+def default_button_colors(theme_id: str) -> Dict[str, str]:
+    """该主题的默认按钮颜色（8 个键；「恢复默认」与设置页初值用）。"""
+    p = _button_palette_for_theme(theme_id)
+    text = p.get("text", "#ffffff")
+    return {
+        "primary": p["primary"],
+        "primary_h": p["primary_h"],
+        "primary_p": p["primary_p"],
+        "primary_text": text,
+        "secondary": p["secondary"],
+        "secondary_h": p["secondary_h"],
+        "secondary_p": p["secondary_p"],
+        "secondary_text": text,
+    }
+
+
+def sanitize_button_colors(colors: Optional[Dict]) -> Dict[str, str]:
+    """过滤自定义按钮颜色：只留 8 个已知键 + 合法 `#RRGGBB`（坏值/旧值静默丢弃）。"""
+    out: Dict[str, str] = {}
+    if not isinstance(colors, dict):
+        return out
+    for key in BUTTON_COLOR_KEYS:
+        value = colors.get(key)
+        if isinstance(value, str) and _HEX_COLOR_RE.match(value.strip()):
+            out[key] = value.strip()
+    return out
+
+
+def normalize_button_colors_map(raw: Optional[Dict]) -> Dict[str, Dict[str, str]]:
+    """配置里的 `ui.button_colors`（主题 id → 颜色）→ 清洗后的映射。"""
+    out: Dict[str, Dict[str, str]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for theme_id, colors in raw.items():
+        key = str(theme_id or "").strip()
+        if not key:
+            continue
+        clean = sanitize_button_colors(colors)
+        if clean:
+            out[key] = clean
+    return out
+
+
+def resolved_button_colors(
+    theme_id: str, overrides: Optional[Dict[str, str]] = None
+) -> Dict[str, str]:
+    """默认颜色 + 自定义覆盖 → 实际生效的 8 色。"""
+    colors = default_button_colors(theme_id)
+    colors.update(sanitize_button_colors(overrides or {}))
+    return colors
+
+
+def color_to_qcolor(value: str) -> "QColor":
+    """配置色值 → QColor（支持 `#RRGGBB` 与玻璃调色板的 `rgba(...)`）。"""
+    m = _RGBA_COLOR_RE.match(str(value or "").strip())
+    if m:
+        return QColor(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    color = QColor(str(value or "").strip())
+    return color if color.isValid() else QColor("#2196F3")
+
+
+def button_qss_for_theme(theme_id: str, overrides: Optional[Dict[str, str]] = None) -> str:
+    """按主题 id 返回统一按钮 QSS（overrides = 主/次按钮自定义色，仅合法键生效）。"""
+    p = _button_palette_for_theme(theme_id)
+    custom = sanitize_button_colors(overrides or {})
+    if custom:
+        p["primary_text"] = custom.get("primary_text", p.get("text", "#ffffff"))
+        p["secondary_text"] = custom.get("secondary_text", p.get("text", "#ffffff"))
+        for key in BUTTON_COLOR_KEYS:
+            if key in custom and key not in ("primary_text", "secondary_text"):
+                p[key] = custom[key]
+    return build_button_qss(p)
+
+
+# ---------------------------------------------------------------------------
+# 标签页（QTabBar）颜色自定义
+# ---------------------------------------------------------------------------
+#: 标签页可自定义的 6 个键：选中/未选中/悬停 各「文字 + 背景」
+TAB_COLOR_KEYS = (
+    "tab_selected_text", "tab_selected_bg",
+    "tab_text", "tab_bg",
+    "tab_hover_text", "tab_hover_bg",
+)
+
+_TAB_DEFAULTS_LIGHT = {
+    "tab_text": "#000000", "tab_bg": "#f5f5f5",
+    "tab_selected_text": "#ffffff", "tab_selected_bg": "#2196F3",
+    "tab_hover_text": "#000000", "tab_hover_bg": "#e0e0e0",
+}
+_TAB_DEFAULTS_DARK = {
+    "tab_text": "#b0b0b0", "tab_bg": "#3c3c3c",
+    "tab_selected_text": "#ffffff", "tab_selected_bg": "#42a5f5",
+    "tab_hover_text": "#b0b0b0", "tab_hover_bg": "#4a4a4a",
+}
+_TAB_DEFAULTS_GLASS = {
+    "tab_text": "#475569", "tab_bg": "#eef2fb",
+    "tab_selected_text": "#ffffff", "tab_selected_bg": "#3b82f6",
+    "tab_hover_text": "#334155", "tab_hover_bg": "#dbeafe",
+}
+_TAB_DEFAULTS_MICA = {
+    "tab_text": "#5f5f5f", "tab_bg": "#f3f3f3",
+    "tab_selected_text": "#00427a", "tab_selected_bg": "#dceafa",
+    "tab_hover_text": "#1a1a1a", "tab_hover_bg": "#ececec",
+}
+
+
+def default_tab_colors(theme_id: str) -> Dict[str, str]:
+    """该主题的默认标签页颜色（6 个键；原生风格主题按浅色 QSS 口径）。"""
+    if theme_id == "dark":
+        return dict(_TAB_DEFAULTS_DARK)
+    if theme_id == "glass":
+        return dict(_TAB_DEFAULTS_GLASS)
+    if theme_id == "mica":
+        return dict(_TAB_DEFAULTS_MICA)
+    return dict(_TAB_DEFAULTS_LIGHT)
+
+
+def sanitize_tab_colors(colors: Optional[Dict]) -> Dict[str, str]:
+    """过滤自定义标签页颜色：只留 6 个已知键 + 合法 `#RRGGBB`。"""
+    out: Dict[str, str] = {}
+    if not isinstance(colors, dict):
+        return out
+    for key in TAB_COLOR_KEYS:
+        value = colors.get(key)
+        if isinstance(value, str) and _HEX_COLOR_RE.match(value.strip()):
+            out[key] = value.strip()
+    return out
+
+
+def normalize_tab_colors_map(raw: Optional[Dict]) -> Dict[str, Dict[str, str]]:
+    """配置里的 `ui.tab_colors`（主题 id → 颜色）→ 清洗后的映射。"""
+    out: Dict[str, Dict[str, str]] = {}
+    if not isinstance(raw, dict):
+        return out
+    for theme_id, colors in raw.items():
+        key = str(theme_id or "").strip()
+        if not key:
+            continue
+        clean = sanitize_tab_colors(colors)
+        if clean:
+            out[key] = clean
+    return out
+
+
+def resolved_tab_colors(
+    theme_id: str, overrides: Optional[Dict[str, str]] = None
+) -> Dict[str, str]:
+    """默认标签页颜色 + 自定义覆盖 → 实际生效的 6 色。"""
+    colors = default_tab_colors(theme_id)
+    colors.update(sanitize_tab_colors(overrides or {}))
+    return colors
+
+
+def tab_qss_for_theme(theme_id: str, overrides: Optional[Dict[str, str]] = None) -> str:
+    """标签页颜色覆盖 QSS（追加在主题 QSS 之后；未自定义时返回也安全）。
+
+    **无自定义时返回空串**：既有主题的 QTabBar 样式逐字不变（回归硬约束）。
+    """
+    custom = sanitize_tab_colors(overrides or {})
+    if not custom:
+        return ""
+    c = resolved_tab_colors(theme_id, custom)
+    return (
+        "/* ===== 标签页颜色（用户自定义） ===== */\n"
+        "QTabBar::tab {\n"
+        f"    color: {c['tab_text']};\n"
+        f"    background-color: {c['tab_bg']};\n"
+        "}\n"
+        "QTabBar::tab:selected {\n"
+        f"    color: {c['tab_selected_text']};\n"
+        f"    background-color: {c['tab_selected_bg']};\n"
+        "}\n"
+        "QTabBar::tab:hover:!selected {\n"
+        f"    color: {c['tab_hover_text']};\n"
+        f"    background-color: {c['tab_hover_bg']};\n"
+        "}\n"
+    )
 
 # ---------------------------------------------------------------------------
 # 主题注册表
@@ -2206,9 +2398,15 @@ class ThemeManager:
               font_size: Optional[int] = None,
               glass: Optional[Dict] = None,
               mode: str = "light",
-              system_dark: Optional[bool] = None) -> None:
+              system_dark: Optional[bool] = None,
+              button_colors: Optional[Dict[str, Dict[str, str]]] = None,
+              tab_colors: Optional[Dict[str, Dict[str, str]]] = None) -> None:
         """将主题与字体应用到 QApplication（全局生效）
 
+        button_colors: `{主题id: {8 个按钮颜色键}}`；按**所选主题**取色（深色渲染
+        时也读同一份），未配置的主题用内置调色板。
+        tab_colors: `{主题id: {6 个标签页颜色键}}`；同样按所选主题取，未配置则
+        **不加任何 QTabBar 规则**（既有主题样式逐字不变）。
         glass: 毛玻璃参数 {"opacity": 0~100, "bg_image": 路径, "tint": "#rrggbb"}。
         - 毛玻璃主题：opacity 缩放 QSS 半透明 alpha，并启用亚克力模糊 + WA_TranslucentBackground。
         - 其它主题：opacity 作为窗口不透明度（setWindowOpacity），窗口本身保持不透明合成，
@@ -2246,7 +2444,17 @@ class ThemeManager:
                 qss = theme["qss"] or ""
         # 统一按钮风格追加在末尾：同特异性下后出现的规则胜出，
         # 覆盖各主题旧的 QPushButton 块，保证圆角/形状/语义色在所有主题一致。
-        qss = qss + "\n" + button_qss_for_theme("dark" if dark else effective_id)
+        # 自定义按钮颜色按**所选主题**取（深色模式渲染换调色板，但用户配置的是主题本身）。
+        custom_colors = (button_colors or {}).get(str(theme_id))
+        qss = qss + "\n" + button_qss_for_theme(
+            "dark" if dark else effective_id, custom_colors
+        )
+        # 标签页颜色覆盖（仅在用户自定义过该主题时追加）
+        tab_qss = tab_qss_for_theme(
+            "dark" if dark else effective_id, (tab_colors or {}).get(str(theme_id))
+        )
+        if tab_qss:
+            qss = qss + "\n" + tab_qss
         app.setStyleSheet(qss)
         app.setFont(QFont(font_family, font_size))
         # 调色板：调色板型主题在深色模式下换 QPalette（经典/原生也能深色）；
@@ -2324,9 +2532,23 @@ class ThemeManager:
         return g
 
     @staticmethod
+    def load_button_colors(app_config: Dict) -> Dict[str, Dict[str, str]]:
+        """读取 `ui.button_colors`（主题 id → 按钮颜色），坏值静默丢弃。"""
+        ui = app_config.get("ui", {}) if isinstance(app_config, dict) else {}
+        return normalize_button_colors_map(ui.get("button_colors"))
+
+    @staticmethod
+    def load_tab_colors(app_config: Dict) -> Dict[str, Dict[str, str]]:
+        """读取 `ui.tab_colors`（主题 id → 标签页颜色），坏值静默丢弃。"""
+        ui = app_config.get("ui", {}) if isinstance(app_config, dict) else {}
+        return normalize_tab_colors_map(ui.get("tab_colors"))
+
+    @staticmethod
     def to_config(theme_id: str, font_family: str, font_size: int,
-                  glass: Optional[Dict] = None, mode: Optional[str] = None) -> Dict:
-        """构造 config.json 的 ui 段（glass 非空时附带毛玻璃参数）。"""
+                  glass: Optional[Dict] = None, mode: Optional[str] = None,
+                  button_colors: Optional[Dict[str, Dict[str, str]]] = None,
+                  tab_colors: Optional[Dict[str, Dict[str, str]]] = None) -> Dict:
+        """构造 config.json 的 ui 段（glass / 按钮颜色 / 标签页颜色非空时附带）。"""
         cfg = {
             "theme": theme_id,
             "font_family": font_family,
@@ -2336,6 +2558,12 @@ class ThemeManager:
             cfg["appearance"] = mode
         if glass is not None:
             cfg["glass"] = {k: glass.get(k, GLASS_DEFAULTS[k]) for k in GLASS_DEFAULTS}
+        clean_colors = normalize_button_colors_map(button_colors)
+        if clean_colors:
+            cfg["button_colors"] = clean_colors
+        clean_tabs = normalize_tab_colors_map(tab_colors)
+        if clean_tabs:
+            cfg["tab_colors"] = clean_tabs
         return cfg
 
     @staticmethod
@@ -2352,7 +2580,9 @@ class ThemeManager:
             app_config = {}
         ThemeManager.apply(app, *ThemeManager.load_from_config(app_config),
                            glass=ThemeManager.load_glass_config(app_config),
-                           mode=ThemeManager.load_mode(app_config))
+                           mode=ThemeManager.load_mode(app_config),
+                           button_colors=ThemeManager.load_button_colors(app_config),
+                           tab_colors=ThemeManager.load_tab_colors(app_config))
 
 
 # ---------------------------------------------------------------------------
@@ -2366,8 +2596,27 @@ class ThemeSettingsDialog(QDialog):
     - 确定：MainWindow 保存配置；取消：还原进入对话框前的主题与字体
     """
 
+    #: 主/次按钮各 4 个色键的界面顺序与标签
+    _COLOR_GROUPS = (
+        ("primary", "主按钮",
+         (("primary", "背景"), ("primary_h", "悬停"),
+          ("primary_p", "按下"), ("primary_text", "文字"))),
+        ("secondary", "次按钮",
+         (("secondary", "背景"), ("secondary_h", "悬停"),
+          ("secondary_p", "按下"), ("secondary_text", "文字"))),
+    )
+
+    #: 标签页 3 种状态 × 文字/背景
+    _TAB_COLOR_ROWS = (
+        ("选中", (("tab_selected_text", "文字"), ("tab_selected_bg", "背景"))),
+        ("未选中", (("tab_text", "文字"), ("tab_bg", "背景"))),
+        ("悬停", (("tab_hover_text", "文字"), ("tab_hover_bg", "背景"))),
+    )
+
     def __init__(self, theme_id: str, font_family: str, font_size: int,
-                 glass: Optional[Dict] = None, parent=None, mode: str = "light"):
+                 glass: Optional[Dict] = None, parent=None, mode: str = "light",
+                 button_colors: Optional[Dict[str, Dict[str, str]]] = None,
+                 tab_colors: Optional[Dict[str, Dict[str, str]]] = None):
         super().__init__(parent)
         self.setWindowTitle("主题与字体设置")
         self.setMinimumWidth(500)
@@ -2377,9 +2626,32 @@ class ThemeSettingsDialog(QDialog):
         self._mode = mode if mode in APPEARANCE_MODES else "light"
         self._orig_glass = {**GLASS_DEFAULTS, **(glass or {})}
         self._glass_tint = str(self._orig_glass.get("tint", GLASS_DEFAULTS["tint"]))
+        # 按钮颜色：{主题id: {8 个键}}；按主题分别保存（未改的主题用内置默认）
+        self._orig_button_colors = normalize_button_colors_map(button_colors)
+        self._button_colors = {
+            k: dict(v) for k, v in self._orig_button_colors.items()
+        }
+        self._color_buttons: Dict[Tuple[str, str], QPushButton] = {}
+        # 标签页颜色：{主题id: {6 个键}}（与按钮颜色一样按主题分别保存）
+        self._orig_tab_colors = normalize_tab_colors_map(tab_colors)
+        self._tab_colors = {
+            k: dict(v) for k, v in self._orig_tab_colors.items()
+        }
+        self._tab_color_buttons: Dict[str, QPushButton] = {}
 
-        layout = QVBoxLayout(self)
+        # 内容放进滚动区、确定/取消固定在底部：分组变多后小屏也不会被裁
+        outer_layout = QVBoxLayout(self)
+        outer_layout.setContentsMargins(6, 6, 6, 6)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        content = QWidget(scroll)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
+        scroll.setWidget(content)
+        outer_layout.addWidget(scroll, 1)
+        self.resize(560, 640)
 
         # ---- 主题 ----
         theme_title = QLabel("主题")
@@ -2488,6 +2760,77 @@ class ThemeSettingsDialog(QDialog):
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
+        # ---- 按钮颜色（主/次按钮各 4 色，按主题分别保存）----
+        self.button_color_group = QGroupBox("按钮颜色（按主题分别保存）")
+        bc_layout = QVBoxLayout(self.button_color_group)
+        bc_layout.setSpacing(6)
+        bc_hint = QLabel(
+            "主按钮 = 普通按钮；次按钮 = 次要按钮（btnKind=\"secondary\"）。"
+            "点色块选择颜色，修改立即预览；切换主题会显示该主题自己的颜色。"
+        )
+        bc_hint.setWordWrap(True)
+        bc_hint.setStyleSheet("color: #6b7280;")
+        bc_layout.addWidget(bc_hint)
+        for _group_key, group_label, items in self._COLOR_GROUPS:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(QLabel(group_label))
+            for color_key, color_label in items:
+                btn = QPushButton(color_label)
+                btn.setFixedSize(64, 26)
+                btn.setToolTip("点击选择「{}」颜色".format(color_label))
+                btn.clicked.connect(
+                    lambda _checked=False, k=color_key: self._pick_button_color(k)
+                )
+                self._color_buttons[color_key] = btn
+                row.addWidget(btn)
+            row.addStretch()
+            bc_layout.addLayout(row)
+        reset_color_row = QHBoxLayout()
+        self.reset_theme_colors_btn = QPushButton("恢复本主题默认颜色")
+        self.reset_theme_colors_btn.clicked.connect(self._reset_theme_button_colors)
+        reset_color_row.addWidget(self.reset_theme_colors_btn)
+        reset_color_row.addStretch()
+        bc_layout.addLayout(reset_color_row)
+        layout.addWidget(self.button_color_group)
+        self._refresh_button_color_buttons()
+
+        # ---- 标签页颜色（选中 / 未选中 / 悬停 × 文字 / 背景）----
+        self.tab_color_group = QGroupBox("标签页颜色（按主题分别保存）")
+        tc_layout = QVBoxLayout(self.tab_color_group)
+        tc_layout.setSpacing(6)
+        tc_hint = QLabel(
+            "作用于顶部功能标签页（QTabBar）。修改立即预览；切换主题会显示该主题自己的颜色。"
+        )
+        tc_hint.setWordWrap(True)
+        tc_hint.setStyleSheet("color: #6b7280;")
+        tc_layout.addWidget(tc_hint)
+        for state_label, items in self._TAB_COLOR_ROWS:
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            lbl = QLabel(state_label)
+            lbl.setMinimumWidth(48)
+            row.addWidget(lbl)
+            for color_key, color_label in items:
+                btn = QPushButton(color_label)
+                btn.setFixedSize(64, 26)
+                btn.setToolTip("点击选择「{}·{}」颜色".format(state_label, color_label))
+                btn.clicked.connect(
+                    lambda _checked=False, k=color_key: self._pick_tab_color(k)
+                )
+                self._tab_color_buttons[color_key] = btn
+                row.addWidget(btn)
+            row.addStretch()
+            tc_layout.addLayout(row)
+        reset_tab_row = QHBoxLayout()
+        self.reset_theme_tabs_btn = QPushButton("恢复本主题默认颜色")
+        self.reset_theme_tabs_btn.clicked.connect(self._reset_theme_tab_colors)
+        reset_tab_row.addWidget(self.reset_theme_tabs_btn)
+        reset_tab_row.addStretch()
+        tc_layout.addLayout(reset_tab_row)
+        layout.addWidget(self.tab_color_group)
+        self._refresh_tab_color_buttons()
+
         # ---- 系统集成（开机自启 / 托盘 / 热键 / 右键菜单）----
         self.system_panel = SystemIntegrationSettings(self)
         layout.addWidget(self.system_panel)
@@ -2505,7 +2848,7 @@ class ThemeSettingsDialog(QDialog):
         cancel_btn.clicked.connect(self.reject)
         btn_row.addWidget(ok_btn)
         btn_row.addWidget(cancel_btn)
-        layout.addLayout(btn_row)
+        outer_layout.addLayout(btn_row)
 
         self._update_desc()
 
@@ -2533,7 +2876,96 @@ class ThemeSettingsDialog(QDialog):
 
     def _on_theme_index_changed(self, *_):
         self._sync_glass_widgets()
+        self._refresh_button_color_buttons()
+        self._refresh_tab_color_buttons()
         self._apply_preview()
+
+    # ---- 按钮颜色 ----
+    def _current_theme_id(self) -> str:
+        return str(self.theme_combo.currentData())
+
+    def _theme_button_colors(self, theme_id: str) -> Dict[str, str]:
+        """该主题实际生效的 8 色（默认 + 用户覆盖）。"""
+        return resolved_button_colors(theme_id, self._button_colors.get(theme_id))
+
+    def _refresh_button_color_buttons(self) -> None:
+        """刷新 8 个色块（背景=实际颜色，文字色按底色明暗取黑/白）。"""
+        colors = self._theme_button_colors(self._current_theme_id())
+        labels = {
+            key: label
+            for _g, _gl, items in self._COLOR_GROUPS
+            for key, label in items
+        }
+        for key, btn in self._color_buttons.items():
+            value = colors.get(key, "#2196F3")
+            q = color_to_qcolor(value)
+            fg = "#ffffff" if q.lightness() < 140 else "#1f2937"
+            btn.setText(labels.get(key, ""))
+            btn.setStyleSheet(
+                "QPushButton {"
+                " background-color: %s; color: %s;"
+                " border: 1px solid rgba(0, 0, 0, 70);"
+                " border-radius: 4px; padding: 0px; font-size: 9pt;"
+                "}" % (value, fg)
+            )
+            btn.setToolTip("{}：{}（点击修改）".format(labels.get(key, key), value))
+
+    def _pick_button_color(self, key: str) -> None:
+        theme_id = self._current_theme_id()
+        current = self._theme_button_colors(theme_id).get(key, "#2196F3")
+        color = QColorDialog.getColor(
+            color_to_qcolor(current), self, "选择按钮颜色"
+        )
+        if not color.isValid():
+            return
+        self._button_colors.setdefault(theme_id, {})[key] = color.name()
+        self._refresh_button_color_buttons()
+        self._apply_preview()
+
+    def _reset_theme_button_colors(self) -> None:
+        """只清当前主题的自定义颜色（其它主题保留）。"""
+        if self._button_colors.pop(self._current_theme_id(), None) is not None:
+            self._refresh_button_color_buttons()
+            self._apply_preview()
+
+    # ---- 标签页颜色 ----
+    def _theme_tab_colors(self, theme_id: str) -> Dict[str, str]:
+        return resolved_tab_colors(theme_id, self._tab_colors.get(theme_id))
+
+    def _refresh_tab_color_buttons(self) -> None:
+        colors = self._theme_tab_colors(self._current_theme_id())
+        labels = {key: label for _s, items in self._TAB_COLOR_ROWS for key, label in items}
+        for key, btn in self._tab_color_buttons.items():
+            value = colors.get(key, "#f5f5f5")
+            q = color_to_qcolor(value)
+            fg = "#ffffff" if q.lightness() < 140 else "#1f2937"
+            btn.setText(labels.get(key, ""))
+            btn.setStyleSheet(
+                "QPushButton {"
+                " background-color: %s; color: %s;"
+                " border: 1px solid rgba(0, 0, 0, 70);"
+                " border-radius: 4px; padding: 0px; font-size: 9pt;"
+                "}" % (value, fg)
+            )
+            btn.setToolTip("{}：{}（点击修改）".format(labels.get(key, key), value))
+
+    def _pick_tab_color(self, key: str) -> None:
+        theme_id = self._current_theme_id()
+        current = self._theme_tab_colors(theme_id).get(key, "#f5f5f5")
+        color = QColorDialog.getColor(
+            color_to_qcolor(current), self, "选择标签页颜色"
+        )
+        if not color.isValid():
+            return
+        self._tab_colors.setdefault(theme_id, {})[key] = color.name()
+        self._refresh_tab_color_buttons()
+        self._apply_preview()
+
+    def _reset_theme_tab_colors(self) -> None:
+        """只清当前主题的自定义标签页颜色（其它主题保留）。"""
+        if self._tab_colors.pop(self._current_theme_id(), None) is not None:
+            self._refresh_tab_color_buttons()
+            self._apply_preview()
 
     def _on_glass_opacity_changed(self, *_):
         """透明度变化（键盘/点击/松手）：立即刷新标签并应用预览。
@@ -2567,15 +2999,21 @@ class ThemeSettingsDialog(QDialog):
             self.size_spin.value(),
             glass=self.get_glass_settings(),
             mode=self._mode,
+            button_colors=self._button_colors,
+            tab_colors=self._tab_colors,
         )
 
     def _reset_defaults(self) -> None:
-        """恢复默认主题与字体"""
+        """恢复默认主题、字体与全部按钮颜色"""
         self.theme_combo.setCurrentIndex(
             next((i for i, t in enumerate(THEMES) if t["id"] == ThemeManager.DEFAULT_THEME_ID), 0)
         )
         self.font_combo.setCurrentFont(QFont(ThemeManager.DEFAULT_FONT_FAMILY))
         self.size_spin.setValue(ThemeManager.DEFAULT_FONT_SIZE)
+        self._button_colors.clear()
+        self._tab_colors.clear()
+        self._refresh_button_color_buttons()
+        self._refresh_tab_color_buttons()
         self._apply_preview()
 
     # ---- 对外接口 ----
@@ -2595,12 +3033,22 @@ class ThemeSettingsDialog(QDialog):
             "tint": self._glass_tint,
         }
 
+    def get_button_colors(self) -> Dict[str, Dict[str, str]]:
+        """返回按钮颜色配置 {主题id: {8 个键}}（只含用户改过的主题）。"""
+        return {k: dict(v) for k, v in self._button_colors.items()}
+
+    def get_tab_colors(self) -> Dict[str, Dict[str, str]]:
+        """返回标签页颜色配置 {主题id: {6 个键}}（只含用户改过的主题）。"""
+        return {k: dict(v) for k, v in self._tab_colors.items()}
+
     def get_system_settings(self) -> dict:
         """返回系统集成设置（对话框接受时调用，不主动保存）"""
         return self.system_panel.get_settings()
 
     def reject(self) -> None:
-        """取消：还原进入对话框前的主题、字体与毛玻璃参数"""
+        """取消：还原进入对话框前的主题、字体、毛玻璃与按钮颜色"""
         ThemeManager.apply(self._app, *self._orig, glass=self._orig_glass,
-                           mode=self._mode)
+                           mode=self._mode,
+                           button_colors=self._orig_button_colors,
+                           tab_colors=self._orig_tab_colors)
         super().reject()

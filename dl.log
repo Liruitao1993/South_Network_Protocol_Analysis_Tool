@@ -1,0 +1,77 @@
+==============================================================
+下载地址与主机/端口解耦 回归测试
+==============================================================
+
+[1] 纯函数
+  ✓ 相对路径：ASCII 名
+  ✓ 相对路径：中文名被 URL 编码
+  ✓ 相对路径：空名回落固定名（并 URL 编码）
+  ✓ 相对路径：空格被编码
+  ✓ 绝对地址：拼真实 host
+  ✓ 绝对地址：host 为空 → 相对路径（不猜主机端口）
+  ✓ resolve_download_target：prod：历史 :8000 地址 → 自愈为相对路径
+  ✓ resolve_download_target：prod：https 同主机不同端口 → 相对路径
+  ✓ resolve_download_target：prod：外部主机 → 原样使用（外部托管）
+  ✓ resolve_download_target：prod：无 version.json → 相对路径
+  ✓ resolve_download_target：dev：分端口 → 带后端 host 的绝对地址
+  ✓ resolve_download_target：dev：历史同主机 :8000 → 仍带后端 host
+  ✓ resolve_download_target：拿不到 host → 回落到相对路径
+  ✓ resolve_download_target：存量相对路径 stored → 保持相对
+  ✓ resolve_download_target：主机名大小写/端口差异不算「外部」
+
+[2] 同源部署判定
+  ✓ prod 标记为真
+  ✓ 挂载标记为真（大小写不敏感）
+  ✓ dev 为假
+  ✓ 空 env 为假
+  ✓ 两个标记任一成立即为真
+
+[3] State.download_client 生成的跳转串
+DeprecationWarning: reflex.Model has been deprecated in version 0.9.2. Directly
+use database ORM layer, like sqlalchemy or SQLModel. It will be completely 
+removed in 1.0.0. (<frozen abc>:106)
+  ✓ prod：不再跳到 :8000（自愈历史 version.json）
+  ✓ prod：走同源相对路径
+  ✓ prod：文件名被 URL 编码
+  ✓ prod：与具体 host/端口无关
+  ✓ 外部托管地址原样保留
+  ✓ 无 version.json：走相对路径
+  ✓ dev：带后端 host（Vite 不代理下载路由）
+  ✓ 拿不到 host（无请求上下文）→ 相对路径兜底
+  ✓ exe 未就绪：不产生跳转脚本
+
+[4] 源码守卫
+  ✓ 不再用 config 的 backend_port 拼下载地址
+  ✓ 不再 socket 猜本机 IP（8.8.8.8）
+  ✓ 死代码 set_release_url_from_host 已删
+  ✓ download_client 走 resolve_download_target
+  ✓ 发布页默认地址走 release_absolute_url
+  ✓ 无 f"http://{...}/download/ 形式的裸拼接残留
+
+[5] 下载元数据（版本号 / 体积 / 日期 / 可下载性）
+  ✓ 本地无 exe：名字取 version.json 的 exe_name
+  ✓ 本地无 exe：体积取发布资产大小（100.62 MB）
+  ✓ 本地无 exe：日期取 published_at
+  ✓ 本地无 exe：有 url 即视为可下载（不再要求本地有文件）
+  ✓ 本地就是这个版本：体积仍与资产一致
+  ✓ 本地就是这个版本：日期用文件 mtime
+  ✓ 本地是旧版本文件：不采信它的名字
+  ✓ 本地是旧版本文件：不采信它的体积
+  ✓ 本地是旧版本文件：不采信它的 mtime
+  ✓ 无 version.json（老部署）：退回本地文件
+  ✓ 什么都没有：不可下载、名字/体积/日期为空
+  ✓ version.json 含 version
+  ✓ version.json 含 url
+  ✓ version.json 含 sha256
+  ✓ version.json 含 exe_name
+  ✓ version.json 含 exe_size_bytes
+  ✓ version.json 含 published_at
+  ✓ version.json 的 url 指向 exe_name
+  ✓ version.json 的 sha256 是 64 位十六进制
+  ✓ version.json 的 exe_name 带版本号
+  ✓ State 走 resolve_download_meta
+  ✓ 不再用「扫到的第一个 exe」的名称当显示名
+
+==============================================================
+全部通过（57 项）✓
+==============================================================
