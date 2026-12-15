@@ -44,6 +44,7 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QTableWidget,
     QTableWidgetItem,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -1655,89 +1656,84 @@ class LuaCodeEditor(QPlainTextEdit):
 
     # ---- 括号匹配高亮 ----
     def _update_bracket_match(self):
-        """查找并高亮当前光标处的配对括号"""
-        from PySide6.QtGui import QPlainTextEdit, QTextCharFormat, QTextCursor
+        """查找并高亮当前光标处的配对括号。
 
-        # 清除旧的高亮
-        extra = [
-            s
-            for s in self.extraSelections()
-            if not hasattr(s, "_is_bracket") or not s._is_bracket
-        ]
+        陷阱（PySide6 值类型）：``extraSelections()`` 返回的是 **ExtraSelection 拷贝**，
+        在拷贝上挂自定义属性（旧写法 ``sel._is_bracket``）不会保留 —— 每次刷新都会把上一批
+        当成「非括号高亮」留着，越积越多且测试拿不到标记。正确做法是把构造出来的选择存进
+        Python 列表（``self._bracket_selections``）持有 shiboken 生命周期，再交给控件。
+        """
+        selections: list = []
         cursor = self.textCursor()
         pos = cursor.position()
         doc = self.document()
-        # 检查光标前一个字符
         if pos > 0:
-            cursor.setPosition(pos - 1)
-            cursor.movePosition(
+            probe = QTextCursor(doc)
+            probe.setPosition(pos - 1)
+            probe.movePosition(
                 QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.KeepAnchor
             )
-            ch = cursor.selectedText()
+            ch = probe.selectedText()
             if ch in self._BRACKET_OPEN or ch in self._BRACKET_PAIRS:
                 match_pos = self._find_matching_bracket(doc, pos - 1, ch)
                 if match_pos is not None:
-                    sel = QPlainTextEdit.ExtraSelection()
-                    sel.cursor = QTextCursor(doc)
-                    sel.cursor.setPosition(match_pos)
-                    sel.cursor.movePosition(
-                        QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.KeepAnchor
+                    selections.append(
+                        self._bracket_selection(doc, match_pos, self._BRACKET_MATCH_COLOR)
                     )
-                    sel.format = QTextCharFormat()
-                    sel.format.setBackground(self._BRACKET_MATCH_COLOR)
-                    sel._is_bracket = True
-                    extra.append(sel)
                     # 也高亮当前括号
-                    sel2 = QPlainTextEdit.ExtraSelection()
-                    sel2.cursor = QTextCursor(doc)
-                    sel2.cursor.setPosition(pos - 1)
-                    sel2.cursor.movePosition(
-                        QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.KeepAnchor
+                    selections.append(
+                        self._bracket_selection(doc, pos - 1, self._BRACKET_MATCH_COLOR)
                     )
-                    sel2.format = QTextCharFormat()
-                    sel2.format.setBackground(self._BRACKET_MATCH_COLOR)
-                    sel2._is_bracket = True
-                    extra.append(sel2)
                 else:
                     # 括号不匹配，标红
-                    sel = QPlainTextEdit.ExtraSelection()
-                    sel.cursor = QTextCursor(doc)
-                    sel.cursor.setPosition(pos - 1)
-                    sel.cursor.movePosition(
-                        QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.KeepAnchor
+                    selections.append(
+                        self._bracket_selection(doc, pos - 1, self._BRACKET_ERROR_COLOR)
                     )
-                    sel.format = QTextCharFormat()
-                    sel.format.setBackground(self._BRACKET_ERROR_COLOR)
-                    sel._is_bracket = True
-                    extra.append(sel)
-        self.setExtraSelections(extra)
+        self._bracket_selections = selections   # 先持有引用，再交给控件
+        self.setExtraSelections(selections)
+
+    def _bracket_selection(self, doc, pos: int, color: "QColor"):
+        """构造「单字符」高亮选择（值类型；调用方必须持有引用）。"""
+        sel = QTextEdit.ExtraSelection()
+        cur = QTextCursor(doc)
+        cur.setPosition(pos)
+        cur.movePosition(
+            QTextCursor.MoveOperation.Right, QTextCursor.MoveMode.KeepAnchor
+        )
+        fmt = QTextCharFormat()
+        fmt.setBackground(color)
+        sel.cursor = cur
+        sel.format = fmt
+        return sel
 
     def _find_matching_bracket(self, doc, pos: int, ch: str) -> int | None:
-        """在文档中查找 pos 处括号的配对位置"""
-        if ch in self._BRACKET_PAIRS:
-            # 向右查找
-            open_ch = ch
-            close_ch = self._BRACKET_PAIRS[ch]
-            direction = 1
-        else:
-            # 向左查找
-            close_ch = ch
-            open_ch = self._BRACKET_OPEN[ch]
-            direction = -1
+        """在文档中查找 pos 处括号的配对位置（越过嵌套层）。
 
-        depth = 0
-        i = pos
+        旧实现把「起点括号自己」也算进 depth（闭括号从 0 开始先减到 -1），``f()``
+        这种相邻配对永远返回 None（高亮只剩一个）；并按方向分别处理「同类括号加深、
+        对侧括号出层」，从 pos 的**下一格**开始扫描。
+        """
         text = doc.toPlainText()
-        length = len(text)
-        while 0 <= i < length:
+        if ch in self._BRACKET_PAIRS:                 # 开括号 → 向右找闭括号
+            mate = self._BRACKET_PAIRS[ch]
+            i = pos + 1
+            step = 1
+            end = len(text)
+        else:                                          # 闭括号 → 向左找开括号
+            mate = self._BRACKET_OPEN[ch]
+            i = pos - 1
+            step = -1
+            end = -1
+        depth = 0
+        while i != end:
             c = text[i]
-            if c == open_ch:
+            if c == ch:                                # 同类括号 → 更深一层
                 depth += 1
-            elif c == close_ch:
-                depth -= 1
+            elif c == mate:                            # 对侧括号
                 if depth == 0:
                     return i
-            i += direction
+                depth -= 1
+            i += step
         return None
 
 

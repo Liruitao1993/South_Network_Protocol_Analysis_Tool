@@ -21,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtGui import QTextCursor  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 
 import _config_sandbox  # noqa: E402
 
@@ -423,6 +425,39 @@ def test_modeless_dialogs():
     APP.processEvents()
 
 
+def test_editor_bracket_match():
+    """脚本编辑器括号匹配（历史缺陷：从 QtGui 导入 QPlainTextEdit → ImportError → 崩溃弹窗）。"""
+    editor = tpmod.LuaCodeEditor()
+    editor.setAttribute(tpmod.Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    editor.show()
+    editor.setPlainText("f()")
+    editor.moveCursor(QTextCursor.MoveOperation.End)
+    editor._update_bracket_match()
+    APP.processEvents()
+    sels = editor.extraSelections()          # 先持有（PySide6 值类型拷贝，shiboken 生命周期）
+    check("括号匹配：光标在 ) 后给出两处高亮", len(sels) == 2, len(sels))
+    check("括号高亮由 Python 列表持有（下次刷新不会丢）",
+          len(editor._bracket_selections) == 2, len(editor._bracket_selections))
+
+    editor.clear()
+    editor.moveCursor(QTextCursor.MoveOperation.End)
+    QTest.keyClicks(editor, "(")     # 真实按键路径（此前正好在这里抛 ImportError → 崩溃弹窗）
+    APP.processEvents()
+    text = editor.toPlainText()
+    check("括号自动补全（按键路径）", text == "()", text)
+    sels = editor.extraSelections()
+    check("按键路径产生配对高亮（不再 ImportError）", len(sels) == 2, len(sels))
+
+    src = Path(tpmod.__file__).read_text(encoding="utf-8")
+    check("源码守卫：不得从 QtGui 导入控件类（QPlainTextEdit 在 QtWidgets）",
+          "from PySide6.QtGui import QPlainTextEdit" not in src)
+    check("源码守卫：ExtraSelection 只能来自 QTextEdit（QPlainTextEdit 没有该属性）",
+          "QPlainTextEdit.ExtraSelection" not in src)
+    editor.hide()
+    editor.deleteLater()
+    APP.processEvents()
+
+
 def test_lua_not_repeated():
     w, worker, _ = make_widget()
     w.add_item("Lua项", "AA BB")
@@ -446,7 +481,8 @@ def run_all():
     for fn in [test_model_and_dialog, test_rounds_repeat3,
                test_verdict_mapping_and_continue, test_phase_real_parse,
                test_timeout_interrupt_and_next, test_stop_button_interrupts,
-               test_modeless_dialogs, test_lua_not_repeated]:
+               test_modeless_dialogs, test_editor_bracket_match,
+               test_lua_not_repeated]:
         print(f"[{fn.__name__}]")
         try:
             fn()

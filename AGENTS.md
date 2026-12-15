@@ -2524,6 +2524,22 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
       `test_lua_engine.py`（桥接抽取消回归）+ 既有四套测试方案测试；变异反证 6 条（沙箱注入 `__import__`/解析不 JSON 化/
       ignore 判失败/判决映射写死通过/Python 重复失效/忽略被当失败/脚本超时不生效）均实测变红后逐字节还原。
 
+108. **测试方案脚本编辑器「括号匹配高亮」的三个坑（1.26.42 起，改 `LuaCodeEditor._update_bracket_match` / `_find_matching_bracket` / `_bracket_selection` 前必读）**：
+    - **`QPlainTextEdit.ExtraSelection` 不存在**：PySide6 里 `ExtraSelection` 只在 `QTextEdit` 上有，但可用于
+      `QPlainTextEdit.setExtraSelections` ⇒ 一律 `QTextEdit.ExtraSelection()`。历史实现还从 `PySide6.QtGui` 导
+      `QPlainTextEdit`（它在 QtWidgets）⇒ 在脚本编辑器里键入 `(` 触发 `_update_bracket_match` 时抛
+      `ImportError`，被 crash_handler 接住弹「程序遇到错误」（2026-12-15 现场，崩溃日志
+      `logs/crash_<日期>.log` 第 17 行即 `_update_bracket_match`）。
+    - **`extraSelections()` 返回的是值类型拷贝**：在拷贝上挂 `sel._is_bracket = True` 不会保留 ⇒ 旧实现每次刷新
+      都清不掉上一批（越积越多），测试也拿不到标记。做法：把构造出的选择存进 Python 列表
+      `self._bracket_selections` 再 `setExtraSelections`（**先持引用**，shiboken 生命周期）。
+    - **配对搜索必须从 `pos` 的下一格开始**：旧算法把起点括号自己计入 depth（闭括号从 0 先减到 -1），
+      `f()` 这种相邻配对恒返回 `None`（只剩一个高亮）。现按方向分别「同类括号加深、对侧括号出层」。
+    - 构造格式时先 `fmt.setBackground(color)` 再 `sel.format = fmt`（值类型属性上直接 `.setBackground` 可能落在拷贝上）。
+    - 回归：`test/test_test_plan_python_script.py::test_editor_bracket_match`（直接调用 + 真实按键
+      `QTest.keyClicks(editor, "(")`、两处高亮、`_bracket_selections` 持有、两条源码守卫）；
+      变异反证：偷偷从 QtGui 导入 / 强制不配对 / 改回 `QPlainTextEdit.ExtraSelection` → 均变红（含 `[ERR]`）。
+
 ## 9. 开发原则
 1. **协议定义优先**：遇到不确定的协议字段、字节序、校验范围，**先查 §5 对应文档**，不要凭记忆或猜测。
 2. **PDF 文档用 pdf skill 检索**：645 补遗、IEC 62056-46、DLT645 原始标准都是 PDF，调用 pdf skill 而非人工翻阅。
