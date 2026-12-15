@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
@@ -48,11 +49,14 @@ from PySide6.QtWidgets import (
 )
 
 from app_paths import data_path
+from collapsible_section import CollapsibleSection
 from gui_utils import (
     ZoomableTableWidget,
     set_btn,
     set_btn_icon,
 )
+
+import verdict_engine as vengine
 
 try:
     from lua_script_engine import LUA_TEMPLATES, LuaScriptEngine
@@ -63,6 +67,139 @@ except ImportError:
 
 # 自动持久化文件路径
 TEST_PLAN_PATH = data_path("test_plan.json")
+
+
+#: 表格 12 列的默认列宽（列宽/行高自适应的**唯一来源**）。
+#: 自适应只会在此基础上**加宽**，不会缩到比默认更窄（避免用户习惯被改坏）。
+_DEFAULT_COL_WIDTHS = (40, 120, 180, 60, 50, 60, 70, 180, 60, 60, 70, 180)
+_HEADER_PAD_H = 24      # QHeaderView::section padding(4px 8px) + 边框/余量
+_CELL_PAD_H = 8         # 单元格左右留白
+_CELL_PAD_V = 6         # 单元格上下留白（QTableWidget::item padding 4px + 余量）
+_ROW_HEIGHT_FLOOR = 30  # 行高下限（不低于历史默认 30px）
+#: 方案级默认：整表轮次 / 轮间间隔（ms）
+ROUND_COUNT_DEFAULT = 1
+ROUND_GAP_MS_DEFAULT = 0
+ROUND_COUNT_RANGE = (1, 9999)
+ROUND_GAP_RANGE_MS = (0, 600000)
+REPEAT_COUNT_RANGE = (1, 999)
+
+#: 轮次明细保留上限（超出丢最旧的，防长跑吃内存）
+RUN_HISTORY_LIMIT = 20000
+#: 轮次统计表列宽（表头文字自适应只加宽）
+_ROUND_COL_WIDTHS = (60, 90, 70, 60, 60, 60, 200)
+
+#: 测试项字段默认值（旧方案文件缺字段时按此回填）
+_ITEM_DEFAULTS: dict[str, Any] = {
+    "name": "未命名",
+    "frame_hex": "",
+    "match_rule": "",
+    "match_mode": "HEX",
+    "timeout_ms": 2000,
+    "send_enabled": True,
+    "match_enabled": True,
+    "response_frame": "",
+    "persistent": False,
+    "is_lua_script": False,
+    "script": "",
+    "repeat_count": 1,
+    "verdict": None,
+}
+
+#: 落盘/导出保留的字段（运行态字段不写盘）
+_EXPORT_KEYS = tuple(_ITEM_DEFAULTS.keys())
+
+
+def _clamp_int(value: Any, low: int, high: int, default: int) -> int:
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, num))
+
+
+def coerce_repeat_count(value: Any) -> int:
+    """条目重复次数：1~999（坏值回落 1）。"""
+    return _clamp_int(value, REPEAT_COUNT_RANGE[0], REPEAT_COUNT_RANGE[1], 1)
+
+
+def coerce_item(entry: Any) -> dict:
+    """旧/新方案条目 → 完整测试项（**唯一实现**：加载 / 导入 / 添加都走它）。"""
+    entry = entry if isinstance(entry, dict) else {}
+    item = dict(_ITEM_DEFAULTS)
+    item.update(
+        {
+            "name": str(entry.get("name") or _ITEM_DEFAULTS["name"]),
+            "frame_hex": str(entry.get("frame_hex") or ""),
+            "match_rule": str(entry.get("match_rule") or entry.get("frame_hex") or ""),
+            "match_mode": str(entry.get("match_mode") or "HEX"),
+            "timeout_ms": _clamp_int(entry.get("timeout_ms"), 100, 600000, 2000),
+            "send_enabled": bool(entry.get("send_enabled", True)),
+            "match_enabled": bool(entry.get("match_enabled", True)),
+            "response_frame": str(entry.get("response_frame") or ""),
+            "persistent": bool(entry.get("persistent", False)),
+            "is_lua_script": bool(entry.get("is_lua_script", False)),
+            "script": str(entry.get("script") or ""),
+            "repeat_count": coerce_repeat_count(entry.get("repeat_count")),
+            "verdict": vengine.normalize_verdict(entry.get("verdict")),
+            # 运行态（不落盘）
+            "match_count": _clamp_int(entry.get("match_count"), 0, 10**9, 0),
+            "test_result": "未测",
+            "status": "待测",
+        }
+    )
+    return item
+
+
+def item_to_dict(item: dict) -> dict:
+    """测试项 → 落盘/导出字典（运行态字段不写盘）。"""
+    data = {key: item.get(key, _ITEM_DEFAULTS[key]) for key in _EXPORT_KEYS}
+    data["repeat_count"] = coerce_repeat_count(data.get("repeat_count"))
+    data["verdict"] = vengine.normalize_verdict(data.get("verdict"))
+    return data
+
+
+def plan_to_payload(items: Any, round_count: Any, round_gap_ms: Any) -> dict:
+    """方案 → v2 落盘结构（`templates/test_templates.py` 按 dict.items 读取）。"""
+    return {
+        "version": 2,
+        "round_count": _clamp_int(
+            round_count, ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1], ROUND_COUNT_DEFAULT
+        ),
+        "round_gap_ms": _clamp_int(
+            round_gap_ms, ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1], ROUND_GAP_MS_DEFAULT
+        ),
+        "items": [item_to_dict(item) for item in items or []],
+    }
+
+
+def plan_from_payload(data: Any) -> tuple[list[dict], dict]:
+    """v2 dict 或旧 list → (items, settings)；坏结构回落空方案。"""
+    settings = {
+        "round_count": ROUND_COUNT_DEFAULT,
+        "round_gap_ms": ROUND_GAP_MS_DEFAULT,
+    }
+    if isinstance(data, list):
+        return [coerce_item(entry) for entry in data if isinstance(entry, dict)], settings
+    if isinstance(data, dict):
+        settings = {
+            "round_count": _clamp_int(
+                data.get("round_count"),
+                ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1], ROUND_COUNT_DEFAULT,
+            ),
+            "round_gap_ms": _clamp_int(
+                data.get("round_gap_ms"),
+                ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1], ROUND_GAP_MS_DEFAULT,
+            ),
+        }
+        raw = data.get("items")
+        items = (
+            [coerce_item(entry) for entry in raw if isinstance(entry, dict)]
+            if isinstance(raw, list)
+            else []
+        )
+        return items, settings
+    return [], settings
+
 
 
 # ------------------------------------------------------------------------------
@@ -1482,6 +1619,233 @@ class _LineNumberArea(QWidget):
         self._editor.line_num_area_paint(event)
 
 
+class VerdictDialog(QDialog):
+    """判决条件编辑对话框：分组 + 字段 + 运算符 + 期望值，多条 AND / OR。
+
+    判决输入是**解析器的结构化结果**（主窗口注入），不是屏幕文字：
+    - 分组留空 = 任一处命中即可；``#2`` = 第 2 个节点；地址文本 = 按节点地址定位。
+    - 空条件保存 = 关闭判决（`verdict=None`，只看匹配规则）。
+    """
+
+    def __init__(self, verdict: dict | None = None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("判决条件")
+        self.setMinimumWidth(760)
+        self._result: dict | None = vengine.normalize_verdict(verdict)
+        self._build_ui()
+        self._load_verdict(self._result)
+
+    # ---- UI ----
+    def _build_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.addWidget(QLabel("条件组合:"))
+        self.logic_combo = QComboBox()
+        self.logic_combo.addItems(
+            [vengine.LOGIC_LABELS["all"], vengine.LOGIC_LABELS["any"]]
+        )
+        self.logic_combo.setToolTip(
+            "AND：全部条件都满足才算通过\nOR：任一条件满足就算通过"
+        )
+        top.addWidget(self.logic_combo)
+        hint = QLabel(
+            "分组可留空（任一处命中）、写 #2（第 2 个节点）或节点地址；"
+            "期望值可含逗号（如 A相,B相,C相）"
+        )
+        hint.setStyleSheet("color: #888888; font-size: 11px;")
+        top.addWidget(hint)
+        top.addStretch()
+        layout.addLayout(top)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(
+            ["启用", "分组（地址 / #N，可空）", "字段名", "运算符", "期望值"]
+        )
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for col, width in enumerate((52, 170, 150, 110, 240)):
+            self.table.setColumnWidth(col, width)
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setToolTip(
+            "字段名取解析结果的字段（如 相序类型 / 相线标识 / 模块类型 / 规约类型）"
+        )
+        layout.addWidget(self.table, 1)
+
+        tools = QHBoxLayout()
+        for text, slot in (
+            ("添加条件", self._on_add_row),
+            ("删除选中", self._on_del_row),
+            ("上移", self._on_move_up),
+            ("下移", self._on_move_down),
+            ("粘贴导入…", self._on_paste),
+            ("清空", self._on_clear),
+        ):
+            btn = QPushButton(text)
+            btn.clicked.connect(slot)
+            tools.addWidget(btn)
+        tools.addStretch()
+        layout.addLayout(tools)
+
+        footer = QHBoxLayout()
+        footer.addStretch()
+        ok_btn = QPushButton("确定")
+        set_btn(ok_btn, "success")
+        ok_btn.clicked.connect(self._on_ok)
+        footer.addWidget(ok_btn)
+        cancel_btn = QPushButton("取消")
+        cancel_btn.clicked.connect(self.reject)
+        footer.addWidget(cancel_btn)
+        layout.addLayout(footer)
+
+    def _add_row(self, cond: dict | None = None):
+        cond = cond or {"enabled": True, "group": "", "field": "", "op": "eq",
+                        "expected": ""}
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        chk = QTableWidgetItem("")
+        chk.setFlags(
+            Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled
+        )
+        chk.setCheckState(
+            Qt.CheckState.Checked if cond.get("enabled", True) else Qt.CheckState.Unchecked
+        )
+        self.table.setItem(row, 0, chk)
+        self.table.setItem(row, 1, QTableWidgetItem(str(cond.get("group") or "")))
+        self.table.setItem(row, 2, QTableWidgetItem(str(cond.get("field") or "")))
+        combo = QComboBox()
+        combo.addItems([vengine.OP_LABELS[key] for key in vengine.OP_KEYS])
+        key = vengine.op_key(cond.get("op"))
+        combo.setCurrentText(vengine.OP_LABELS.get(key, vengine.OP_LABELS["eq"]))
+        self.table.setCellWidget(row, 3, combo)
+        self.table.setItem(row, 4, QTableWidgetItem(str(cond.get("expected") or "")))
+
+    def _load_verdict(self, verdict: dict | None):
+        self.table.setRowCount(0)
+        if verdict:
+            self.logic_combo.setCurrentText(
+                vengine.LOGIC_LABELS["any" if verdict.get("logic") == "any" else "all"]
+            )
+            for cond in verdict.get("conditions") or []:
+                self._add_row(cond)
+
+    # ---- 行操作 ----
+    def _selected_rows(self) -> list[int]:
+        return sorted({idx.row() for idx in self.table.selectedIndexes()}, reverse=True)
+
+    def _on_add_row(self):
+        self._add_row()
+        self.table.selectRow(self.table.rowCount() - 1)
+
+    def _on_del_row(self):
+        rows = self._selected_rows()
+        if not rows:
+            QMessageBox.information(self, "提示", "请先选中要删除的条件")
+            return
+        for row in rows:
+            self.table.removeRow(row)
+
+    def _move_row(self, delta: int):
+        rows = self._selected_rows()
+        if len(rows) != 1:
+            QMessageBox.information(self, "提示", "请先选中一条条件")
+            return
+        row = rows[0]
+        target = row + delta
+        if target < 0 or target >= self.table.rowCount():
+            return
+        cond = self._row_cond(row)
+        self.table.removeRow(row)
+        self.table.insertRow(target)
+        self._fill_row(target, cond)
+        self.table.selectRow(target)
+
+    def _on_move_up(self):
+        self._move_row(-1)
+
+    def _on_move_down(self):
+        self._move_row(1)
+
+    def _on_clear(self):
+        self.table.setRowCount(0)
+
+    def _on_paste(self):
+        text, ok = QInputDialog.getMultiLineText(
+            self,
+            "粘贴导入判决条件",
+            "每行：分组 字段 运算符 = 期望值\n"
+            "例：001020108633 相序类型 等于 = 三相表ABC(正常相序)\n"
+            "（也可省略分组/运算符：相序类型 = 三相表ABC(正常相序)）",
+            "",
+        )
+        if not ok or not str(text or "").strip():
+            return
+        conditions, errors = vengine.parse_import_lines(text)
+        for cond in conditions:
+            self._add_row(cond)
+        if errors:
+            QMessageBox.warning(
+                self, "部分行未导入", "\n".join(errors[:8])
+                + (f"\n…共 {len(errors)} 行有问题" if len(errors) > 8 else "")
+            )
+
+    # ---- 取值 ----
+    def _row_cond(self, row: int) -> dict:
+        chk = self.table.item(row, 0)
+        group_item = self.table.item(row, 1)
+        field_item = self.table.item(row, 2)
+        combo = self.table.cellWidget(row, 3)
+        expected_item = self.table.item(row, 4)
+        return {
+            "enabled": bool(chk and chk.checkState() == Qt.CheckState.Checked),
+            "group": group_item.text().strip() if group_item else "",
+            "field": field_item.text().strip() if field_item else "",
+            "op": vengine.op_key(combo.currentText() if combo is not None else "eq"),
+            "expected": expected_item.text().strip() if expected_item else "",
+        }
+
+    def _collect(self) -> list[dict]:
+        return [self._row_cond(row) for row in range(self.table.rowCount())]
+
+    def _fill_row(self, row: int, cond: dict):
+        """把 cond 写进已存在的第 row 行（_move_row 用）。"""
+        chk = QTableWidgetItem("")
+        chk.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
+        chk.setCheckState(
+            Qt.CheckState.Checked if cond.get("enabled", True) else Qt.CheckState.Unchecked
+        )
+        self.table.setItem(row, 0, chk)
+        self.table.setItem(row, 1, QTableWidgetItem(str(cond.get("group") or "")))
+        self.table.setItem(row, 2, QTableWidgetItem(str(cond.get("field") or "")))
+        combo = QComboBox()
+        combo.addItems([vengine.OP_LABELS[key] for key in vengine.OP_KEYS])
+        combo.setCurrentText(
+            vengine.OP_LABELS.get(vengine.op_key(cond.get("op")), vengine.OP_LABELS["eq"])
+        )
+        self.table.setCellWidget(row, 3, combo)
+        self.table.setItem(row, 4, QTableWidgetItem(str(cond.get("expected") or "")))
+
+    def _on_ok(self):
+        conditions = self._collect()
+        problems = vengine.check_conditions(conditions)
+        if problems:
+            QMessageBox.warning(
+                self, "条件有误", "\n".join(problems[:8])
+                + (f"\n…共 {len(problems)} 处" if len(problems) > 8 else "")
+            )
+            return
+        logic = "any" if self.logic_combo.currentIndex() == 1 else "all"
+        self._result = vengine.normalize_verdict(
+            {"logic": logic, "conditions": conditions}
+        )
+        self.accept()
+
+    def get_verdict(self) -> dict | None:
+        return self._result
+
+
 class AddTestItemDialog(QDialog):
     """添加/编辑测试项对话框"""
 
@@ -1491,6 +1855,8 @@ class AddTestItemDialog(QDialog):
         self.setWindowTitle("编辑测试项" if self._edit_mode else "添加测试项")
         self.setMinimumWidth(480)
         self._result: dict[str, Any] | None = None
+        # 判决条件（None = 只看匹配规则）；重复次数在 _init_ui 里建控件
+        self._verdict = vengine.normalize_verdict((item or {}).get("verdict"))
         self._init_ui(item or {})
         self._apply_nature()
 
@@ -1504,6 +1870,19 @@ class AddTestItemDialog(QDialog):
         if not item.get("send_enabled", True) and not item.get("match_enabled", True):
             return "纯等待"
         return "发送帧"
+
+    def _update_verdict_label(self):
+        """刷新「判决: N 条（AND）/ 无」摘要。"""
+        label = getattr(self, "lbl_verdict", None)
+        if label is None:
+            return
+        label.setText(f"判决: {vengine.summarize(self._verdict)}")
+
+    def _on_edit_verdict(self):
+        dlg = VerdictDialog(self._verdict, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._verdict = dlg.get_verdict()
+            self._update_verdict_label()
 
     def _apply_nature(self):
         """根据性质下拉同步各控件状态"""
@@ -1628,6 +2007,35 @@ class AddTestItemDialog(QDialog):
         row.addStretch()
         layout.addLayout(row)
 
+        # ---- 重复次数 + 判决条件（帧类测试项；Lua 模式隐藏）----
+        self.repeat_verdict_row = QWidget()
+        rv_row = QHBoxLayout(self.repeat_verdict_row)
+        rv_row.setContentsMargins(0, 0, 0, 0)
+        rv_row.addWidget(QLabel("重复次数:"))
+        self.repeat_spin = QSpinBox()
+        self.repeat_spin.setRange(REPEAT_COUNT_RANGE[0], REPEAT_COUNT_RANGE[1])
+        self.repeat_spin.setValue(coerce_repeat_count(data.get("repeat_count")))
+        self.repeat_spin.setToolTip(
+            "每轮内该条连续执行次数：全部通过才算该条本轮通过；\n"
+            "任一次失败即该项本轮失败（日志点名第几次）"
+        )
+        rv_row.addWidget(self.repeat_spin)
+        rv_row.addSpacing(12)
+        self.btn_verdict = QPushButton("判决条件…")
+        self.btn_verdict.setToolTip(
+            "按解析结果的字段判定应答是否正确（如相位识别：\n"
+            "分组=从节点地址，字段=相序类型/相线标识/模块类型）"
+        )
+        set_btn_icon(self.btn_verdict, "edit")
+        self.btn_verdict.clicked.connect(self._on_edit_verdict)
+        rv_row.addWidget(self.btn_verdict)
+        self.lbl_verdict = QLabel("")
+        self.lbl_verdict.setStyleSheet("color: #666666; font-size: 11px;")
+        rv_row.addWidget(self.lbl_verdict)
+        rv_row.addStretch()
+        layout.addWidget(self.repeat_verdict_row)
+        self._update_verdict_label()
+
         self.send_enabled = QCheckBox("发送帧")
         self.send_enabled.setChecked(data.get("send_enabled", True))
         self.send_enabled.toggled.connect(self._on_manual_toggle)
@@ -1682,6 +2090,7 @@ class AddTestItemDialog(QDialog):
         self.send_enabled.setVisible(not is_lua)
         self.match_enabled.setVisible(not is_lua)
         self.response_input.setVisible(not is_lua)
+        self.repeat_verdict_row.setVisible(not is_lua)
         # Lua 模式下禁用超时微调（使用脚本内部等待）
         self.timeout_spin.setVisible(not is_lua)
         for widget in self.findChildren(QLabel):
@@ -1769,11 +2178,46 @@ class AddTestItemDialog(QDialog):
             "persistent": nature == "后台监听",
             "is_lua_script": is_lua,
             "script": script,
+            "repeat_count": coerce_repeat_count(self.repeat_spin.value()),
+            "verdict": self._verdict,
         }
         self.accept()
 
     def get_result(self) -> dict[str, Any] | None:
         return self._result
+
+
+class _TestPlanTable(ZoomableTableWidget):
+    """测试方案表格：行高下限保护（容纳单元格控件），且不被主题刷新压小。
+
+    主题切换时 ``ThemeManager._refresh_table_fonts()`` 会对所有
+    ``ZoomableTableWidget`` 调 :meth:`refresh_qss_font`，那里把默认行高设为
+    ``fm.height() + 6``（约 20~24px）——比单元格里的 ``QComboBox``/
+    ``QPushButton`` 实际高度更小，控件就会压到相邻行。
+
+    这里在「主题刷新 / Ctrl+滚轮缩放」之后把行高抬回实测下限
+    （``_fit_table_row_heights`` 写入），避免重新压回 ``fm.height()+6``；
+    ``gui_utils.zoomable`` 本身不改。
+    """
+
+    def __init__(self, *args, **kwargs):
+        self._min_row_height = _ROW_HEIGHT_FLOOR
+        super().__init__(*args, **kwargs)
+
+    def set_min_row_height(self, px: int, reset: bool = False) -> None:
+        """设置行高下限；``reset=True`` 时直接把默认行高设为该值。"""
+        self._min_row_height = max(6, int(px))
+        vh = self.verticalHeader()
+        if reset or vh.defaultSectionSize() < self._min_row_height:
+            vh.setDefaultSectionSize(self._min_row_height)
+
+    def refresh_qss_font(self):
+        super().refresh_qss_font()
+        self.set_min_row_height(getattr(self, "_min_row_height", _ROW_HEIGHT_FLOOR))
+
+    def _apply_zoom(self, factor: float):
+        super()._apply_zoom(factor)
+        self.set_min_row_height(getattr(self, "_min_row_height", _ROW_HEIGHT_FLOOR))
 
 
 class TestPlanWidget(QWidget):
@@ -1798,6 +2242,20 @@ class TestPlanWidget(QWidget):
         self._test_vars: dict[str, Any] = {}  # Lua 脚本共享变量
         self._lua_engine = None  # 当前运行的 Lua 引擎
         self._dark = False        # 当前是否深色主题（restyle_for_theme 的唯一写入点）
+        # 判决条件：主窗口注入「报文 hex → 解析器结构化结果」回调（None = 未注入）
+        self._parse_dict_provider = None
+        # 轮次执行状态（整表 N 轮 + 条目重复次数 + 轮间间隔）
+        self._round_count = ROUND_COUNT_DEFAULT
+        self._round_gap_ms = ROUND_GAP_MS_DEFAULT
+        self._round_total = ROUND_COUNT_DEFAULT
+        self._round_index = 0
+        self._attempt_index = 0
+        self._attempt_total = 1
+        self._round_started_at: datetime | None = None
+        self._round_gap_timer: QTimer | None = None
+        self._run_history: list[dict] = []
+        self._round_stats: list[dict] = []
+        self._attempt_started_at: datetime | None = None
         self.setup_ui()
 
     # ------------------------------------------------------------------
@@ -1880,6 +2338,35 @@ class TestPlanWidget(QWidget):
         self._apply_stop_on_fail_style()
         toolbar.addWidget(self.chk_stop_on_fail)
 
+        toolbar.addSpacing(10)
+        toolbar.addWidget(QLabel("轮次:"))
+        self.spin_rounds = QSpinBox()
+        self.spin_rounds.setRange(ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1])
+        self.spin_rounds.setValue(self._round_count)
+        self.spin_rounds.setToolTip(
+            "整表连续执行轮次：每轮按表格顺序跑全部测试项（后台监听项每轮跳过）"
+        )
+        self.spin_rounds.valueChanged.connect(self._on_round_settings_changed)
+        toolbar.addWidget(self.spin_rounds)
+
+        toolbar.addWidget(QLabel("轮间间隔(ms):"))
+        self.spin_round_gap = QSpinBox()
+        self.spin_round_gap.setRange(ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1])
+        self.spin_round_gap.setSingleStep(500)
+        self.spin_round_gap.setValue(self._round_gap_ms)
+        self.spin_round_gap.setToolTip(
+            "一轮结束到下一轮开始之间等待的毫秒数（0 = 不等待，立刻开下一轮）"
+        )
+        self.spin_round_gap.valueChanged.connect(self._on_round_settings_changed)
+        toolbar.addWidget(self.spin_round_gap)
+
+        self.lbl_round_status = QLabel(f"轮次: {self._round_count}")
+        self.lbl_round_status.setStyleSheet(
+            "QLabel { background-color: #E3F2FD; border: 1px solid #90CAF9; border-radius: 3px; "
+            "padding: 4px 8px; color: #1565C0; font-size: 11px; }"
+        )
+        toolbar.addWidget(self.lbl_round_status)
+
         toolbar.addStretch()
 
         self.btn_export = QPushButton("导出")
@@ -1917,7 +2404,7 @@ class TestPlanWidget(QWidget):
         main_layout.addWidget(hint_label)
 
         # ---- 测试项表格 ----
-        self.table = ZoomableTableWidget()
+        self.table = _TestPlanTable()
         self.table.setColumnCount(12)
         self.table.setHorizontalHeaderLabels(
             [
@@ -1940,19 +2427,9 @@ class TestPlanWidget(QWidget):
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         header.setStretchLastSection(False)
-        # 默认列宽
-        self.table.setColumnWidth(0, 40)
-        self.table.setColumnWidth(1, 120)
-        self.table.setColumnWidth(2, 180)
-        self.table.setColumnWidth(3, 60)
-        self.table.setColumnWidth(4, 50)
-        self.table.setColumnWidth(5, 60)
-        self.table.setColumnWidth(6, 70)
-        self.table.setColumnWidth(7, 180)
-        self.table.setColumnWidth(8, 60)
-        self.table.setColumnWidth(9, 60)
-        self.table.setColumnWidth(10, 70)
-        self.table.setColumnWidth(11, 180)
+        # 默认列宽（唯一来源 _DEFAULT_COL_WIDTHS；建完表后按表头/控件再适配）
+        for col, width in enumerate(_DEFAULT_COL_WIDTHS):
+            self.table.setColumnWidth(col, width)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().hide()
@@ -1962,9 +2439,44 @@ class TestPlanWidget(QWidget):
         table_font = QFont()
         table_font.setPointSize(8)
         self.table.setFont(table_font)
-        self.table.verticalHeader().setDefaultSectionSize(30)
+        self.table.verticalHeader().setDefaultSectionSize(_ROW_HEIGHT_FLOOR)
         self.table.itemChanged.connect(self._on_table_item_changed)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_table_context_menu)
+        # 空表时也先把列宽按表头文字适配（新行进表后再按控件校正）
+        self._fit_table_layout()
         main_layout.addWidget(self.table, 1)
+
+        # ---- 轮次统计（默认折叠：长跑时逐轮留证，用于定位「第几轮开始坏」）----
+        self.round_section = CollapsibleSection(
+            "轮次统计", expanded=False, key="test_plan_rounds"
+        )
+        round_body = QWidget()
+        round_layout = QVBoxLayout(round_body)
+        round_layout.setContentsMargins(0, 0, 0, 0)
+        self.round_table = QTableWidget(0, 7)
+        self.round_table.setHorizontalHeaderLabels(
+            ["轮次", "开始", "耗时(s)", "通过", "失败", "超时", "首个失败项"]
+        )
+        round_header = self.round_table.horizontalHeader()
+        round_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for col, width in enumerate(_ROUND_COL_WIDTHS):
+            self.round_table.setColumnWidth(col, width)
+        self.round_table.verticalHeader().setVisible(False)
+        self.round_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.round_table.setAlternatingRowColors(True)
+        self.round_table.setMaximumHeight(160)
+        round_layout.addWidget(self.round_table)
+        round_tools = QHBoxLayout()
+        round_tools.addStretch()
+        self.btn_clear_rounds = QPushButton("清空统计")
+        self.btn_clear_rounds.setToolTip("清空轮次统计表（不影响测试结果与日志）")
+        set_btn_icon(self.btn_clear_rounds, "clear")
+        self.btn_clear_rounds.clicked.connect(self._on_clear_round_stats)
+        round_tools.addWidget(self.btn_clear_rounds)
+        round_layout.addLayout(round_tools)
+        self.round_section.content_layout().addWidget(round_body)
+        main_layout.addWidget(self.round_section, 0)
 
         # ---- 日志输出区 ----
         log_group = QGroupBox("测试日志")
@@ -2002,22 +2514,22 @@ class TestPlanWidget(QWidget):
             worker.frame_received.connect(self._on_frame_received)
             worker.log_message.connect(self._on_serial_log)
 
+    def set_parse_dict_provider(self, fn):
+        """注入「报文 hex → 解析器结构化结果」回调（判决条件用）。
+
+        ``fn(frame_hex: str) -> dict | None``：主窗口按**当前协议**调解析器
+        （与单帧页/批量同一套分派，见 ``main_gui._test_plan_parse_dict``）。
+
+        未注入 / 解析失败 / 解析结果不是 dict ⇒ 判决判「无法判定」= 失败，
+        绝不冒充通过。
+        """
+        self._parse_dict_provider = fn
+
     def add_item(self, name: str, frame_hex: str):
         """从外部添加测试项（如协议组帧页面）"""
-        item = {
-            "name": name or "未命名",
-            "frame_hex": frame_hex,
-            "match_rule": frame_hex,
-            "match_mode": "HEX",
-            "timeout_ms": 2000,
-            "send_enabled": True,
-            "match_enabled": True,
-            "response_frame": "",
-            "persistent": False,
-            "match_count": 0,
-            "test_result": "未测",
-            "status": "待测",
-        }
+        item = coerce_item(
+            {"name": name or "未命名", "frame_hex": frame_hex, "match_rule": frame_hex}
+        )
         self._items.append(item)
         self._refresh_table()
         self._log(f"[添加] {item['name']}: {self._fmt_hex(item['frame_hex'])}")
@@ -2035,6 +2547,54 @@ class TestPlanWidget(QWidget):
     # ------------------------------------------------------------------
     # 表格刷新与控件绑定
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # 表格列宽/行高自适应（表头文字与单元格控件都不许被裁）
+    # ------------------------------------------------------------------
+    def _fit_table_columns(self):
+        """每列至少容纳「默认列宽 / 表头文字 / 单元格控件 sizeHint」。"""
+        header = self.table.horizontalHeader()
+        header.ensurePolished()
+        fm = header.fontMetrics()
+        for col in range(self.table.columnCount()):
+            h_item = self.table.horizontalHeaderItem(col)
+            text = h_item.text() if h_item is not None else ""
+            default = (
+                _DEFAULT_COL_WIDTHS[col]
+                if col < len(_DEFAULT_COL_WIDTHS)
+                else _DEFAULT_COL_WIDTHS[-1]
+            )
+            need = max(default, fm.horizontalAdvance(text) + _HEADER_PAD_H)
+            for row in range(self.table.rowCount()):
+                w = self.table.cellWidget(row, col)
+                if w is not None:
+                    w.ensurePolished()
+                    need = max(need, max(0, w.sizeHint().width()) + _CELL_PAD_H)
+            self.table.setColumnWidth(col, need)
+
+    def _fit_table_row_heights(self):
+        """统一行高下限：容纳所有单元格控件的实际高度（不低于 30px）。"""
+        self.table.ensurePolished()
+        need = max(
+            _ROW_HEIGHT_FLOOR, self.table.fontMetrics().height() + _CELL_PAD_V + 4
+        )
+        for row in range(self.table.rowCount()):
+            for col in range(self.table.columnCount()):
+                w = self.table.cellWidget(row, col)
+                if w is not None:
+                    w.ensurePolished()
+                    need = max(
+                        need,
+                        max(0, w.sizeHint().height()) + _CELL_PAD_V,
+                        max(0, w.minimumSizeHint().height()) + _CELL_PAD_V,
+                    )
+        self.table.set_min_row_height(need, reset=True)
+
+    def _fit_table_layout(self):
+        """列宽 + 行高一起适配（_refresh_table 与主题切换后调用）。"""
+        self._fit_table_columns()
+        self._fit_table_row_heights()
+
     def _refresh_table(self):
         self.table.blockSignals(True)
         self.table.setRowCount(len(self._items))
@@ -2046,7 +2606,12 @@ class TestPlanWidget(QWidget):
             no_item.setFlags(no_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.table.setItem(row, 0, no_item)
             # 名称
-            self.table.setItem(row, 1, QTableWidgetItem(item["name"]))
+            name_item = QTableWidgetItem(item["name"])
+            hints = [f"重复 {coerce_repeat_count(item.get('repeat_count'))} 次"]
+            if item.get("verdict"):
+                hints.append(f"判决 {vengine.summarize(item['verdict'])}")
+            name_item.setToolTip(" · ".join(hints))
+            self.table.setItem(row, 1, name_item)
             # 帧内容
             if is_lua:
                 script_preview = item.get("script", "")[:60].replace("\n", " ")
@@ -2142,6 +2707,7 @@ class TestPlanWidget(QWidget):
             resp_item.setFlags(resp_item.flags() | Qt.ItemFlag.ItemIsEditable)
             self.table.setItem(row, 11, resp_item)
         self.table.blockSignals(False)
+        self._fit_table_layout()
 
     def _set_status_style(self, item: QTableWidgetItem, status: str):
         if status == "测试中":
@@ -2258,6 +2824,108 @@ class TestPlanWidget(QWidget):
                 self._auto_save()
                 self._update_bg_status()
 
+    def _apply_round_settings(self):
+        """把方案级设置（整表轮次 / 轮间间隔）同步到工具栏控件（无控件时只存属性）。"""
+        for name, value in (
+            ("spin_rounds", self._round_count),
+            ("spin_round_gap", self._round_gap_ms),
+        ):
+            widget = getattr(self, name, None)
+            if widget is None:
+                continue
+            widget.blockSignals(True)
+            widget.setValue(int(value))
+            widget.blockSignals(False)
+
+    def _on_round_settings_changed(self, *_args):
+        """工具栏轮次/轮间间隔变化：同步属性（空闲时更新轮次显示）+ 落盘。"""
+        spin = getattr(self, "spin_rounds", None)
+        if spin is not None:
+            self._round_count = _clamp_int(
+                spin.value(), ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1], ROUND_COUNT_DEFAULT
+            )
+        spin_gap = getattr(self, "spin_round_gap", None)
+        if spin_gap is not None:
+            self._round_gap_ms = _clamp_int(
+                spin_gap.value(), ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1],
+                ROUND_GAP_MS_DEFAULT,
+            )
+        if not self._testing:
+            self._round_total = max(1, int(self._round_count))
+            self._update_round_status()
+        self._auto_save()
+
+    # ------------------------------------------------------------------
+    # 轮次统计表
+    # ------------------------------------------------------------------
+    def _clear_round_table(self):
+        table = getattr(self, "round_table", None)
+        if table is None:
+            return
+        table.setRowCount(0)
+
+    def _append_round_row(self, entry: dict):
+        """轮次统计表追加一行（轮次/开始/耗时/通过/失败/超时/首个失败项）。"""
+        table = getattr(self, "round_table", None)
+        if table is None:
+            return
+        row = table.rowCount()
+        table.insertRow(row)
+        values = [
+            entry.get("round"),
+            entry.get("started"),
+            entry.get("elapsed_s"),
+            entry.get("passed"),
+            entry.get("failed"),
+            entry.get("timeout"),
+            entry.get("first_fail", ""),
+        ]
+        for col, value in enumerate(values):
+            item = QTableWidgetItem(str(value if value is not None else ""))
+            if col in (0, 2, 3, 4, 5):
+                item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if col == 6 and value:
+                item.setForeground(QColor("#C62828"))
+            table.setItem(row, col, item)
+        table.scrollToBottom()
+
+    def _on_clear_round_stats(self):
+        """清空轮次统计（不动测试结果与日志）。"""
+        self._round_stats = []
+        self._clear_round_table()
+
+    # ------------------------------------------------------------------
+    # 表格右键菜单
+    # ------------------------------------------------------------------
+    def _on_table_context_menu(self, pos):
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        row = index.row()
+        menu = QMenu(self)
+        act_verdict = menu.addAction("判决条件…")
+        act_edit = menu.addAction("编辑测试项…")
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is act_verdict:
+            self._on_edit_verdict_row(row)
+        elif chosen is act_edit:
+            self.table.selectRow(row)
+            self._on_edit_item()
+
+    def _on_edit_verdict_row(self, row: int):
+        """为指定行编辑判决条件（右键菜单入口）。"""
+        if not (0 <= row < len(self._items)):
+            return
+        dlg = VerdictDialog(self._items[row].get("verdict"), parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._items[row]["verdict"] = dlg.get_verdict()
+            self._log(
+                f"[判决] 第 {row + 1} 行 {self._items[row].get('name', '')}: "
+                f"{vengine.summarize(self._items[row]['verdict'])}"
+            )
+            self._refresh_table()
+            self._auto_save()
+
     def _on_clear_background(self):
         """清空所有后台监听项的匹配计数和状态"""
         count = 0
@@ -2333,25 +3001,10 @@ class TestPlanWidget(QWidget):
         if not path:
             return
         try:
-            export_data = [
-                {
-                    "name": item["name"],
-                    "frame_hex": item["frame_hex"],
-                    "match_rule": item["match_rule"],
-                    "match_mode": item["match_mode"],
-                    "timeout_ms": item["timeout_ms"],
-                    "send_enabled": item.get("send_enabled", True),
-                    "match_enabled": item["match_enabled"],
-                    "response_frame": item.get("response_frame", ""),
-                    "persistent": item.get("persistent", False),
-                    "is_lua_script": item.get("is_lua_script", False),
-                    "script": item.get("script", ""),
-                }
-                for item in self._items
-            ]
+            payload = plan_to_payload(self._items, self._round_count, self._round_gap_ms)
             with open(path, "w", encoding="utf-8") as f:
-                json.dump(export_data, f, ensure_ascii=False, indent=2)
-            self._log(f"[导出] 已保存 {len(export_data)} 项到 {path}")
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            self._log(f"[导出] 已保存 {len(payload['items'])} 项到 {path}")
         except Exception as e:
             QMessageBox.critical(self, "导出失败", str(e))
 
@@ -2364,33 +3017,18 @@ class TestPlanWidget(QWidget):
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            if not isinstance(data, list):
-                QMessageBox.warning(self, "导入失败", "文件格式错误：应为 JSON 数组")
+            items, settings = plan_from_payload(data)
+            if not items and not isinstance(data, (list, dict)):
+                QMessageBox.warning(
+                    self, "导入失败", "文件格式错误：应为 JSON 数组或含 items 的对象"
+                )
                 return
-            imported = 0
-            for entry in data:
-                if not isinstance(entry, dict):
-                    continue
-                item = {
-                    "name": entry.get("name", "未命名"),
-                    "frame_hex": entry.get("frame_hex", ""),
-                    "match_rule": entry.get("match_rule", entry.get("frame_hex", "")),
-                    "match_mode": entry.get("match_mode", "HEX"),
-                    "timeout_ms": entry.get("timeout_ms", 2000),
-                    "send_enabled": entry.get("send_enabled", True),
-                    "match_enabled": entry.get("match_enabled", True),
-                    "response_frame": entry.get("response_frame", ""),
-                    "persistent": entry.get("persistent", False),
-                    "is_lua_script": entry.get("is_lua_script", False),
-                    "script": entry.get("script", ""),
-                    "match_count": entry.get("match_count", 0),
-                    "test_result": "未测",
-                    "status": "待测",
-                }
-                self._items.append(item)
-                imported += 1
+            self._items.extend(items)
+            self._round_count = settings["round_count"]
+            self._round_gap_ms = settings["round_gap_ms"]
+            self._apply_round_settings()
             self._refresh_table()
-            self._log(f"[导入] 已从 {path} 导入 {imported} 项")
+            self._log(f"[导入] 已从 {path} 导入 {len(items)} 项")
             self._auto_save()
             self._update_bg_status()
         except Exception as e:
@@ -2425,6 +3063,7 @@ class TestPlanWidget(QWidget):
                 test_items=self._items,
                 test_log=log_text,
                 test_start_time=start_time,
+                round_history=self._run_history,
                 test_end_time=end_time,
             )
             self._log(f"[导出报告] 已导出到 {file_path}")
@@ -2452,6 +3091,7 @@ class TestPlanWidget(QWidget):
         if row < 0 or row >= len(self._items):
             return
         self._current_test_index = row
+        self._stop_requested = False
         item = self._items[row]
         self._run_single_test(row, item, sequential=False)
 
@@ -2468,19 +3108,41 @@ class TestPlanWidget(QWidget):
         if not self._serial_worker.is_open():
             QMessageBox.warning(self, "错误", "串口未打开，请先打开串口")
             return
+        # 读取工具栏设置（控件缺失时沿用属性值，便于 headless 测试）
+        spin = getattr(self, "spin_rounds", None)
+        if spin is not None:
+            self._round_count = _clamp_int(
+                spin.value(), ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1], ROUND_COUNT_DEFAULT
+            )
+        spin_gap = getattr(self, "spin_round_gap", None)
+        if spin_gap is not None:
+            self._round_gap_ms = _clamp_int(
+                spin_gap.value(), ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1],
+                ROUND_GAP_MS_DEFAULT,
+            )
+        self._round_total = max(1, int(self._round_count))
         self._testing = True
         self._stop_requested = False
         self._test_start_time = datetime.now()  # 记录测试开始时间
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self._current_test_index = 0
+        self._attempt_index = 0
+        self._attempt_total = 1
+        self._run_history = []
+        self._round_stats = []
+        self._clear_round_table()
         # 重置后台监听计数，强制启用匹配
         for p in self._items:
             if p.get("persistent"):
                 p["match_count"] = 0
                 p["match_enabled"] = True
         self._log("=" * 40)
-        self._log("[测试开始] 顺序执行测试项...")
+        self._log(
+            f"[测试开始] 整表 {self._round_total} 轮"
+            + (f"，轮间间隔 {self._round_gap_ms}ms" if self._round_gap_ms else "")
+            + "，顺序执行测试项..."
+        )
         self._update_bg_status()
         # 重置 Lua 测试变量
         self._test_vars = {}
@@ -2499,13 +3161,14 @@ class TestPlanWidget(QWidget):
         ]
         if bg_no_match:
             self._log(f"[后台监听] 警告: 已强制启用匹配: {', '.join(bg_no_match)}")
-        self._refresh_table()
-        self._execute_next()
+        self._begin_round(0)
 
     def _on_stop_test(self):
         self._stop_requested = True
         if self._wait_timer and self._wait_timer.isActive():
             self._wait_timer.stop()
+        if self._round_gap_timer is not None and self._round_gap_timer.isActive():
+            self._round_gap_timer.stop()
         # 停止正在运行的 Lua 引擎
         if self._lua_engine:
             self._lua_engine.request_stop()
@@ -2524,10 +3187,57 @@ class TestPlanWidget(QWidget):
                 p["status"] = "待测"
         self._refresh_table()
         self._log("[测试停止] 用户手动停止")
+        self._update_round_status()
         self._update_bg_status()
 
+    # ------------------------------------------------------------------
+    # 轮次执行（整表 N 轮 + 条目重复次数 + 轮间间隔）
+    # ------------------------------------------------------------------
+    def _begin_round(self, index: int):
+        """开始第 ``index``（0 基）轮：清本轮结果、记开始时间、跑第一条。"""
+        if self._stop_requested or not self._testing:
+            return
+        self._round_index = max(0, int(index))
+        self._current_test_index = 0
+        self._attempt_index = 0
+        self._attempt_total = 1
+        self._round_started_at = datetime.now()
+        for item in self._items:
+            item["test_result"] = "未测"
+            item["status"] = "待测"
+        self._refresh_table()
+        self._log("=" * 40)
+        self._log(f"[轮 {self._round_index + 1}/{self._round_total}] 开始")
+        self._update_round_status()
+        self._execute_next()
+
+    def _attempt_tag(self, row: int) -> str:
+        """日志前缀 ``[轮 r/N][项 i/M][重复 k/K]``（非测试中时只给项号）。"""
+        tag = f"[项 {row + 1}/{max(1, len(self._items))}]"
+        if self._testing:
+            tag = f"[轮 {self._round_index + 1}/{self._round_total}]" + tag
+            if self._attempt_total > 1:
+                tag += f"[重复 {self._attempt_index + 1}/{self._attempt_total}]"
+        return tag
+
+    def _update_round_status(self):
+        """更新工具栏「第 r/N 轮 · 项 i/M · 重复 k/K」标签。"""
+        label = getattr(self, "lbl_round_status", None)
+        if label is None:
+            return
+        if self._testing:
+            text = (
+                f"第 {self._round_index + 1}/{self._round_total} 轮"
+                f" · 项 {self._current_test_index + 1}/{max(1, len(self._items))}"
+            )
+            if self._attempt_total > 1:
+                text += f" · 重复 {self._attempt_index + 1}/{self._attempt_total}"
+        else:
+            text = f"轮次: {self._round_total}"
+        label.setText(text)
+
     def _execute_next(self):
-        if self._stop_requested:
+        if self._stop_requested or not self._testing:
             return
         while self._current_test_index < len(self._items):
             item = self._items[self._current_test_index]
@@ -2536,22 +3246,154 @@ class TestPlanWidget(QWidget):
                 continue
             break
         if self._current_test_index >= len(self._items):
-            self._finish_test()
+            self._end_round()
             return
         item = self._items[self._current_test_index]
+        self._attempt_index = 0
+        # 重复次数只对「帧类」测试项生效；Lua 项每轮执行一次（PRD FR-1）
+        self._attempt_total = (
+            1 if item.get("is_lua_script") else coerce_repeat_count(item.get("repeat_count"))
+        )
+        self._attempt_started_at = datetime.now()
+        self._update_round_status()
         self._run_single_test(self._current_test_index, item, sequential=True)
+
+    def _after_attempt(self, result: str, detail_lines=None):
+        """一次「发送→等待→判定」结束后的**唯一推进点**（轮/项/重复都走这里）。
+
+        单条测试（非顺序测试）也走这里记结果——只是不推进轮次。
+        """
+        row = self._current_test_index
+        item = self._items[row] if 0 <= row < len(self._items) else None
+        started = self._attempt_started_at or datetime.now()
+        elapsed_ms = max(0, int((datetime.now() - started).total_seconds() * 1000))
+        if item is not None:
+            item["status"] = "已测试"
+            item["test_result"] = result
+            self._refresh_table_row(row)
+        self._run_history.append(
+            {
+                "round": self._round_index + 1,
+                "item_index": row + 1,
+                "item_name": item["name"] if item else "",
+                "attempt": self._attempt_index + 1,
+                "attempts": self._attempt_total,
+                "result": result,
+                "elapsed_ms": elapsed_ms,
+                "verdict_lines": list(detail_lines or []),
+                "tx_hex": getattr(self, "_last_sent_hex", ""),
+                "rx_hex": item.get("last_rx_hex", "") if item else "",
+            }
+        )
+        if len(self._run_history) > RUN_HISTORY_LIMIT:
+            del self._run_history[: len(self._run_history) - RUN_HISTORY_LIMIT]
+        if not self._testing or self._stop_requested:
+            return
+        failed = result not in ("通过", "延时到")
+        if failed and self.chk_stop_on_fail.isChecked():
+            self._log("[测试停止] 失败时停止已启用")
+            # 本轮已中止：也记一行轮次统计（首个失败项就是它），再收尾
+            self._end_round(aborted=True)
+            self._finish_test()
+            return
+        if failed:
+            if self._attempt_total > 1:
+                self._log(
+                    f"{self._attempt_tag(row)} 该项本轮失败，跳过剩余 "
+                    f"{self._attempt_total - self._attempt_index - 1} 次重复"
+                )
+            self._current_test_index += 1
+            self._attempt_index = 0
+            self._execute_next()
+            return
+        if self._attempt_index + 1 < self._attempt_total:
+            self._attempt_index += 1
+            self._attempt_started_at = datetime.now()
+            self._update_round_status()
+            self._run_single_test(row, item, sequential=True)
+            return
+        self._current_test_index += 1
+        self._attempt_index = 0
+        self._execute_next()
+
+    def _end_round(self, aborted: bool = False):
+        """一轮跑完（或失败时停止而中止）：记统计、写日志、按需进入下一轮。"""
+        round_no = self._round_index + 1
+        started = self._round_started_at or datetime.now()
+        elapsed = max(0.0, (datetime.now() - started).total_seconds())
+        active = [
+            (idx, it) for idx, it in enumerate(self._items) if not it.get("persistent")
+        ]
+        counts = {"通过": 0, "失败": 0, "超时": 0, "延时到": 0, "未测": 0}
+        first_fail = ""
+        for idx, it in active:
+            res = it.get("test_result", "未测")
+            counts[res] = counts.get(res, 0) + 1
+            if not first_fail and res not in ("通过", "延时到", "未测"):
+                first_fail = f"#{idx + 1} {it.get('name', '')}"
+        entry = {
+            "round": round_no,
+            "started": started.strftime("%H:%M:%S"),
+            "elapsed_s": round(elapsed, 1),
+            "passed": counts["通过"] + counts["延时到"],
+            "failed": counts["失败"] + counts["超时"],
+            "timeout": counts["超时"],
+            "first_fail": first_fail,
+        }
+        self._round_stats.append(entry)
+        self._append_round_row(entry)
+        self._log(
+            f"[轮 {round_no}/{self._round_total} 完成] 通过 {entry['passed']}"
+            f" · 失败 {counts['失败']} · 超时 {counts['超时']}"
+            f" · 延时到 {counts['延时到']} · 耗时 {elapsed:.1f}s"
+            + (f" · 首个失败项 {first_fail}" if first_fail else "")
+        )
+        self._update_round_status()
+        if aborted:
+            return
+        if self._round_index + 1 < self._round_total:
+            if self._round_gap_ms > 0:
+                self._log(
+                    f"[轮间间隔] 等待 {self._round_gap_ms}ms 后开始第 {round_no + 1} 轮"
+                )
+                self._ensure_round_gap_timer().start(int(self._round_gap_ms))
+            else:
+                self._begin_round(self._round_index + 1)
+            return
+        self._finish_test()
+
+    def _ensure_round_gap_timer(self) -> QTimer:
+        if self._round_gap_timer is None:
+            self._round_gap_timer = QTimer(self)
+            self._round_gap_timer.setSingleShot(True)
+            self._round_gap_timer.timeout.connect(self._on_round_gap_timeout)
+        return self._round_gap_timer
+
+    def _on_round_gap_timeout(self):
+        if self._stop_requested or not self._testing:
+            return
+        self._begin_round(self._round_index + 1)
 
     def _finish_test(self):
         self._testing = False
         self._test_end_time = datetime.now()  # 记录测试结束时间
+        if self._round_gap_timer is not None and self._round_gap_timer.isActive():
+            self._round_gap_timer.stop()
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         # 输出后台监听统计
         for p in self._items:
             if p.get("persistent") and p.get("match_count", 0) > 0:
                 self._log(f"[后台统计] {p['name']}: 匹配 {p['match_count']} 次")
-        self._log("[测试完成] 所有测试项执行结束")
+        total = len(self._run_history)
+        ok = sum(1 for h in self._run_history if h["result"] in ("通过", "延时到"))
+        rate = (ok / total * 100.0) if total else 0.0
+        self._log(
+            f"[测试完成] 共 {len(self._round_stats)} 轮 · 执行 {total} 次"
+            f" · 通过 {ok} · 成功率 {rate:.1f}%"
+        )
         self._log("=" * 40)
+        self._update_round_status()
         self._update_bg_status()
 
     def _run_single_test(
@@ -2559,7 +3401,10 @@ class TestPlanWidget(QWidget):
     ):
         item["status"] = "测试中"
         item["test_result"] = "未测"
+        item["last_rx_hex"] = ""
         self._refresh_table_row(row)
+        self._update_round_status()
+        tag = self._attempt_tag(row)
 
         # Lua 脚本项：在子线程中执行
         if item.get("is_lua_script", False):
@@ -2571,10 +3416,10 @@ class TestPlanWidget(QWidget):
         timeout = item.get("timeout_ms", 2000)
         if send_enabled:
             self._log(
-                f"[{row + 1}] 发送 -> {item['name']}: {self._fmt_hex(frame)} (超时 {timeout}ms)"
+                f"{tag} 发送 -> {item['name']}: {self._fmt_hex(frame)} (超时 {timeout}ms)"
             )
         else:
-            self._log(f"[{row + 1}] 等待 -> {item['name']} (仅监听，超时 {timeout}ms)")
+            self._log(f"{tag} 等待 -> {item['name']} (仅监听，超时 {timeout}ms)")
         self._waiting_for_response = True
         self._any_frame_received = False
         if send_enabled:
@@ -2586,61 +3431,40 @@ class TestPlanWidget(QWidget):
             return
         self._waiting_for_response = False
         row = self._current_test_index
+        result = "超时"
         if 0 <= row < len(self._items):
             item = self._items[row]
-            item["status"] = "已测试"
+            tag = self._attempt_tag(row)
             is_pure_wait = not item.get("send_enabled", True) and not item.get(
                 "match_enabled", True
             )
             if is_pure_wait:
-                item["test_result"] = "延时到"
+                result = "延时到"
                 self._log(
-                    f"[{row + 1}] 结果 -> 延时到 (纯等待 {item.get('timeout_ms', 2000)}ms)"
+                    f"{tag} 结果 -> 延时到 (纯等待 {item.get('timeout_ms', 2000)}ms)"
                 )
             elif self._any_frame_received:
-                item["test_result"] = "失败"
-                self._log(f"[{row + 1}] 结果 -> 失败 (超时时间内收到帧但规则均不匹配)")
+                result = "失败"
+                self._log(f"{tag} 结果 -> 失败 (超时时间内收到帧但规则均不匹配)")
             else:
-                item["test_result"] = "超时"
                 self._log(
-                    f"[{row + 1}] 结果 -> 超时 (>{item.get('timeout_ms', 2000)}ms 无响应)"
+                    f"{tag} 结果 -> 超时 (>{item.get('timeout_ms', 2000)}ms 无响应)"
                 )
-            self._refresh_table_row(row)
-            if (
-                self._testing
-                and self.chk_stop_on_fail.isChecked()
-                and item["test_result"] == "失败"
-            ):
-                self._log("[测试停止] 失败时停止已启用")
-                self._finish_test()
-                return
         self._any_frame_received = False
-        if self._testing:
-            self._current_test_index += 1
-            self._execute_next()
+        self._after_attempt(result)
 
     def _run_lua_script(self, row: int, item: dict[str, Any]):
         """在子线程中执行 Lua 脚本"""
         if not LUA_AVAILABLE:
-            self._log(f"[{row + 1}] Lua错误 -> lupa 库未安装，请运行: pip install lupa")
-            item["test_result"] = "失败"
-            item["status"] = "已测试"
-            self._refresh_table_row(row)
-            if self._testing:
-                self._current_test_index += 1
-                self._execute_next()
+            self._log(f"{self._attempt_tag(row)} Lua错误 -> lupa 库未安装，请运行: pip install lupa")
+            self._after_attempt("失败")
             return
         script = item.get("script", "")
         if not script:
-            self._log(f"[{row + 1}] Lua错误 -> 脚本内容为空")
-            item["test_result"] = "失败"
-            item["status"] = "已测试"
-            self._refresh_table_row(row)
-            if self._testing:
-                self._current_test_index += 1
-                self._execute_next()
+            self._log(f"{self._attempt_tag(row)} Lua错误 -> 脚本内容为空")
+            self._after_attempt("失败")
             return
-        self._log(f"[{row + 1}] Lua -> 执行脚本: {item['name']}")
+        self._log(f"{self._attempt_tag(row)} Lua -> 执行脚本: {item['name']}")
         self._lua_engine = LuaScriptEngine()
         self._lua_engine.set_serial_worker(self._serial_worker)
         self._lua_engine.set_test_vars(self._test_vars)
@@ -2678,30 +3502,15 @@ class TestPlanWidget(QWidget):
             except RuntimeError:
                 pass
         if 0 <= row < len(self._items):
-            item = self._items[row]
-            item["status"] = "已测试"
             if success:
-                item["test_result"] = "通过"
-                self._log(f"[{row + 1}] Lua -> 完成: {result}")
+                self._log(f"{self._attempt_tag(row)} Lua -> 完成: {result}")
             else:
-                item["test_result"] = "失败"
-                self._log(f"[{row + 1}] Lua -> 失败: {result}")
-            # 同步 Lua 测试变量
-            if self._lua_engine:
-                self._test_vars = self._lua_engine._test_vars
-            self._refresh_table_row(row)
-            if (
-                self._testing
-                and self.chk_stop_on_fail.isChecked()
-                and item["test_result"] == "失败"
-            ):
-                self._log("[测试停止] 失败时停止已启用")
-                self._finish_test()
-                return
+                self._log(f"{self._attempt_tag(row)} Lua -> 失败: {result}")
+        # 同步 Lua 测试变量
+        if self._lua_engine:
+            self._test_vars = self._lua_engine._test_vars
         self._lua_engine = None
-        if self._testing:
-            self._current_test_index += 1
-            self._execute_next()
+        self._after_attempt("通过" if success else "失败")
 
     def _on_serial_log(self, msg: str):
         """将串口收发日志同步到测试日志，方便调试等待场景"""
@@ -2748,6 +3557,47 @@ class TestPlanWidget(QWidget):
         if check_count > 0 and match_count == 0:
             self._log(f"[后台] 已检查 {check_count} 个后台项，均不匹配")
 
+    def _judge_verdict(self, item: dict, received_hex: str):
+        """按 item 的判决条件判定收到的帧 → ``(ok|None, 明细行)``。
+
+        - 未设条件 ⇒ ``(True, [])``（只看匹配规则，行为与改动前一致）
+        - 无解析器 / 解析异常 / 解析结果为空 ⇒ ``(None, ["无法判定：…"])``
+          —— 上层按**失败**处理，绝不冒充通过
+        """
+        verdict = vengine.normalize_verdict(item.get("verdict"))
+        if not verdict:
+            return True, []
+        if self._parse_dict_provider is None:
+            return None, ["无法判定：未注入解析器（主窗口未提供判决解析回调）"]
+        try:
+            parse_result = self._parse_dict_provider(received_hex)
+        except Exception as exc:  # noqa: BLE001 —— 判决失败必须外显
+            return None, [f"无法判定：解析异常（{type(exc).__name__}: {exc}）"]
+        res = vengine.evaluate(verdict["conditions"], verdict["logic"], parse_result)
+        return res.ok, list(res.lines or [])
+
+    def _log_verdict(self, row: int, ok, lines) -> None:
+        """把判决逐条明细写进日志（通过也写，便于事后核查依据）。"""
+        if not lines:
+            return
+        tag = self._attempt_tag(row)
+        for line in lines:
+            self._log(f"{tag} 判决 {line}")
+        summary = ""
+        if 0 <= row < len(self._items):
+            summary = vengine.summarize(self._items[row].get("verdict"))
+        text = "通过" if ok is True else ("不通过" if ok is False else "无法判定")
+        self._log(f"{tag} 判决结果 -> {text}（{summary or '无'}）")
+
+    def _send_auto_response(self, row: int, item: dict) -> None:
+        """匹配/判决通过后发送该项配置的「响应帧」（原有行为）。"""
+        resp_frame = process_response_frame(item.get("response_frame", ""))
+        if not resp_frame:
+            return
+        self._log(f"{self._attempt_tag(row)} 响应 -> {self._fmt_hex(resp_frame)}")
+        if self._serial_worker is not None:
+            self._serial_worker.send_hex_string(resp_frame)
+
     def _on_frame_received(self, frame: bytes):
         received_hex = frame.hex().upper()
 
@@ -2757,29 +3607,31 @@ class TestPlanWidget(QWidget):
             if 0 <= row < len(self._items):
                 item = self._items[row]
                 self._any_frame_received = True
-                self._log(f"[{row + 1}] 接收 <- {self._fmt_hex(received_hex)}")
+                self._log(f"{self._attempt_tag(row)} 接收 <- {self._fmt_hex(received_hex)}")
 
                 if not item.get("match_enabled", True):
                     # 未启用匹配
                     if item.get("send_enabled", True):
-                        # 发送帧模式：收到任意响应即通过
+                        # 发送帧模式：收到任意响应即进入判决（无判决条件 = 直接通过）
                         self._waiting_for_response = False
                         if self._wait_timer and self._wait_timer.isActive():
                             self._wait_timer.stop()
-                        item["test_result"] = "通过"
-                        item["status"] = "已测试"
-                        self._log(f"[{row + 1}] 结果 -> 通过 (未启用匹配)")
-                        resp_raw = item.get("response_frame", "")
-                        resp_frame = process_response_frame(resp_raw)
-                        if resp_frame:
+                        item["last_rx_hex"] = received_hex
+                        ok, lines = self._judge_verdict(item, received_hex)
+                        self._log_verdict(row, ok, lines)
+                        if ok is True:
                             self._log(
-                                f"[{row + 1}] 响应 -> {self._fmt_hex(resp_frame)}"
+                                f"{self._attempt_tag(row)} 结果 -> 通过 (未启用匹配)"
                             )
-                            self._serial_worker.send_hex_string(resp_frame)
-                        self._refresh_table_row(row)
-                        if self._testing:
-                            self._current_test_index += 1
-                            self._execute_next()
+                            self._send_auto_response(row, item)
+                            self._after_attempt("通过", lines)
+                        else:
+                            reason = "判决不符" if ok is False else "无法判定"
+                            self._log(
+                                f"{self._attempt_tag(row)} 结果 -> 失败"
+                                f" ({reason}；未启用匹配)"
+                            )
+                            self._after_attempt("失败", lines)
                         return
                     else:
                         # 纯等待模式：忽略帧，仅靠超时结束
@@ -2791,22 +3643,21 @@ class TestPlanWidget(QWidget):
                 mode = item.get("match_mode", "HEX")
                 rule = item.get("match_rule", "")
                 if self._match_frame(rule, received_hex, mode):
-                    # 匹配成功：停止等待，标记通过
+                    # 匹配成功：停等 → 判决 → 推进（判决不符立即判失败，不再等后续帧）
                     self._waiting_for_response = False
                     if self._wait_timer and self._wait_timer.isActive():
                         self._wait_timer.stop()
-                    item["test_result"] = "通过"
-                    item["status"] = "已测试"
-                    self._log(f"[{row + 1}] 结果 -> 通过")
-                    resp_raw = item.get("response_frame", "")
-                    resp_frame = process_response_frame(resp_raw)
-                    if resp_frame:
-                        self._log(f"[{row + 1}] 响应 -> {self._fmt_hex(resp_frame)}")
-                        self._serial_worker.send_hex_string(resp_frame)
-                    self._refresh_table_row(row)
-                    if self._testing:
-                        self._current_test_index += 1
-                        self._execute_next()
+                    item["last_rx_hex"] = received_hex
+                    ok, lines = self._judge_verdict(item, received_hex)
+                    self._log_verdict(row, ok, lines)
+                    if ok is True:
+                        self._log(f"{self._attempt_tag(row)} 结果 -> 通过")
+                        self._send_auto_response(row, item)
+                        self._after_attempt("通过", lines)
+                    else:
+                        reason = "判决不符" if ok is False else "无法判定"
+                        self._log(f"{self._attempt_tag(row)} 结果 -> 失败 ({reason})")
+                        self._after_attempt("失败", lines)
                     return
                 else:
                     # 匹配失败 → 转到后台任务检查
@@ -2951,6 +3802,7 @@ class TestPlanWidget(QWidget):
             self._apply_stop_on_fail_style()
             self._apply_table_check_style()
             self._update_bg_status()
+            self._fit_table_layout()
         except RuntimeError:
             pass
 
@@ -3000,6 +3852,8 @@ class TestPlanWidget(QWidget):
         self._stop_requested = True
         if self._wait_timer and self._wait_timer.isActive():
             self._wait_timer.stop()
+        if self._round_gap_timer is not None and self._round_gap_timer.isActive():
+            self._round_gap_timer.stop()
         self._testing = False
         self._waiting_for_response = False
 
@@ -3016,24 +3870,9 @@ class TestPlanWidget(QWidget):
     def _auto_save(self):
         """自动保存当前方案到配置指定的文件"""
         try:
-            export_data = [
-                {
-                    "name": item["name"],
-                    "frame_hex": item["frame_hex"],
-                    "match_rule": item["match_rule"],
-                    "match_mode": item["match_mode"],
-                    "timeout_ms": item["timeout_ms"],
-                    "send_enabled": item.get("send_enabled", True),
-                    "match_enabled": item["match_enabled"],
-                    "response_frame": item.get("response_frame", ""),
-                    "persistent": item.get("persistent", False),
-                    "is_lua_script": item.get("is_lua_script", False),
-                    "script": item.get("script", ""),
-                }
-                for item in self._items
-            ]
+            payload = plan_to_payload(self._items, self._round_count, self._round_gap_ms)
             with open(self._file_path, "w", encoding="utf-8") as f:
-                json.dump(export_data, f, ensure_ascii=False, indent=2)
+                json.dump(payload, f, ensure_ascii=False, indent=2)
         except Exception as e:
             print(f"[测试方案自动保存失败] {e}")
 
@@ -3044,32 +3883,21 @@ class TestPlanWidget(QWidget):
         try:
             with open(self._file_path, encoding="utf-8") as f:
                 data = json.load(f)
-            if not isinstance(data, list):
+            items, settings = plan_from_payload(data)
+            if not items and not isinstance(data, (list, dict)):
                 return
-            self._items = []
-            for entry in data:
-                if not isinstance(entry, dict):
-                    continue
-                item = {
-                    "name": entry.get("name", "未命名"),
-                    "frame_hex": entry.get("frame_hex", ""),
-                    "match_rule": entry.get("match_rule", entry.get("frame_hex", "")),
-                    "match_mode": entry.get("match_mode", "HEX"),
-                    "timeout_ms": entry.get("timeout_ms", 2000),
-                    "send_enabled": entry.get("send_enabled", True),
-                    "match_enabled": entry.get("match_enabled", True),
-                    "response_frame": entry.get("response_frame", ""),
-                    "persistent": entry.get("persistent", False),
-                    "is_lua_script": entry.get("is_lua_script", False),
-                    "script": entry.get("script", ""),
-                    "match_count": entry.get("match_count", 0),
-                    "test_result": "未测",
-                    "status": "待测",
-                }
-                self._items.append(item)
+            self._items = items
+            self._round_count = settings["round_count"]
+            self._round_gap_ms = settings["round_gap_ms"]
+            self._apply_round_settings()
             self._refresh_table()
             self._log(
                 f"[自动加载] 已从 {self._file_path.name} 加载 {len(self._items)} 项"
+                + (
+                    f"（整表 {self._round_count} 轮 / 轮间 {self._round_gap_ms}ms）"
+                    if self._round_count > 1 or self._round_gap_ms
+                    else ""
+                )
             )
             self._update_bg_status()
         except Exception as e:

@@ -1,0 +1,5 @@
+{"file": ".trellis/spec/frontend/index.md", "reason": "检查主题/懒加载/配色硬约束是否被违反（判决对话框、轮次统计面板）"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "检查布局预算（折叠控件、按钮不裁字、表格列宽自适应）与 PySide6 陷阱"}
+{"file": ".trellis/tasks/12-15-test-plan-rounds-verdicts/research/phase-frame.md", "reason": "判决 golden：12 条条件全过 + 变异点名（检查测试是否真的覆盖）"}
+{"file": ".trellis/tasks/12-15-test-plan-rounds-verdicts/design.md", "reason": "逐条核对实现是否偏离契约（推进收口、ok=None 诚实性、v2 兼容）"}
+{"file": ".trellis/tasks/12-15-test-plan-rounds-verdicts/prd.md", "reason": "验收标准逐条核对（轮次/重复/间隔/失败停止/报告/兼容）"}

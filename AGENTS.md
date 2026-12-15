@@ -2441,6 +2441,33 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
       已验证四版皆错。生成器 `tools/gen_dlt645_csg21_di.py` 是唯一入口，**不要手改生成物**。
     - 回归：`test/test_dlt645_csg21.py`（表结构不变量 / 费率族 / 时间序号与 DI0 一致 / 现场曲线帧 4 点）。
 
+105. **测试方案页：多轮次执行 + 结构化判决条件（1.26.41 起，改 `test_plan_widget` / `verdict_engine.py` 前必读）**：
+    - **判决输入是解析器的结构化结果，不是屏幕文字**：主窗口注入
+      `set_parse_dict_provider(main_gui._test_plan_parse_dict)`（按当前协议 `parse`）；
+      `verdict_engine.py` 是纯逻辑（无 Qt），负责「嵌套 dict/list → 可判定行 → 条件求值」。
+    - **叶子判定必须按「键全部是元数据」**（`LEAF_KEYS`），不能按「含原始值」：南网相位帧里
+      `相位信息 = {"原始值": "0242", "相序类型": …, "相线特征": …}` 含 `原始值` 但**不是叶子**；
+      按「含原始值即叶子」判会把 6 个可判字段整段吞掉（变异反证：改回 `any(...)` → 27 项变红）。
+    - **分组锚点** `ANCHOR_FIELDS`（从节点地址/节点地址/…）→ `(group, group_index)`；
+      条件分组支持 `#N`（第 N 个节点）与地址文本（忽略大小写/前导零）。相位识别 12 条 golden 见
+      `.trellis/tasks/12-15-test-plan-rounds-verdicts/research/phase-frame.md`。
+    - **诚实性**：无 provider / 解析异常 / 解析结果为空 ⇒ `ok=None` ⇒ 判**失败**并写「无法判定」，
+      禁止当通过。
+    - **轮次推进只有一个出口** `_after_attempt(result, detail_lines)`：`_on_frame_received`（两处）、
+      `_on_test_timeout`、`_run_lua_script`、`_on_lua_finished` 全部改调它；新增分支别再自己
+      `_current_test_index += 1`（轮/项/重复计数会漂移）。
+    - **单条测试（非顺序）也走 `_after_attempt`**：先记结果/历史，再 `if not self._testing or self._stop_requested: return`；
+      `_on_send_single` 必须复位 `_stop_requested=False`（否则上次「停止」会让单条测试结果不更新）。
+    - **失败时停止**走 `_end_round(aborted=True)` + `_finish_test()`：中止轮也要在统计表留一行（首个失败项就是它）。
+    - **v2 落盘**：`test_plan.json` 写 `{"version":2,"round_count","round_gap_ms","items":[…]}`；
+      `plan_from_payload` 兼容旧数组（`templates/test_templates.py` 也吃 `dict["items"]`）。
+      运行态字段（`status`/`test_result`/`last_rx_hex`）**不落盘**。
+    - **`response_frame` 是「匹配成功后自动发送的响应帧」配置，不是收到的帧**；收到的帧记运行态
+      `item["last_rx_hex"]` + 日志，**别覆盖配置**。
+    - 回归：`test/test_verdict_engine.py`（68 项）+ `test/test_test_plan_rounds.py`（71 项）+
+      既有 `test_test_plan_widget/parse_and_contains/log_window`；变异反证 5 条（叶子判定 / 重复写死 1 /
+      轮间间隔忽略 / 判决不通过当通过 / 无解析器当通过）全部变红后逐字节还原。
+
 ## 9. 开发原则
 1. **协议定义优先**：遇到不确定的协议字段、字节序、校验范围，**先查 §5 对应文档**，不要凭记忆或猜测。
 2. **PDF 文档用 pdf skill 检索**：645 补遗、IEC 62056-46、DLT645 原始标准都是 PDF，调用 pdf skill 而非人工翻阅。

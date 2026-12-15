@@ -4455,6 +4455,8 @@ class MainWindow(QMainWindow):
             file_path=self._file_paths.get("test_plan"),
         )
         self.test_plan_tab.set_serial_worker(self.serial_worker)
+        # 判决条件：按当前协议把一帧解析成结构化 dict（页面不 import 解析器）
+        self.test_plan_tab.set_parse_dict_provider(self._test_plan_parse_dict)
         self._test_plan_tab_index = self.tab_widget.addTab(
             self.test_plan_tab, app_icons.load_icon("clipboard-list"), "测试方案"
         )
@@ -8544,6 +8546,28 @@ class MainWindow(QMainWindow):
             frame_type=params["frame_type"],
             channel=params["channel"],
         )
+
+    def _test_plan_parse_dict(self, frame_hex: str):
+        """「测试方案」判决条件用：按**当前协议**把一帧解析成结构化 dict。
+
+        与单帧页/批量同一套分派（`_get_current_parser`），供
+        `verdict_engine` 按「字段名 + 分组地址」判定（如相位识别）。
+
+        任何异常 / 非法 hex / 非 dict 结果一律返回 ``None`` —— 判决侧据此判
+        「无法判定」（失败），不得冒充通过。
+        """
+        text = str(frame_hex or "").replace(" ", "").strip()
+        if not text:
+            return None
+        try:
+            data = bytes.fromhex(text)
+        except ValueError:
+            return None
+        try:
+            result = self._get_current_parser().parse(data)
+        except Exception:  # noqa: BLE001 —— 判决只看有没有可判结构
+            return None
+        return result if isinstance(result, dict) else None
 
     @staticmethod
     def _clean_hex_input(text: str, keep_newlines: bool = False) -> str:

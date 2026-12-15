@@ -45,7 +45,8 @@ class ExcelReporter:
 
     def export(self, file_path: str, test_items: List[Dict[str, Any]],
                test_log: str = "", test_start_time: Optional[datetime] = None,
-               test_end_time: Optional[datetime] = None) -> str:
+               test_end_time: Optional[datetime] = None,
+               round_history: Optional[List[Dict[str, Any]]] = None) -> str:
         """
         导出测试报告到 Excel 文件
 
@@ -55,6 +56,7 @@ class ExcelReporter:
             test_log: 测试日志
             test_start_time: 测试开始时间
             test_end_time: 测试结束时间
+            round_history: 轮次明细（每轮每项每次重复一行；为空则不生成该 sheet）
 
         返回:
             保存的文件路径
@@ -70,9 +72,43 @@ class ExcelReporter:
         # Sheet 3: 测试日志
         self._create_log_sheet(wb, test_log)
 
+        # Sheet 4: 轮次明细（只在有轮次历史时生成，旧调用零变化）
+        if round_history:
+            self._create_rounds_sheet(wb, round_history)
+
         # 保存文件
         wb.save(file_path)
         return file_path
+
+    def _create_rounds_sheet(self, wb: Workbook,
+                             round_history: List[Dict[str, Any]]):
+        """创建「轮次明细」Sheet：逐轮 / 逐项 / 逐次重复的结果与判决明细。"""
+        ws = wb.create_sheet("轮次明细")
+        headers = ["轮次", "项序号", "项名", "重复", "结果", "耗时(ms)", "判决/期望-实际"]
+        for col, name in enumerate(headers, start=1):
+            cell = ws.cell(row=1, column=col, value=name)
+            cell.font = self.HEADER_FONT
+            cell.fill = self.HEADER_FILL
+            cell.alignment = self.HEADER_ALIGNMENT
+        for row_idx, entry in enumerate(round_history, start=2):
+            if not isinstance(entry, dict):
+                continue
+            detail = entry.get("verdict_lines") or ""
+            if isinstance(detail, (list, tuple)):
+                detail = "\n".join(str(line) for line in detail)
+            values = [
+                entry.get("round"),
+                entry.get("item_index"),
+                entry.get("item_name"),
+                entry.get("attempt"),
+                entry.get("result"),
+                entry.get("elapsed_ms"),
+                detail,
+            ]
+            for col, value in enumerate(values, start=1):
+                ws.cell(row=row_idx, column=col, value=value)
+        for col, width in zip("ABCDEFG", (8, 8, 26, 8, 12, 12, 70)):
+            ws.column_dimensions[col].width = width
 
     def _create_summary_sheet(self, wb: Workbook, items: List[Dict],
                               start_time: Optional[datetime],

@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/frontend/index.md", "reason": "项目硬约束：QSS 是唯一配色来源、懒加载页创建后立刻 restyle_for_theme、禁止裸 hex"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "PySide6 新标签页/子组件规范：按钮宽度 fit_btn_width、可折叠参数区、表格与日志布局预算、主题钩子"}
+{"file": ".trellis/tasks/12-15-test-plan-rounds-verdicts/research/phase-frame.md", "reason": "判决引擎的 golden 证据：南网相位帧解析树与期望映射、叶子判定反例、其他协议可判字段"}
+{"file": ".trellis/tasks/12-15-test-plan-rounds-verdicts/design.md", "reason": "轮次状态机、v2 数据模型、判决引擎契约、报告与回滚口径"}

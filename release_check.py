@@ -52,6 +52,8 @@ CORE_TESTS = [
     "test/test_dl698_parse_level.py",
     # 批量导出后台线程化（62,999 帧导出 Excel 曾把主线程堵死 → 未响应）
     "test/test_batch_export_async.py",
+    # 测试方案页：判决引擎（相位帧 golden + 运算符矩阵 + 无法判定诚实性）
+    "test/test_verdict_engine.py",
     "test/test_crash_handler.py",
     "test/test_github_issue.py",
     "test/test_downloader.py",
@@ -260,6 +262,8 @@ GUI_TESTS = [
     "test/test_production_testbench.py",
     # 「测试方案」页真实冒烟（替代此前 test/ 下那份产品模块过期副本）+ 防同名遮蔽守卫
     "test/test_test_plan_widget.py",
+    # 测试方案页：多轮次执行（整表 N 轮 + 条目重复 + 轮间间隔 + 判决端到端）
+    "test/test_test_plan_rounds.py",
     # 状态栏串口/蓝牙连接指示（图标染色/点击/蓝牙信号同步）—— 见 test_statusbar_stats.py
     # 批量详情表双击内层报文 → 自动识别协议（645/698/依瓦/南网上行/HDLC/Wrapper）并弹对应解析
     "test/test_nested_frame_detect.py",
