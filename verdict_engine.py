@@ -55,6 +55,10 @@ _INDEX_SUFFIX = re.compile(r"\[\d+\]$")
 # ------------------------------------------------------------------------------
 # 数据结构
 # ------------------------------------------------------------------------------
+#: 值选择后缀：``字段.原始值`` / ``字段.解析值`` / ``字段.说明``（挑叶子里某一列来判）
+VALUE_ATTRS = ("原始值", "解析值", "说明")
+
+
 @dataclass(frozen=True)
 class Row:
     """摊平后的一行：``path`` 是完整路径，``field`` 是叶子名。"""
@@ -64,6 +68,7 @@ class Row:
     value: str
     raw: str
     comment: str
+    parsed: str = ""
     group: str = ""
     group_index: int = 0
 
@@ -105,15 +110,19 @@ def _first_text(*candidates: Any) -> str:
     return ""
 
 
-def _leaf_parts(node: Dict[str, Any]) -> Tuple[str, str, str]:
-    """叶子 → (展示值, 原始值, 说明)，优先级：解析值 > 十进制 > 说明 > 整数值 > 原始值。"""
+def _leaf_parts(node: Dict[str, Any]) -> Tuple[str, str, str, str]:
+    """叶子 → (展示值, 原始值, 说明, 解析值)。
+
+    展示值优先级：解析值 > 十进制 > 说明 > 整数值 > 原始值。
+    """
+    parsed = _first_text(node.get("解析值"), node.get("十进制"), node.get("整数值"))
     value = _first_text(
         node.get("解析值"), node.get("十进制"), node.get("说明"),
         node.get("整数值"), node.get("原始值"), node.get("值"),
     )
     raw = _first_text(node.get("原始值"))
     comment = _first_text(node.get("说明"))
-    return value, raw, comment
+    return value, raw, comment, parsed
 
 
 def _field_of(path: str) -> str:
@@ -147,9 +156,10 @@ def _walk(node: Any, path: str, group: str, group_index: int,
           out: List[Row], counter: List[int]) -> None:
     if isinstance(node, dict):
         if _is_leaf(node):
-            value, raw, comment = _leaf_parts(node)
+            value, raw, comment, parsed = _leaf_parts(node)
             out.append(Row(path=path, field=_field_of(path), value=value, raw=raw,
-                           comment=comment, group=group, group_index=group_index))
+                           comment=comment, parsed=parsed, group=group,
+                           group_index=group_index))
             return
         for key, val in node.items():
             if isinstance(val, (dict, list)):
@@ -373,11 +383,34 @@ def _field_matches(cond_field: str, row: Row) -> bool:
     field = cond_field.strip()
     if not field:
         return False
+    if "." in field:
+        # 带点号 = 路径限定，只认路径后缀（不做「叶子名后缀」匹配，
+        # 否则 `相位信息.原始值` 会命中同一节点下别的 `原始值` 行）
+        return row.path == field or row.path.endswith("." + field)
     if row.field == field:
         return True
-    if field.endswith("." + row.field):
-        return True
     return row.path == field or row.path.endswith("." + field) or row.path.endswith(field)
+
+
+def _split_selector(cond_field: str) -> Tuple[str, str]:
+    """``字段.原始值`` → ("字段", "原始值")；不是值选择后缀则原样返回 ("字段", "")。"""
+    field = cond_field.strip()
+    if "." not in field:
+        return field, ""
+    base, suffix = field.rsplit(".", 1)
+    if base and suffix in VALUE_ATTRS:
+        return base, suffix
+    return field, ""
+
+
+def _row_value(row: Row, selector: str) -> str:
+    if selector == "原始值":
+        return row.raw
+    if selector == "说明":
+        return row.comment
+    if selector == "解析值":
+        return row.parsed or row.value
+    return row.value
 
 
 def _to_number(text: str) -> Optional[float]:
@@ -401,11 +434,25 @@ def _contains(a: str, b: str) -> bool:
 
 def _eval_one(cond: Dict[str, Any], rows: Sequence[Row]) -> Tuple[bool, str]:
     key = cond["op"]
-    field = cond["field"]
     group = cond["group"]
     expected = cond["expected"]
-    matched = [r for r in rows if _field_matches(field, r) and _group_matches(group, r)]
-    where = f"分组 {group} · {field}" if group else field
+    field, selector = _split_selector(cond["field"])
+    label = f"{field}.{selector}" if selector else field
+    if selector:
+        # 两种写法都支持：
+        #   `相位信息.原始值` —— 先按「父路径 + 子叶子名」精确找行（子叶子就叫「原始值」）
+        #   `相序类型.说明`    —— 找不到子叶子时，把 base 当叶子名、读它的「说明」列
+        strict = [
+            r for r in rows
+            if (r.path == f"{field}.{selector}" or r.path.endswith(f".{field}.{selector}"))
+            and _group_matches(group, r)
+        ]
+        matched = strict or [
+            r for r in rows if _field_matches(field, r) and _group_matches(group, r)
+        ]
+    else:
+        matched = [r for r in rows if _field_matches(field, r) and _group_matches(group, r)]
+    where = f"分组 {group} · {label}" if group else label
 
     if key == "absent":
         if matched:
@@ -418,7 +465,7 @@ def _eval_one(cond: Dict[str, Any], rows: Sequence[Row]) -> Tuple[bool, str]:
             return False, f"✗ {where}：分组内找不到该字段（分组写错或应答里没有该字段）"
         return False, f"✗ {where}：应答里找不到该字段"
 
-    values = [r.value for r in matched]
+    values = [_row_value(r, selector) for r in matched]
     actual = " | ".join(values[:3]) + (f" …（共 {len(values)} 处）" if len(values) > 3 else "")
 
     if key == "exists":

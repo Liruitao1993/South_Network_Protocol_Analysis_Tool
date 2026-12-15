@@ -2451,6 +2451,10 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
     - **分组锚点** `ANCHOR_FIELDS`（从节点地址/节点地址/…）→ `(group, group_index)`；
       条件分组支持 `#N`（第 N 个节点）与地址文本（忽略大小写/前导零）。相位识别 12 条 golden 见
       `.trellis/tasks/12-15-test-plan-rounds-verdicts/research/phase-frame.md`。
+    - **要判「原始字节 / 说明文本」用值选择后缀**：`相位信息.原始值`（父路径 + 子叶子名，先按精确路径找，
+      找不到再把 base 当叶子读该属性）、`相序类型.说明`、`相序类型.解析值`；带点号的字段**只认路径后缀**，
+      不再按叶子名后缀匹配（否则 `相位信息.原始值` 会命中同一节点下别的 `原始值` 行）。
+      判「展示值」时不要后缀（解析值优先）。
     - **诚实性**：无 provider / 解析异常 / 解析结果为空 ⇒ `ok=None` ⇒ 判**失败**并写「无法判定」，
       禁止当通过。
     - **轮次推进只有一个出口** `_after_attempt(result, detail_lines)`：`_on_frame_received`（两处）、

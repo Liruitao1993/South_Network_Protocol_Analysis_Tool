@@ -1652,7 +1652,8 @@ class VerdictDialog(QDialog):
         top.addWidget(self.logic_combo)
         hint = QLabel(
             "分组可留空（任一处命中）、写 #2（第 2 个节点）或节点地址；"
-            "期望值可含逗号（如 A相,B相,C相）"
+            "期望值可含逗号（如 A相,B相,C相）；"
+            "字段可写 `相位信息.原始值` / `相序类型.说明` 判原始字节或说明列"
         )
         hint.setStyleSheet("color: #888888; font-size: 11px;")
         top.addWidget(hint)
@@ -1670,7 +1671,8 @@ class VerdictDialog(QDialog):
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setToolTip(
-            "字段名取解析结果的字段（如 相序类型 / 相线标识 / 模块类型 / 规约类型）"
+            "字段名取解析结果的字段（如 相序类型 / 相线标识 / 模块类型 / 规约类型）\n"
+            "要判原始字节/说明文本时写 `字段.原始值`、`字段.说明`（或 `父字段.子字段` 精确路径）"
         )
         layout.addWidget(self.table, 1)
 

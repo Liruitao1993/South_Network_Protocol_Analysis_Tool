@@ -242,6 +242,48 @@ def test_validation():
           ve.check_conditions([{"field": "a", "op": "eq", "expected": "x"}]))
 
 
+def test_value_selectors():
+    """「字段.原始值 / 字段.解析值 / 字段.说明」值选择 + 点号路径严格匹配。"""
+    # 相位信息.原始值：父路径 + 子叶子名（该节点原始两字节 0242）
+    res = ve.evaluate([cond("001020108633", "相位信息.原始值", "0242")], "all",
+                      frame_parse())
+    check("字段.原始值 可判原始字节", res.ok is True, res.lines)
+    check("明细回显值选择后缀", ".原始值" in res.lines[0], res.lines[0])
+    res2 = ve.evaluate([cond("000000000021", "相位信息.原始值", "4782")], "all",
+                       frame_parse())
+    check("第 2 组原始值可判", res2.ok is True, res2.lines)
+    res3 = ve.evaluate([cond("000000000021", "相位信息.原始值", "0242")], "all",
+                       frame_parse())
+    check("跨组原始值不串味（严格路径匹配）", res3.ok is False, res3.lines)
+    res4 = ve.evaluate([cond("", "相位信息.原始值", "0242")], "all", frame_parse())
+    check("无分组 = 任一节点命中即通过", res4.ok is True, res4.lines)
+
+    # 点号路径严格：只认路径后缀，不按叶子名后缀乱命中
+    res5 = ve.evaluate([cond("", "相位信息.相序类型", "零火反接")], "all",
+                       frame_parse())
+    check("点号路径后缀匹配", res5.ok is True, res5.lines)
+    res6 = ve.evaluate([cond("", "不存在.相序类型", "x")], "all", frame_parse())
+    check("错误路径 → 找不到字段", res6.ok is False and "找不到" in res6.lines[0],
+          res6.lines)
+
+    # 属性选择：解析值 / 说明 / 原始值（合成树，三列内容不同）
+    tree = {"a": {"原始值": "0x01", "解析值": "三相四线", "说明": "接线方式"}}
+    check("字段.说明 取说明列",
+          ve.evaluate([cond("", "a.说明", "接线方式")], "all", tree).ok is True)
+    check("字段.解析值 取解析列",
+          ve.evaluate([cond("", "a.解析值", "三相四线")], "all", tree).ok is True)
+    check("字段.原始值 取原始列",
+          ve.evaluate([cond("", "a.原始值", "0x01")], "all", tree).ok is True)
+    check("不带后缀仍用展示值（解析值优先）",
+          ve.evaluate([cond("", "a", "三相四线")], "all", tree).ok is True)
+    check("字段.原始值 与解析值不同也能区分",
+          ve.evaluate([cond("", "a.原始值", "三相四线")], "all", tree).ok is False)
+    # 叶子字典（从节点地址）的原始值：无子叶子，回落到该行自身的「原始值」列
+    res7 = ve.evaluate([cond("001020108633", "从节点地址.原始值", "338610201000")],
+                       "all", frame_parse())
+    check("叶子字典 .原始值 回落读该行原始列", res7.ok is True, res7.lines)
+
+
 def test_import_lines():
     text = "\n".join([
         "# 注释行跳过",
@@ -277,7 +319,7 @@ def run_all():
     for fn in [test_flatten_golden, test_leaf_rules, test_user_all_pass,
                test_mutation_named, test_group_targeting, test_operators,
                test_unknown, test_normalize_and_logic, test_validation,
-               test_import_lines]:
+               test_value_selectors, test_import_lines]:
         print(f"[{fn.__name__}]")
         try:
             fn()
