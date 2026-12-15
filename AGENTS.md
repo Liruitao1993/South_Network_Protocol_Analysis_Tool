@@ -2660,6 +2660,7 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
    - **最小改动面**：只改到唯一根因，不做「既然改了这里顺便整理一下周边」；新增一律**加法或隔离**（新参数默认值必须保持旧行为、新分支先做自证再接管）；
    - **改完同一批必须仍然绿**：既有断言不许"顺手"改期望值；行为确有变化时，必须能点名**哪条既有断言覆盖了它**，并在提交说明里写清变化与理由；
    - **补一条"原先能用"的回归**：修 bug 时至少一条断言证明「改动前能正常工作的场景，改动后仍然正常」（例：1.26.45 修首帧白框时同时守住协议组/批量工具栏/收发机页三套 FlowLayout 测试）。
+10. **GitHub 提交 / 同步 / 发布一律优先用 GitHub CLI（`gh`）**（2026-12-15 用户明确要求）：`git push` 之外的所有 GitHub 交互（创建 Release 上传 exe、建 PR、提 Issue、查 CI、查 Release/资产）都用 `gh`（`gh release create` / `gh pr create` / `gh issue create` / `gh api`），不得引导用户去浏览器网页手工操作。本机 `gh 2.95.0` 已装（`C:\Program Files\GitHub CLI\gh.exe`）。`gh` 网络报错时先判是 Steam++ hosts 反代（api.github.com → 127.0.0.1 502）还是认证问题，详见全局 `~/.pi/agent/AGENTS.md` §2 第 12 条 / §3.11。
 
 ---
 
