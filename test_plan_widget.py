@@ -1757,6 +1757,59 @@ class _LineNumberArea(QWidget):
         self._editor.line_num_area_paint(event)
 
 
+# ------------------------------------------------------------------------------
+# 非模态对话框打开工具（测试项编辑 / 判决条件：打开后主窗口仍可交互与复制）
+# ------------------------------------------------------------------------------
+def _show_modeless_dialog(owner, attr: str, dlg: "QDialog", on_accepted) -> None:
+    """以**非模态**方式打开对话框，让主窗口保持可交互（方便跨窗口复制粘贴）。
+
+    - ``owner`` 上以 ``attr`` 保存当前实例：同一时刻只保留一个，重复打开只置前；
+    - 依赖 Qt 的「拥有窗口」关系（parent=owner）：父窗口置前时它仍浮在父窗口之上，
+      但不阻塞父窗口（**不加 Tool 窗标**——offscreen 下 Tool 对话框会让退出期原生崩溃）；
+    - 关闭时（accept/reject）：仅 Accepted 调 ``on_accepted(dlg)``，随后销毁实例。
+    """
+    existing = getattr(owner, attr, None)
+    if existing is not None:
+        try:
+            if existing.isVisible():
+                # 调用方若已构造新实例（旧写法），这里必须丢掉：否则它成为
+                # 「从未 show 的子 QDialog」，offscreen 退出期会 0xC0000005。
+                try:
+                    dlg.deleteLater()
+                except RuntimeError:
+                    pass
+                return
+        except RuntimeError:
+            pass
+        setattr(owner, attr, None)
+        try:
+            existing.deleteLater()
+        except RuntimeError:
+            pass
+    dlg.setModal(False)
+    setattr(owner, attr, dlg)
+
+    def _finished(result, _attr=attr, _dlg=dlg, _cb=on_accepted):
+        try:
+            if getattr(owner, _attr, None) is _dlg:
+                setattr(owner, _attr, None)
+        except RuntimeError:
+            pass
+        try:
+            if result == QDialog.DialogCode.Accepted:
+                _cb(_dlg)
+        finally:
+            try:
+                _dlg.deleteLater()
+            except RuntimeError:
+                pass
+
+    dlg.finished.connect(_finished)
+    dlg.show()
+    dlg.raise_()
+    dlg.activateWindow()
+
+
 class VerdictDialog(QDialog):
     """判决条件编辑对话框：分组 + 字段 + 运算符 + 期望值，多条 AND / OR。
 
@@ -2024,10 +2077,22 @@ class AddTestItemDialog(QDialog):
         label.setText(f"判决: {vengine.summarize(self._verdict)}")
 
     def _on_edit_verdict(self):
+        """打开判决条件对话框（非模态：可同时从主窗口复制字段名/期望值）。"""
+        existing = getattr(self, "_verdict_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except RuntimeError:
+                setattr(self, "_verdict_dialog", None)
         dlg = VerdictDialog(self._verdict, parent=self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self._verdict = dlg.get_verdict()
-            self._update_verdict_label()
+        _show_modeless_dialog(self, "_verdict_dialog", dlg, self._on_verdict_applied)
+
+    def _on_verdict_applied(self, dlg: "VerdictDialog"):
+        self._verdict = dlg.get_verdict()
+        self._update_verdict_label()
 
     def _apply_nature(self):
         """根据性质下拉同步各控件状态"""
@@ -3006,42 +3071,78 @@ class TestPlanWidget(QWidget):
     # ------------------------------------------------------------------
     # 工具栏按钮
     # ------------------------------------------------------------------
+    def _open_item_dialog(self, item: dict | None = None, row=None):
+        """打开测试项编辑对话框（非模态；已有实例可见时只置前，不重复构造）。"""
+        existing = getattr(self, "_item_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except RuntimeError:
+                setattr(self, "_item_dialog", None)
+        dlg = AddTestItemDialog(item=item, parent=self)
+        _show_modeless_dialog(
+            self,
+            "_item_dialog",
+            dlg,
+            lambda d, _row=row: self._apply_item_dialog_result(d, _row),
+        )
+
+    def _open_verdict_dialog(self, verdict, on_accepted):
+        """打开判决条件对话框（非模态；已有实例可见时只置前）。"""
+        existing = getattr(self, "_verdict_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except RuntimeError:
+                setattr(self, "_verdict_dialog", None)
+        dlg = VerdictDialog(verdict, parent=self)
+        _show_modeless_dialog(self, "_verdict_dialog", dlg, on_accepted)
+
     def _on_add_item(self):
-        dlg = AddTestItemDialog(parent=self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            result = dlg.get_result()
-            if result:
-                item = {
-                    **result,
-                    "match_count": 0,
-                    "test_result": "未测",
-                    "status": "待测",
-                }
-                self._items.append(item)
-                self._refresh_table()
-                if item.get("is_lua_script"):
-                    self._log(f"[添加] {item['name']}: [Lua脚本]")
-                else:
-                    self._log(
-                        f"[添加] {item['name']}: {self._fmt_hex(item['frame_hex'])}"
-                    )
-                self._auto_save()
-                self._update_bg_status()
+        """新增测试项（**非模态**：对话框开着也能操作主窗口/复制文本）。"""
+        self._open_item_dialog()
 
     def _on_edit_item(self):
         row = self.table.currentRow()
         if row < 0 or row >= len(self._items):
             QMessageBox.information(self, "提示", "请先选中要编辑的行")
             return
-        dlg = AddTestItemDialog(item=self._items[row], parent=self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            result = dlg.get_result()
-            if result:
-                self._items[row].update(result)
-                self._log(f"[编辑] 第 {row + 1} 行: {result['name']}")
-                self._refresh_table()
-                self._auto_save()
-                self._update_bg_status()
+        self._open_item_dialog(self._items[row], row=row)
+
+    def _apply_item_dialog_result(self, dlg: "AddTestItemDialog", row):
+        """测试项编辑对话框「确定」后应用（row=None 为新增；行已不在则放弃）。"""
+        result = dlg.get_result()
+        if not result:
+            return
+        if row is None:
+            item = {
+                **result,
+                "match_count": 0,
+                "test_result": "未测",
+                "status": "待测",
+            }
+            self._items.append(item)
+            if item.get("script_kind") == "lua" or item.get("is_lua_script"):
+                self._log(f"[添加] {item['name']}: [Lua脚本]")
+            elif item.get("script_kind") == "python":
+                self._log(f"[添加] {item['name']}: [Python脚本]")
+            else:
+                self._log(f"[添加] {item['name']}: {self._fmt_hex(item['frame_hex'])}")
+        else:
+            if not (0 <= row < len(self._items)):
+                self._log("[编辑] 目标行已不存在，放弃应用")
+                return
+            self._items[row].update(result)
+            self._log(f"[编辑] 第 {row + 1} 行: {result['name']}")
+        self._refresh_table()
+        self._auto_save()
+        self._update_bg_status()
 
     def _apply_round_settings(self):
         """把方案级设置（整表轮次 / 轮间间隔）同步到工具栏控件（无控件时只存属性）。"""
@@ -3132,18 +3233,25 @@ class TestPlanWidget(QWidget):
             self._on_edit_item()
 
     def _on_edit_verdict_row(self, row: int):
-        """为指定行编辑判决条件（右键菜单入口）。"""
+        """为指定行编辑判决条件（右键菜单入口；非模态，可边看主窗口边填）。"""
         if not (0 <= row < len(self._items)):
             return
-        dlg = VerdictDialog(self._items[row].get("verdict"), parent=self)
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            self._items[row]["verdict"] = dlg.get_verdict()
-            self._log(
-                f"[判决] 第 {row + 1} 行 {self._items[row].get('name', '')}: "
-                f"{vengine.summarize(self._items[row]['verdict'])}"
-            )
-            self._refresh_table()
-            self._auto_save()
+        self._open_verdict_dialog(
+            self._items[row].get("verdict"),
+            lambda d, _row=row: self._apply_verdict_row_result(d, _row),
+        )
+
+    def _apply_verdict_row_result(self, dlg: "VerdictDialog", row: int):
+        if not (0 <= row < len(self._items)):
+            self._log("[判决] 目标行已不存在，放弃应用")
+            return
+        self._items[row]["verdict"] = dlg.get_verdict()
+        self._log(
+            f"[判决] 第 {row + 1} 行 {self._items[row].get('name', '')}: "
+            f"{vengine.summarize(self._items[row]['verdict'])}"
+        )
+        self._refresh_table()
+        self._auto_save()
 
     def _on_clear_background(self):
         """清空所有后台监听项的匹配计数和状态"""
@@ -3763,7 +3871,7 @@ class TestPlanWidget(QWidget):
         if append is not None:
             append(msg)
         else:
-            self.log_edit.appendPlainText(msg)
+            self._log(msg)      # 提交快照里没有 _append_log_line 时走页面既有日志入口
 
     def _on_python_finished(self, row: int, verdict: str, message: str):
         """Python 脚本结束：判决 → 测试结果（忽略不算失败，继续下一项）。"""

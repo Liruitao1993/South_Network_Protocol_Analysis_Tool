@@ -342,6 +342,87 @@ def test_stop_button_interrupts():
     close_widget(w)
 
 
+def test_modeless_dialogs():
+    """测试项编辑 / 判决条件 对话框都是非模态：主窗口保持可交互（可跨窗口复制）。"""
+    w, worker, _ = make_widget()
+    w._on_add_item()
+    APP.processEvents()
+    dlg = getattr(w, "_item_dialog", None)
+    check("编辑测试项对话框已打开", dlg is not None and dlg.isVisible())
+    check("非模态：不阻塞主窗口", dlg.isModal() is False and w.isEnabled())
+    check("对话框仍挂在页面上（拥有窗口，父窗口置前时浮在其上）", dlg.parent() is w)
+    # 对话框开着时主窗口仍能选中/复制文本
+    w.log_edit.setPlainText("可复制的文本")
+    w.log_edit.selectAll()
+    check("对话框打开时主窗口文本仍可选中复制",
+          w.log_edit.textCursor().hasSelection()
+          and w.log_edit.textCursor().selectedText() == "可复制的文本")
+    first = dlg
+    w._on_add_item()
+    APP.processEvents()
+    check("重复打开复用同一对话框（不叠加）", w._item_dialog is first)
+    same_class = [tl for tl in QApplication.topLevelWidgets()
+                  if isinstance(tl, tpmod.AddTestItemDialog) and tl.parent() is w]
+    check("重复打开不留孤儿对话框（从未 show 的子 QDialog）",
+          all(tl is first for tl in same_class), len(same_class))
+    dlg.name_input.setText("新项")
+    dlg.frame_input.setText("AA BB")
+    dlg._on_ok()
+    APP.processEvents()
+    check("确定后新增测试项", len(w._items) == 1 and w._items[0]["name"] == "新项",
+          [i.get("name") for i in w._items])
+    check("关闭后引用清空", getattr(w, "_item_dialog", None) is None)
+
+    w.table.selectRow(0)
+    w._on_edit_item()
+    APP.processEvents()
+    dlg2 = getattr(w, "_item_dialog", None)
+    check("编辑测试项对话框非模态", dlg2 is not None and dlg2.isModal() is False)
+    dlg2.name_input.setText("改名后")
+    dlg2._on_ok()
+    APP.processEvents()
+    check("编辑结果已应用", w._items[0]["name"] == "改名后", w._items[0].get("name"))
+
+    w._on_edit_verdict_row(0)
+    APP.processEvents()
+    vdlg = getattr(w, "_verdict_dialog", None)
+    check("判决条件对话框非模态", vdlg is not None and vdlg.isModal() is False)
+    vdlg._add_row({"enabled": True, "group": "", "field": "解析状态",
+                   "op": "eq", "expected": "成功"})
+    vdlg._on_ok()
+    APP.processEvents()
+    verdict = w._items[0].get("verdict")
+    check("判决条件已应用",
+          verdict is not None and verdict["conditions"][0]["field"] == "解析状态",
+          verdict)
+    check("判决对话框引用清空", getattr(w, "_verdict_dialog", None) is None)
+
+    w._on_edit_item()
+    APP.processEvents()
+    dlg3 = getattr(w, "_item_dialog", None)
+    dlg3._on_edit_verdict()
+    APP.processEvents()
+    sub = getattr(dlg3, "_verdict_dialog", None)
+    check("编辑项内「判决条件」也非模态", sub is not None and sub.isModal() is False)
+    sub.reject()
+    APP.processEvents()
+    dlg3.reject()
+    APP.processEvents()
+    check("reject 不改数据且引用清空", getattr(w, "_item_dialog", None) is None
+          and w._items[0]["name"] == "改名后")
+    shutdown = getattr(w, "shutdown", None)   # 日志窗口特性里才有的收尾入口（有就调）
+    if shutdown is not None:
+        shutdown()
+    close_widget(w)
+    # 非模态对话框是独立顶层窗口：测试里显式丢掉 Python 包装对象再收集，
+    # 否则带 deleteLater 的 C++ 对话框在 os._exit 的 DLL 卸载期会触发 0xC0000005。
+    del first, dlg, dlg2, vdlg, dlg3, sub
+    import gc
+
+    gc.collect()
+    APP.processEvents()
+
+
 def test_lua_not_repeated():
     w, worker, _ = make_widget()
     w.add_item("Lua项", "AA BB")
@@ -365,7 +446,7 @@ def run_all():
     for fn in [test_model_and_dialog, test_rounds_repeat3,
                test_verdict_mapping_and_continue, test_phase_real_parse,
                test_timeout_interrupt_and_next, test_stop_button_interrupts,
-               test_lua_not_repeated]:
+               test_modeless_dialogs, test_lua_not_repeated]:
         print(f"[{fn.__name__}]")
         try:
             fn()
@@ -376,6 +457,19 @@ def run_all():
 
             traceback.print_exc()
             print(f"  [ERR] {type(exc).__name__}: {exc}")
+    # 退出前把残留顶层窗口（非模态对话框等）清干净再 os._exit：
+    # 否则 offscreen 下 PySide6 在 DLL 卸载期会偶发 0xC0000005（删完 C++ 但包装对象仍在）。
+    try:
+        import gc
+
+        for tl in QApplication.topLevelWidgets():
+            tl.close()
+            tl.deleteLater()
+        APP.processEvents()
+        gc.collect()
+        APP.processEvents()
+    except Exception:  # noqa: BLE001
+        pass
     print(f"\n结果: PASS={PASS} FAIL={FAIL}")
     return 1 if FAIL else 0
 

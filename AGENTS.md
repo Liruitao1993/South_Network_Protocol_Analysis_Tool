@@ -2472,7 +2472,20 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
       既有 `test_test_plan_widget/parse_and_contains/log_window`；变异反证 5 条（叶子判定 / 重复写死 1 /
       轮间间隔忽略 / 判决不通过当通过 / 无解析器当通过）全部变红后逐字节还原。
 
-106. **测试方案「Python 脚本」测试项（1.26.42 起，改 `python_script_engine.py` / `script_frame_bridge.py` / `test_plan_widget` 脚本分支前必读）**：
+106. **测试方案页的对话框一律非模态（1.26.42 起，改 `_show_modeless_dialog` / `_on_add_item` / `_on_edit_item` / `_on_edit_verdict_row` / `_on_edit_verdict` 前必读）**：
+    - 测试项编辑与判决条件对话框用 `_show_modeless_dialog(owner, attr, dlg, on_accepted)` 打开（**不要 `dlg.exec()`**）：
+      打开后主窗口仍可交互，可跨窗口复制报文/字段名/期望值；关闭时只有 Accepted 才回调应用结果。
+    - **同一时刻只保留一个实例**，且判重必须**在构造之前**（`_open_item_dialog` / `_open_verdict_dialog`）：
+      「先 `new Dialog` 再判重」会留下一只从未 `show` 的子 QDialog，offscreen 测试退出期稳定
+      **0xC0000005**（`os._exit` 时 PySide6 DLL 卸载踩悬空对象；变异反证：把构造放回判重前 → 断言红 + 退出崩）。
+      测试断言用 `all(tl is first for tl in topLevelWidgets() if isinstance(...) and tl.parent() is w)`（过滤 parent 防误伤别的用例）。
+    - **不要给对话框加 `Qt.WindowType.Tool`**（offscreen 下同样会退出期崩）；Qt 的「拥有窗口」关系（parent=owner）已让非模态对话框
+      在父窗口置前时仍浮在其上。`raise_()/activateWindow()` 保留（用于重复打开时置前）。
+    - 页面 `shutdown()` 要 `close()+deleteLater()` 还开着的 `_item_dialog` / `_verdict_dialog`。
+    - 对话框结果落地只在 `_apply_item_dialog_result(dlg, row)` / `_apply_verdict_row_result(dlg, row)`（row 已不存在时写日志放弃）。
+    - 回归：`test/test_test_plan_python_script.py::test_modeless_dialogs`（非模态/主窗口可选文本/重复打开复用且无孤儿/确定应用/内层判决对话框也非模态）。
+
+107. **测试方案「Python 脚本」测试项（1.26.42 起，改 `python_script_engine.py` / `script_frame_bridge.py` / `test_plan_widget` 脚本分支前必读）**：
     - **分层**：`script_frame_bridge.FrameBridge`（Lua/Python 共用**唯一**帧桥接，`lua_script_engine.LuaEngineBridge` 已改为它的别名）→
       `python_script_engine.PythonScriptEngine`（沙箱 exec + 阻塞收发 + 判决）→ `test_plan_widget` 只负责
       性质/编辑器/派遣/结果/轮次（`PythonScriptEngine` 在 widget 顶层 import，引擎不 import widget）。
@@ -2503,10 +2516,11 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
       就是参数表，`ALLOW_IGNORE=True` 演示「字段不符记忽略」）/ 发送-等待-解析-判决 / 相位识别四节点判定。
       新增/改模板必须同步 `test_python_script_engine.py::test_full_flow_template` 或同类**真跑**用例
       （模板不能只是示例文本：要么能被假 worker + 真解析器跑通，要么测试会红）。
-    - **日志唯一写入点**：引擎 `log_signal` → `_on_script_log` →（有 `_append_log_line` 用它，否则 `log_edit.appendPlainText`——
-      这样提交快照里没有并发会话的日志窗口改动也能跑）；不经过 `_log`（避免二次加时间戳）；
+    - **日志唯一写入点**：引擎 `log_signal` → `_on_script_log` →（有 `_append_log_line` 用它，否则 `self._log(msg)`——
+      这样提交快照里没有并发会话的日志窗口改动也能跑）；合并态**不要**直接 `self.log_edit.appendPlainText(`
+      （`test_test_plan_log_window.py` 守卫全文件只允许 1 处）；不经过 `_log`（避免二次加时间戳）；
       `print` 由引擎转 `[Python] ...`，`send/wait` 等自带 `[Python发送]/[Python接收]/[Python等待超时]`。
-    - 回归：`test/test_python_script_engine.py`（54）+ `test/test_test_plan_python_script.py`（37）+
+    - 回归：`test/test_python_script_engine.py`（54）+ `test/test_test_plan_python_script.py`（52）+
       `test_lua_engine.py`（桥接抽取消回归）+ 既有四套测试方案测试；变异反证 6 条（沙箱注入 `__import__`/解析不 JSON 化/
       ignore 判失败/判决映射写死通过/Python 重复失效/忽略被当失败/脚本超时不生效）均实测变红后逐字节还原。
 
