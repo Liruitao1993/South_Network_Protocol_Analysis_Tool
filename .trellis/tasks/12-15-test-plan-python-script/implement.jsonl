@@ -1,0 +1,2 @@
+{"file": ".trellis/spec/frontend/index.md", "reason": "前端硬性约束：QSS 主题/自绘/懒加载页 restyle，新增脚本项 UI 必须遵守"}
+{"file": ".trellis/spec/frontend/component-guidelines.md", "reason": "PySide6 组件规范：对话框/按钮宽度/日志唯一写入点/主题钩子"}

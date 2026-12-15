@@ -204,6 +204,8 @@ CORE_TESTS = [
     "test/test_auto_updater.py",
     # 自动升级对话框：更新说明（markdown）渲染 / 版本列表 / 接线守卫（offscreen）
     "test/test_update_notes_gui.py",
+    # 测试方案页：Python 脚本引擎（沙箱/收发/解析/判决/看门狗打断）
+    "test/test_python_script_engine.py",
 ]
 
 # 可选 offscreen GUI（慢；主题套件本机既有 12 项失败，仅报告不阻断默认）
@@ -264,6 +266,8 @@ GUI_TESTS = [
     "test/test_test_plan_widget.py",
     # 测试方案页：多轮次执行（整表 N 轮 + 条目重复 + 轮间间隔 + 判决端到端）
     "test/test_test_plan_rounds.py",
+    # 测试方案页：Python 脚本测试项端到端（PASS/FAIL/IGNORE + 轮次 + 超时打断）
+    "test/test_test_plan_python_script.py",
     # 状态栏串口/蓝牙连接指示（图标染色/点击/蓝牙信号同步）—— 见 test_statusbar_stats.py
     # 批量详情表双击内层报文 → 自动识别协议（645/698/依瓦/南网上行/HDLC/Wrapper）并弹对应解析
     "test/test_nested_frame_detect.py",

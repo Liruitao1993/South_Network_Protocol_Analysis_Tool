@@ -15,45 +15,20 @@ Lua 脚本可用 API：
     stop(msg)                   — 停止脚本并记录消息
 """
 
-import threading
 import time
 from datetime import datetime
 from typing import Optional, Dict, Any
 
 from PySide6.QtCore import QObject, Qt, Signal
 
+# 帧桥接已抽为共享单源（Lua / Python 脚本共用，别再写第二份）
+from script_frame_bridge import FrameBridge as LuaEngineBridge
+
 try:
     import lupa
     LUPA_AVAILABLE = True
 except ImportError:
     LUPA_AVAILABLE = False
-
-
-class LuaEngineBridge(QObject):
-    """Qt 信号桥接：在串口读取线程中接收原始数据，转发给 Lua 引擎"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._frame_event = threading.Event()
-        self._last_frame: Optional[bytes] = None
-        self._lock = threading.Lock()
-
-    def on_raw_data_received(self, data: bytes):
-        """由 SerialWorker.raw_data_received 信号直接调用（DirectConnection）
-        接收串口原始数据，不依赖 FT1.2 帧解析"""
-        with self._lock:
-            self._last_frame = bytes(data)
-        self._frame_event.set()
-
-    def wait_for_frame(self, timeout_ms: int) -> Optional[bytes]:
-        """阻塞等待串口数据，超时返回 None"""
-        self._frame_event.clear()
-        if self._frame_event.wait(timeout=timeout_ms / 1000.0):
-            with self._lock:
-                frame = self._last_frame
-                self._last_frame = None
-            return frame
-        return None
 
 
 class LuaScriptEngine(QObject):

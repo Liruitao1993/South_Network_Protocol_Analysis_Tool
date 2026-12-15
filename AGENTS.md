@@ -2472,6 +2472,37 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
       既有 `test_test_plan_widget/parse_and_contains/log_window`；变异反证 5 条（叶子判定 / 重复写死 1 /
       轮间间隔忽略 / 判决不通过当通过 / 无解析器当通过）全部变红后逐字节还原。
 
+106. **测试方案「Python 脚本」测试项（1.26.42 起，改 `python_script_engine.py` / `script_frame_bridge.py` / `test_plan_widget` 脚本分支前必读）**：
+    - **分层**：`script_frame_bridge.FrameBridge`（Lua/Python 共用**唯一**帧桥接，`lua_script_engine.LuaEngineBridge` 已改为它的别名）→
+      `python_script_engine.PythonScriptEngine`（沙箱 exec + 阻塞收发 + 判决）→ `test_plan_widget` 只负责
+      性质/编辑器/派遣/结果/轮次（`PythonScriptEngine` 在 widget 顶层 import，引擎不 import widget）。
+    - **脚本 API 契约**（改动即改脚本生态）：`send` / `wait_for_frame(ms)` / `wait`·`sleep` / `log`·`print` /
+      `parse`（**JSON 安全**：bytes→"AA BB"）/ `parse_rows`（复用 `verdict_engine.flatten_parse_result`，与判决条件同行语义）/
+      `last_frame` / `pass_case`·`fail_case`·`ignore_case` / `stop` / `check` / `get_var`·`set_var`；
+      注入 `json/re/struct/math/time`。判决也可 `return "PASS"/"FAIL"/"IGNORE"`（脚本包成函数执行；语法失败回落原样 exec）。
+      **既没调判决 API 也没返回值 ⇒ 失败**（不冒充通过）。
+    - **沙箱口径**：`SAFE_BUILTINS` 白名单，**故意无** `__import__/open/os/eval/exec/compile/getattr/vars` —— 是「防误用」，
+      **不防恶意**（类定义 + `__subclasses__` 可逃逸；真隔离要子进程，未采用，文档别夸口）。
+    - **判决三态 → 结果串只有一处实现** `TestPlanWidget.script_result_of`（pass→通过 / ignore→忽略 / fail·error→失败）；
+      引擎 `finished_signal` 的 verdict 只认 `pass/fail/ignore/error`。
+    - **「忽略」不是失败**：`_after_attempt` 的失败集合是 `("失败","超时")`（旧写法 `not in ("通过","延时到")` 会把忽略当失败——
+      勾「失败时停止」时就会误停）；`_end_round` counts 含 `忽略`、日志写 `忽略 N`，`_finish_test` 成功率分母 = 执行数 − 忽略数。
+    - **重复次数口径**：`_execute_next` 里 `attempt_total = 1 if kind=="lua" else coerce_repeat_count(...)`
+      —— **Python 项吃「整表 N 轮 × 重复 K 次」**，Lua 项保持每轮 1 次（别把 Lua 也套进去，`test_lua_not_repeated` 钉住）。
+    - **超时/停止必须真打断**：引擎看门狗 `threading.Timer` + `request_stop()` = 置标志 + `bridge.wake()` +
+      `ctypes.pythonapi.PyThreadState_SetAsyncExc(tid, ScriptStop)`（阻断 `wait(60000)` 与 `while True: pass`）；
+      `_on_stop_test` / `_stop_test` 都要 `self._python_engine.request_stop(...)`。
+      异步异常只在字节码边界投递，所以 `wait` 用分段 sleep、`wait_for_frame` 分段 0.2s 轮询标志。
+    - **数据模型**：item 新键 `script_kind`（`""/"lua"/"python"`）；`is_lua_script` 保留（== `script_kind=="lua"`）；
+      旧方案 `is_lua_script=True` 无 `script_kind` → 自动补 `"lua"`；`item_to_dict` 落盘 `script_kind`；
+      `_derive_nature` 两种脚本各自成性质（下拉多了「Python脚本」）；性质切换统一走 `_apply_script_mode(kind)`
+      （旧 `_apply_lua_mode(bool)` 是薄包装；高亮器 `LuaSyntaxHighlighter`/`PythonSyntaxHighlighter` 用 `LuaCodeEditor.set_highlighter` 切换）。
+    - **日志唯一写入点**：引擎 `log_signal` → `_on_script_log` → `_append_log_line`（不进 `_log` 二次加时间戳）；
+      `print` 由引擎转 `[Python] ...`，`send/wait` 等自带 `[Python发送]/[Python接收]/[Python等待超时]`。
+    - 回归：`test/test_python_script_engine.py`（49）+ `test/test_test_plan_python_script.py`（36）+
+      `test_lua_engine.py`（桥接抽取消回归）+ 既有四套测试方案测试；变异反证 6 条（沙箱注入 `__import__`/解析不 JSON 化/
+      ignore 判失败/判决映射写死通过/Python 重复失效/忽略被当失败/脚本超时不生效）均实测变红后逐字节还原。
+
 ## 9. 开发原则
 1. **协议定义优先**：遇到不确定的协议字段、字节序、校验范围，**先查 §5 对应文档**，不要凭记忆或猜测。
 2. **PDF 文档用 pdf skill 检索**：645 补遗、IEC 62056-46、DLT645 原始标准都是 PDF，调用 pdf skill 而非人工翻阅。

@@ -57,6 +57,7 @@ from gui_utils import (
 )
 
 import verdict_engine as vengine
+from python_script_engine import PY_TEMPLATES, PythonScriptEngine
 
 try:
     from lua_script_engine import LUA_TEMPLATES, LuaScriptEngine
@@ -64,6 +65,7 @@ try:
     LUA_AVAILABLE = True
 except ImportError:
     LUA_AVAILABLE = False
+    LUA_TEMPLATES: dict = {}
 
 # 自动持久化文件路径
 TEST_PLAN_PATH = data_path("test_plan.json")
@@ -103,6 +105,8 @@ _ITEM_DEFAULTS: dict[str, Any] = {
     "script": "",
     "repeat_count": 1,
     "verdict": None,
+    # 脚本类型（"" / "lua" / "python"；旧 is_lua_script 兼容回填）
+    "script_kind": "",
 }
 
 #: 落盘/导出保留的字段（运行态字段不写盘）
@@ -137,7 +141,12 @@ def coerce_item(entry: Any) -> dict:
             "match_enabled": bool(entry.get("match_enabled", True)),
             "response_frame": str(entry.get("response_frame") or ""),
             "persistent": bool(entry.get("persistent", False)),
-            "is_lua_script": bool(entry.get("is_lua_script", False)),
+            "script_kind": str(
+                entry.get("script_kind") or ("lua" if entry.get("is_lua_script") else "")
+            ),
+            "is_lua_script": (
+                entry.get("script_kind") or ("lua" if entry.get("is_lua_script") else "")
+            ) == "lua",
             "script": str(entry.get("script") or ""),
             "repeat_count": coerce_repeat_count(entry.get("repeat_count")),
             "verdict": vengine.normalize_verdict(entry.get("verdict")),
@@ -1225,6 +1234,129 @@ class LuaSyntaxHighlighter(QSyntaxHighlighter):
         return -1
 
 
+# Python 语法高亮器（测试方案「Python 脚本」编辑器用）
+# ------------------------------------------------------------------------------
+class PythonSyntaxHighlighter(QSyntaxHighlighter):
+    """Python 语法高亮器（深色底配色与 Lua 高亮器一致）。
+
+    支持：关键字、内建/脚本 API、字符串（含三引号跨行）、注释、数字、装饰器。
+    """
+
+    PY_KEYWORDS = (
+        "and", "as", "assert", "async", "await", "break", "class", "continue",
+        "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+        "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass",
+        "raise", "return", "try", "while", "with", "yield", "True", "False", "None",
+    )
+
+    PY_BUILTINS = (
+        "abs", "all", "any", "bool", "bytearray", "bytes", "chr", "dict", "divmod",
+        "enumerate", "filter", "float", "format", "frozenset", "hex", "id", "int",
+        "isinstance", "issubclass", "iter", "len", "list", "map", "max", "min",
+        "next", "ord", "pow", "print", "range", "repr", "reversed", "round", "set",
+        "slice", "sorted", "str", "sum", "tuple", "type", "zip",
+        "send", "wait_for_frame", "wait", "sleep", "log", "parse", "parse_rows",
+        "last_frame", "pass_case", "fail_case", "ignore_case", "stop", "check",
+        "get_var", "set_var", "Frame", "ScriptError",
+    )
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._rules: list[tuple[re.Pattern, QTextCharFormat]] = []
+        self._build_rules()
+
+    @staticmethod
+    def _fmt(color: str, bold: bool = False, italic: bool = False) -> QTextCharFormat:
+        fmt = QTextCharFormat()
+        fmt.setForeground(QBrush(QColor(color)))
+        if bold:
+            fmt.setFontWeight(QFont.Weight.Bold)
+        if italic:
+            fmt.setFontItalic(True)
+        return fmt
+
+    def _build_rules(self):
+        kw_fmt = self._fmt("#569CD6", bold=True)
+        bi_fmt = self._fmt("#4EC9B0")
+        num_fmt = self._fmt("#B5CEA8")
+        str_fmt = self._fmt("#CE9178")
+        op_fmt = self._fmt("#D4D4D4")
+        self._rules.append(
+            (re.compile(r"\b(" + "|".join(self.PY_KEYWORDS) + r")\b"), kw_fmt)
+        )
+        self._rules.append(
+            (re.compile(r"\b(" + "|".join(self.PY_BUILTINS) + r")\s*(?=\()"), bi_fmt)
+        )
+        self._rules.append((re.compile(r"\b0[xX][0-9a-fA-F]+\b"), num_fmt))
+        self._rules.append((re.compile(r"\b\d+\.?\d*(?:[eE][+-]?\d+)?\b"), num_fmt))
+        self._rules.append((re.compile(r'"(?:\\.|[^"\\])*"'), str_fmt))
+        self._rules.append((re.compile(r"'(?:\\.|[^'\\])*'"), str_fmt))
+        self._rules.append((re.compile(r"@[A-Za-z_][A-Za-z0-9_]*"), bi_fmt))
+        self._rules.append((re.compile(r"\bself\b"), kw_fmt))
+        self._rules.append(
+            (re.compile(r"[+\-*/%<>=!&|^~:;,.\(\)\{\}\[\]]"), op_fmt)
+        )
+
+    @staticmethod
+    def _find_comment(text: str) -> int:
+        """``#`` 注释位置（跳过字符串内）。"""
+        idx = 0
+        in_str = None
+        while idx < len(text):
+            ch = text[idx]
+            if in_str:
+                if ch == "\\":
+                    idx += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            else:
+                if ch in ('"', "'"):
+                    in_str = ch
+                elif ch == "#":
+                    return idx
+            idx += 1
+        return -1
+
+    def highlightBlock(self, text: str):
+        comment_fmt = self._fmt("#6A9955", italic=True)
+        string_fmt = self._fmt("#CE9178")
+        start = 0
+        # 三引号跨行承接（state 1="""  2=''')
+        state = self.previousBlockState()
+        if state in (1, 2):
+            token = '"""' if state == 1 else "'''"
+            end = text.find(token)
+            if end == -1:
+                self.setFormat(0, len(text), string_fmt)
+                self.setCurrentBlockState(state)
+                return
+            self.setFormat(0, end + 3, string_fmt)
+            start = end + 3
+            self.setCurrentBlockState(0)
+
+        remaining = text[start:]
+        for pat, fmt in self._rules:
+            for match in pat.finditer(remaining):
+                self.setFormat(start + match.start(), match.end() - match.start(), fmt)
+
+        # 三引号开始（本行未闭合 → 下一行继续）
+        for token, new_state in (('"""', 1), ("'''", 2)):
+            idx = text.find(token, start)
+            if idx == -1:
+                continue
+            end = text.find(token, idx + 3)
+            if end == -1:
+                self.setFormat(idx, len(text) - idx, string_fmt)
+                self.setCurrentBlockState(new_state)
+                return
+            self.setFormat(idx, end + 3 - idx, string_fmt)
+
+        comment_idx = self._find_comment(text)
+        if comment_idx != -1:
+            self.setFormat(comment_idx, len(text) - comment_idx, comment_fmt)
+
+
 # ------------------------------------------------------------------------------
 # Lua 代码编辑器（语法高亮 + 列线 + 行号 + 自动缩进 + 括号匹配）
 # ------------------------------------------------------------------------------
@@ -1270,6 +1402,12 @@ class LuaCodeEditor(QPlainTextEdit):
         self._update_line_num_area_width()
         # 括号匹配用的额外 selection
         self._bracket_selections: list = []
+
+    def set_highlighter(self, highlighter):
+        """切换语法高亮（Lua / Python 脚本共用同一个编辑器）。"""
+        if self._highlighter is not None and self._highlighter is not highlighter:
+            self._highlighter.setDocument(None)
+        self._highlighter = highlighter
 
     # ---- 编辑器基础样式 ----
     def _setup_editor_style(self):
@@ -1865,6 +2003,11 @@ class AddTestItemDialog(QDialog):
     @staticmethod
     def _derive_nature(item: dict[str, Any]) -> str:
         """从 item 字段推导性质"""
+        kind = item.get("script_kind") or ("lua" if item.get("is_lua_script") else "")
+        if kind == "lua":
+            return "Lua脚本"
+        if kind == "python":
+            return "Python脚本"
         if item.get("is_lua_script", False):
             return "Lua脚本"
         if item.get("persistent", False):
@@ -1891,16 +2034,19 @@ class AddTestItemDialog(QDialog):
         nature = self.nature_combo.currentText()
         if nature == "发送帧":
             self._set_nature_state(send=True, match=True, persistent=False)
-            self._apply_lua_mode(False)
+            self._apply_script_mode("")
         elif nature == "后台监听":
             self._set_nature_state(send=False, match=True, persistent=True)
-            self._apply_lua_mode(False)
+            self._apply_script_mode("")
         elif nature == "纯等待":
             self._set_nature_state(send=False, match=False, persistent=False)
-            self._apply_lua_mode(False)
+            self._apply_script_mode("")
         elif nature == "Lua脚本":
             self._set_nature_state(send=False, match=False, persistent=False)
-            self._apply_lua_mode(True)
+            self._apply_script_mode("lua")
+        elif nature == "Python脚本":
+            self._set_nature_state(send=False, match=False, persistent=False)
+            self._apply_script_mode("python")
 
     def _set_nature_state(self, send: bool, match: bool, persistent: bool):
         """同步控件状态，屏蔽信号避免循环触发"""
@@ -1927,11 +2073,11 @@ class AddTestItemDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(QLabel("性质:"))
         self.nature_combo = QComboBox()
-        self.nature_combo.addItems(["发送帧", "后台监听", "纯等待", "Lua脚本"])
+        self.nature_combo.addItems(["发送帧", "后台监听", "纯等待", "Lua脚本", "Python脚本"])
         self.nature_combo.setCurrentText(nature)
         self.nature_combo.currentTextChanged.connect(self._apply_nature)
         nature_help = QLabel(
-            "发送帧→发后匹配  后台→全时监听  纯等待→忽略帧  Lua→脚本控制"
+            "发送帧→发后匹配  后台→全时监听  纯等待→忽略帧  脚本→脚本控制"
         )
         nature_help.setStyleSheet("color: #888; font-size: 11px;")
         row.addWidget(self.nature_combo)
@@ -1944,6 +2090,11 @@ class AddTestItemDialog(QDialog):
         self.script_label = QLabel("Lua 脚本:")
         self.script_label.setVisible(False)
         script_header.addWidget(self.script_label)
+        self.template_combo = QComboBox()
+        self.template_combo.setToolTip("插入内置脚本模板（空编辑器=覆盖，否则插入到光标处）")
+        self.template_combo.currentIndexChanged.connect(self._on_insert_template)
+        self.template_combo.setVisible(False)
+        script_header.addWidget(self.template_combo)
         script_header.addStretch()
         # Vim 模式指示器
         self.vim_mode_label = QLabel("-- INSERT --")
@@ -1964,6 +2115,7 @@ class AddTestItemDialog(QDialog):
 
         self.script_input = LuaCodeEditor()
         self.script_input.setPlaceholderText("-- Lua 脚本代码\nlog('hello')")
+        self._filling_templates = False
         script_font = QFont("Consolas", 10)
         self.script_input.setFont(script_font)
         self.script_input.setMinimumHeight(160)
@@ -2070,11 +2222,33 @@ class AddTestItemDialog(QDialog):
             self._apply_lua_mode(True)
 
     def _apply_lua_mode(self, is_lua: bool):
-        """切换 Lua 脚本模式：隐藏/显示帧相关字段"""
+        """兼容入口（旧代码只认 Lua）：等价于 ``_apply_script_mode("lua"/"")``。"""
+        self._apply_script_mode("lua" if is_lua else "")
+
+    def _apply_script_mode(self, kind: str):
+        """切换脚本模式（``""`` / ``"lua"`` / ``"python"``）：显隐、占位、高亮、模板。"""
+        is_lua = kind in ("lua", "python")
+        self.script_label.setText(
+            "Lua 脚本:" if kind == "lua" else ("Python 脚本:" if kind == "python" else "脚本:")
+        )
         self.script_label.setVisible(is_lua)
         self.script_input.setVisible(is_lua)
         self.vim_mode_label.setVisible(is_lua)
         self._vim_help_label.setVisible(is_lua)
+        if kind == "python":
+            self.script_input.setPlaceholderText("# Python 脚本\nlog('hello')")
+            self.script_input.set_highlighter(
+                PythonSyntaxHighlighter(self.script_input.document())
+            )
+            self._fill_templates(PY_TEMPLATES)
+        elif kind == "lua":
+            self.script_input.setPlaceholderText("-- Lua 脚本代码\nlog('hello')")
+            self.script_input.set_highlighter(
+                LuaSyntaxHighlighter(self.script_input.document())
+            )
+            self._fill_templates(LUA_TEMPLATES if LUA_AVAILABLE else {})
+        else:
+            self._fill_templates({})
         # 隐藏/显示帧相关字段
         self.frame_input.setVisible(not is_lua)
         self.frame_input.parent()  # label 也需要隐藏
@@ -2093,11 +2267,44 @@ class AddTestItemDialog(QDialog):
         self.match_enabled.setVisible(not is_lua)
         self.response_input.setVisible(not is_lua)
         self.repeat_verdict_row.setVisible(not is_lua)
-        # Lua 模式下禁用超时微调（使用脚本内部等待）
+        # 脚本模式下禁用超时微调（脚本改用「脚本最长执行时间」）
         self.timeout_spin.setVisible(not is_lua)
         for widget in self.findChildren(QLabel):
             if "超时" in widget.text():
                 widget.setVisible(not is_lua)
+
+    def _fill_templates(self, templates: dict):
+        """脚本头部的「插入模板」下拉（按脚本类型填充）。"""
+        combo = getattr(self, "template_combo", None)
+        if combo is None:
+            return
+        self._filling_templates = True
+        try:
+            combo.clear()
+            if not templates:
+                combo.setVisible(False)
+                return
+            combo.addItem("插入模板…", "")
+            for name in templates:
+                combo.addItem(name, name)
+            combo.setCurrentIndex(0)
+            combo.setVisible(True)
+        finally:
+            self._filling_templates = False
+
+    def _on_insert_template(self, index: int):
+        if getattr(self, "_filling_templates", False) or index <= 0:
+            return
+        name = self.template_combo.itemData(index)
+        kind = "python" if self.nature_combo.currentText() == "Python脚本" else "lua"
+        templates = PY_TEMPLATES if kind == "python" else (LUA_TEMPLATES if LUA_AVAILABLE else {})
+        text = (templates or {}).get(str(name) or "")
+        if not text:
+            return
+        if self.script_input.toPlainText().strip():
+            self.script_input.insertPlainText(text)
+        else:
+            self.script_input.setPlainText(text)
 
     def _on_vim_mode_changed(self, mode_text: str):
         """更新 Vim 模式指示器"""
@@ -2149,7 +2356,10 @@ class AddTestItemDialog(QDialog):
         nature = self.nature_combo.currentText()
         send_enabled = self.send_enabled.isChecked()
         match_enabled = self.match_enabled.isChecked()
-        is_lua = nature == "Lua脚本"
+        script_kind = (
+            "python" if nature == "Python脚本" else ("lua" if nature == "Lua脚本" else "")
+        )
+        is_lua = script_kind == "lua"
         if not name:
             QMessageBox.warning(self, "输入错误", "名称不能为空")
             return
@@ -2162,6 +2372,11 @@ class AddTestItemDialog(QDialog):
                 QMessageBox.warning(
                     self, "依赖缺失", "lupa 库未安装，请运行: pip install lupa"
                 )
+                return
+        elif script_kind == "python":
+            script = self.script_input.toPlainText().strip()
+            if not script:
+                QMessageBox.warning(self, "输入错误", "Python 脚本不能为空")
                 return
         else:
             script = ""
@@ -2179,6 +2394,7 @@ class AddTestItemDialog(QDialog):
             "response_frame": self.response_input.text().strip(),
             "persistent": nature == "后台监听",
             "is_lua_script": is_lua,
+            "script_kind": script_kind,
             "script": script,
             "repeat_count": coerce_repeat_count(self.repeat_spin.value()),
             "verdict": self._verdict,
@@ -2729,6 +2945,7 @@ class TestPlanWidget(QWidget):
             "通过": "#008800",  # 绿色
             "失败": "#CC0000",  # 红色
             "超时": "#FF6600",  # 橙色
+            "忽略": "#8E24AA",  # 紫色（脚本 ignore_case：不计失败、继续下一项）
             "延时到": "#4CAF50",  # 绿色
             "未测": "#999999",  # 灰色
             "监听中": "#2E7D32",
@@ -3171,6 +3388,8 @@ class TestPlanWidget(QWidget):
             self._wait_timer.stop()
         if self._round_gap_timer is not None and self._round_gap_timer.isActive():
             self._round_gap_timer.stop()
+        if getattr(self, "_python_engine", None) is not None:
+            self._python_engine.request_stop("用户停止")
         # 停止正在运行的 Lua 引擎
         if self._lua_engine:
             self._lua_engine.request_stop()
@@ -3252,9 +3471,10 @@ class TestPlanWidget(QWidget):
             return
         item = self._items[self._current_test_index]
         self._attempt_index = 0
-        # 重复次数只对「帧类」测试项生效；Lua 项每轮执行一次（PRD FR-1）
+        # 重复次数：帧类与 Python 脚本按 repeat_count；Lua 项每轮一次（不回归）
+        kind = item.get("script_kind") or ("lua" if item.get("is_lua_script") else "")
         self._attempt_total = (
-            1 if item.get("is_lua_script") else coerce_repeat_count(item.get("repeat_count"))
+            1 if kind == "lua" else coerce_repeat_count(item.get("repeat_count"))
         )
         self._attempt_started_at = datetime.now()
         self._update_round_status()
@@ -3291,7 +3511,8 @@ class TestPlanWidget(QWidget):
             del self._run_history[: len(self._run_history) - RUN_HISTORY_LIMIT]
         if not self._testing or self._stop_requested:
             return
-        failed = result not in ("通过", "延时到")
+        # 失败集合：脚本 ignore_case 的「忽略」不算失败（继续下一项/下一轮）
+        failed = result in ("失败", "超时")
         if failed and self.chk_stop_on_fail.isChecked():
             self._log("[测试停止] 失败时停止已启用")
             # 本轮已中止：也记一行轮次统计（首个失败项就是它），再收尾
@@ -3326,12 +3547,12 @@ class TestPlanWidget(QWidget):
         active = [
             (idx, it) for idx, it in enumerate(self._items) if not it.get("persistent")
         ]
-        counts = {"通过": 0, "失败": 0, "超时": 0, "延时到": 0, "未测": 0}
+        counts = {"通过": 0, "失败": 0, "超时": 0, "延时到": 0, "未测": 0, "忽略": 0}
         first_fail = ""
         for idx, it in active:
             res = it.get("test_result", "未测")
             counts[res] = counts.get(res, 0) + 1
-            if not first_fail and res not in ("通过", "延时到", "未测"):
+            if not first_fail and res not in ("通过", "延时到", "未测", "忽略"):
                 first_fail = f"#{idx + 1} {it.get('name', '')}"
         entry = {
             "round": round_no,
@@ -3347,7 +3568,8 @@ class TestPlanWidget(QWidget):
         self._log(
             f"[轮 {round_no}/{self._round_total} 完成] 通过 {entry['passed']}"
             f" · 失败 {counts['失败']} · 超时 {counts['超时']}"
-            f" · 延时到 {counts['延时到']} · 耗时 {elapsed:.1f}s"
+            f" · 延时到 {counts['延时到']} · 忽略 {counts['忽略']}"
+            f" · 耗时 {elapsed:.1f}s"
             + (f" · 首个失败项 {first_fail}" if first_fail else "")
         )
         self._update_round_status()
@@ -3388,11 +3610,13 @@ class TestPlanWidget(QWidget):
             if p.get("persistent") and p.get("match_count", 0) > 0:
                 self._log(f"[后台统计] {p['name']}: 匹配 {p['match_count']} 次")
         total = len(self._run_history)
+        ignored = sum(1 for h in self._run_history if h["result"] == "忽略")
         ok = sum(1 for h in self._run_history if h["result"] in ("通过", "延时到"))
-        rate = (ok / total * 100.0) if total else 0.0
+        judged = total - ignored          # 忽略不参与成功率分母（脚本 ignore_case）
+        rate = (ok / judged * 100.0) if judged else 0.0
         self._log(
             f"[测试完成] 共 {len(self._round_stats)} 轮 · 执行 {total} 次"
-            f" · 通过 {ok} · 成功率 {rate:.1f}%"
+            f" · 通过 {ok} · 忽略 {ignored} · 成功率 {rate:.1f}%"
         )
         self._log("=" * 40)
         self._update_round_status()
@@ -3408,9 +3632,15 @@ class TestPlanWidget(QWidget):
         self._update_round_status()
         tag = self._attempt_tag(row)
 
-        # Lua 脚本项：在子线程中执行
-        if item.get("is_lua_script", False):
+        # 脚本项：在子线程中执行（Lua / Python 分开的引擎，同一套结果映射）
+        script_kind = item.get("script_kind") or (
+            "lua" if item.get("is_lua_script") else ""
+        )
+        if script_kind == "lua":
             self._run_lua_script(row, item)
+            return
+        if script_kind == "python":
+            self._run_python_script(row, item)
             return
 
         send_enabled = item.get("send_enabled", True)
@@ -3493,6 +3723,59 @@ class TestPlanWidget(QWidget):
         if self._lua_engine:
             self._lua_engine.request_stop()
             self._log("[Lua超时] 脚本执行超过最大时间，已请求停止")
+
+    # ------------------------------------------------------------------
+    # Python 脚本
+    # ------------------------------------------------------------------
+    @staticmethod
+    def script_result_of(verdict: str) -> str:
+        """脚本引擎判决 → 测试结果串（**唯一映射实现**）。"""
+        return {
+            "pass": "通过",
+            "ignore": "忽略",
+            "fail": "失败",
+            "error": "失败",
+        }.get(str(verdict or "").strip().lower(), "失败")
+
+    def _run_python_script(self, row: int, item: dict[str, Any]):
+        """在子线程中执行 Python 脚本（沙箱内 exec，阻塞收发）。"""
+        script = item.get("script", "")
+        if not str(script or "").strip():
+            self._log(f"{self._attempt_tag(row)} Python错误 -> 脚本内容为空")
+            self._after_attempt("失败")
+            return
+        engine = PythonScriptEngine()
+        engine.set_serial_worker(self._serial_worker)
+        engine.set_test_vars(self._test_vars)
+        engine.set_parse_provider(self._parse_dict_provider)
+        engine.set_timeout(max(1, int(item.get("timeout_ms", 60000))) / 1000.0)
+        engine.log_signal.connect(self._on_script_log)
+        engine.finished_signal.connect(
+            lambda verdict, message: self._on_python_finished(row, verdict, message)
+        )
+        self._python_engine = engine
+        self._log(f"{self._attempt_tag(row)} Python -> 执行脚本: {item['name']}")
+        threading.Thread(target=engine.run, args=(script,), daemon=True).start()
+
+    def _on_script_log(self, msg: str):
+        """脚本引擎日志 → 测试日志（走页面唯一写入点；无该通道时直接写面板）。"""
+        append = getattr(self, "_append_log_line", None)
+        if append is not None:
+            append(msg)
+        else:
+            self.log_edit.appendPlainText(msg)
+
+    def _on_python_finished(self, row: int, verdict: str, message: str):
+        """Python 脚本结束：判决 → 测试结果（忽略不算失败，继续下一项）。"""
+        result = self.script_result_of(verdict)
+        self._log(f"{self._attempt_tag(row)} Python -> {result}: {message}")
+        engine = self._python_engine
+        if engine is not None:
+            self._test_vars = engine._test_vars
+        self._python_engine = None
+        if 0 <= row < len(self._items):
+            self._items[row]["last_verdict"] = f"{verdict}: {message}"
+        self._after_attempt(result, [message] if message else None)
 
     def _on_lua_finished(self, row: int, success: bool, result: str):
         """Lua 脚本执行完成回调"""
@@ -3856,6 +4139,8 @@ class TestPlanWidget(QWidget):
             self._wait_timer.stop()
         if self._round_gap_timer is not None and self._round_gap_timer.isActive():
             self._round_gap_timer.stop()
+        if getattr(self, "_python_engine", None) is not None:
+            self._python_engine.request_stop("页面收尾")
         self._testing = False
         self._waiting_for_response = False
 

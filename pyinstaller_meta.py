@@ -313,6 +313,9 @@ HIDDENIMPORTS = [
     'gui_utils',
     'frame_diff_engine',
     'lua_script_engine',
+    'script_frame_bridge',  # 脚本引擎共用帧桥接（Lua / Python 脚本唯一实现）
+    'python_script_engine',  # 测试方案「Python 脚本」测试项引擎
+    'verdict_engine',  # 测试方案判决条件引擎（纯逻辑）
     'py_script_engine',  # Python 脚本预处理引擎
     'batch_source_view',  # 原始日志快照查看器（main_gui 顶层静态 import，显式声明保险）
     # 蓝牙工具（main_gui 内**函数级**惰性 import，静态分析扫不到，必须显式声明）
