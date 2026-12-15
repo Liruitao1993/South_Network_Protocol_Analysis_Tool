@@ -1878,6 +1878,9 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
     - **`sizeHint()` 不能用 `minimumSize()`**：后者是「各子项最小尺寸的逐分量最大值」（≈最宽单项，实测 276px），父布局（`QGroupBox` → 顶栏 `QHBoxLayout`）会照此只给这么宽 → FlowLayout 被迫换行成两行 → 分组框高 75px 而顶栏容器只有 49px → 第二行的**协议下拉框被裁成一条缝**（实测 geometry (5,44)、`visibleRegion()` 仅 266x5）→ 启动后该控件显示为空白，点一下（触发重排）才出现文字。现 `sizeHint()` 返回单行总宽（各子项 `sizeHint()` 之和 + 间距 + 边距），`minimumSize()` 保持「最宽单项」语义不变 —— 窗口真窄时仍照旧换行。
     - **`_reflow_proto_group()` 必须重排外层顶栏**：只 `invalidate()` / `updateGeometry()` / `adjustSize()` 内层时，协议分组框拿不到最终宽度，内层 FlowLayout 也不会被重新调用，子项就停在旧的换行位置（**单独调 `QLayout.activate()` 是空操作**，实测无效）。补上 `top_bar_widget.layout().invalidate() + activate()` 后，分组框立刻拿到最终宽度、内层随之重排，实测同步从 (5,44)/266x5 恢复到 (76,20)/266x26，不再依赖点击等交互触发。
     - **排查手段**：`QWidget.visibleRegion()`（真正被绘制的区域）比 `geometry()` / `grab()` 更能暴露「控件在但没画出来」；`grab()` 会强制重绘，看不出这类问题。回归：`test/test_flow_layout_proto_group.py`（含反例自检）。
+    - **启动空白（1.26.41 现场「偶尔启动协议区一片空白，点一下才出现」）的完整根因与四条铁律**：`FlowLayout` 只按**可见**子项量尺寸/排版，而**构造期所有子控件都还不可见** ⇒ 初始化那次 `bar_lay.activate()` 虽把分组框摆到正确宽度，内层 FlowLayout **一个子项都没摆**（下拉框停在默认几何 `(0,0,270x480)`，压在分组标题上）；此后分组框几何不再变化 ⇒ Qt 不再调内层 `setGeometry` ⇒ **首帧画成空白**，`QTimer.singleShot(0)` 的重排排在首帧之后。四条规矩：
+      ① `showEvent` 里**同步**重排一次（再挂 0ms / 120ms 兜底，覆盖最大化由窗口管理器在 show 之后才改尺寸）；② `_reflow_proto_group()` **不许 `adjustSize()`**（由外层顶栏布局管理，按「单行自然宽度」自己 resize 只会制造多余换行/裁剪），改为外层 `activate()` 后**内层也 `invalidate()+activate()`**；③ `resizeEvent` 里顶栏宽度变化就重排（`_proto_reflow_width` 记宽度，防重复）；④ 换行高度要**同步**抬成分组框最小高度（`FlowLayout.heightForWidth(当前宽度) + 标题/边框`），设完**必须再同步重排顶栏与中央布局**——否则顶栏还停在单行的 53px，**最大化启动时第二行被裁**（实测 `bar=53 / group=72`）。
+      症状判据：`show()` 返回瞬间（**不跑事件循环**）`combo.mapTo(top_bar)` 必须完整落在 `bar` 内、`bar.height() >= group.height()`；窗口由窄变宽后 `heightForWidth` 回单行、`group.minimumHeight()` 回落。回归 `test/test_flow_layout_proto_group.py` [5]~[8]（25 项，含显式 `showMaximized` 与「配置恢复最大化」两条启动路径）；**变异反证 2 条**（屏蔽同步重排 / 去掉最小高度后的重排）均实测变红。
 
 57. **TCP 监控的「原始载荷」路径：切帧策略、识别边界、帧表列序、记录位置四处约定**（1.23.45 起，改 `monitor/tcp_monitor.py` 的切帧/解析/帧表前必读）：
     - **切帧**：`FlowBuffer(mode)` 三档 —— `ed` 只切 ED..EE（旧行为）、`raw` 一段一帧、`auto`（默认）先 ED、判定非 ED 后按 **TCP segment 逐包**产出原始帧。判定只认完整定界校验（`ED` + 帧长∈[4,4096] + `buf[5]==EF` + 末字节 `EE`）；「未收全的 ED 候选」最多等 `MAX_WAIT_SEGMENTS`(=2) 段（原始流里偶然出现的 `ED xx xx` 会伪装成候选，不设上限会让该方向长时间不出行）。raw 方向仍检测**完整 ED 帧并升级回 ED**（抓包从 ED 连接中途开始时不丢既有能力），升级时 ED 帧之前的字节仍按原始载荷产出 —— 同一字节只上报一次。回归：`test/test_tcp_monitor_raw_payload.py`。
@@ -2440,6 +2443,44 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
     - **抽取只能走 pdfplumber 单元格**：文本流抽法在「一行列多个 DI」「多行多值块」「×n+ 成员枚举」上系统性走形，
       已验证四版皆错。生成器 `tools/gen_dlt645_csg21_di.py` 是唯一入口，**不要手改生成物**。
     - 回归：`test/test_dlt645_csg21.py`（表结构不变量 / 费率族 / 时间序号与 DI0 一致 / 现场曲线帧 4 点）。
+
+103. **测试方案页：匹配模式「HEX包含」与「日志报文纯文字解析」（1.26.38 起，改 `test_plan_widget._match_frame` / `testplan_parse.py` 前必读）**：
+    - **匹配模式三档**（`test_plan_widget.MATCH_MODES`）：`HEX` / `HEX包含` / `ASCII`。
+      `HEX`、`ASCII` 是**整帧等长**比对（`XX` 跳过一个字节），语义不得改动（旧方案文件与既有断言依赖它）；
+      `HEX包含` 只要响应报文**包含**规则子串即通过 —— 长度可不等，`XX` 仍作通配（滑动窗口逐位比对，
+      无 `XX` 时退化为子串查找）；**空规则在包含模式下恒不通过**（否则每帧都算通过）。
+    - **日志解析两层**：`main_gui._test_plan_parse_text` 负责「剥离协议前缀（9/10/11）→ 清洗 → 提取帧」，
+      `testplan_parse.render_log_parse` 只负责「帧 → 纯文字」。**排版不得另写一份**：必须复用
+      `testpage_render.format_table_rows`（CJK 按 2 列宽、超宽截断），与 698/645/国网测试页同源。
+    - 一帧都提不出时把整段 hex 当一帧再试（现场常直接贴「响应帧」那串 hex）；单帧解析异常只影响该帧。
+    - **测试日志只有一条写入通道**：`_append_log_line`（界面 append + `LogFileWriter.write_line`），
+      `_log` / `_append_parse_log` / Lua 回调都走它 —— 面板看到什么文件里就有什么，别再直接
+      `log_edit.appendPlainText(...)`（回归里有一条计数守卫：全文件只允许 1 处）。
+    - **浮动窗口搬的是控件本体**：`FloatingLogWindow` 无父（才能拖出主窗口），停靠时必须
+      **先** `self._log_layout.addWidget(self.log_edit)`（自动 reparent）**再** `win.deleteLater()`，
+      反过来会把 `log_edit` 随窗口一起销毁；主窗口退出由 `_shutdown_threads` 第 6h 步调
+      `test_plan_tab.shutdown()`（停靠 + 日志写尾，幂等）。
+    - 图标键必须登记在 `gui_utils._STANDARD_ICON_MAP`，否则**静默跳过**（现只告警一次）；
+      `float` / `dock` 是 1.26.39 为日志窗新增的语义键。
+    - **一键「新建日志」语义**（`_on_new_log_file`）：先 `_close_log_writer("手动新建日志")` 写尾，
+      再 `_ensure_log_writer()` 立刻建新文件；未开自动保存时点它视为开启。同一秒连点靠
+      `unique_log_path` 保证不覆盖 —— 不要改成固定文件名 + `open(...,"w")`。
+    - 静态守卫检查 main_gui 内调用时，**别直接全文 `find("test_plan_tab.shutdown()")`**：
+      CHANGELOG 文本里也有同样字符串，会误命中（本仓库踩过一次）；要截 `_shutdown_threads` 函数体再查。
+    - 回归：`test/test_test_plan_parse_and_contains.py`（55 项）、`test/test_test_plan_log_window.py`（47 项）。
+
+104. **协议0 拓扑页：用户数据区布局、解析器键名、查询/应答 DI 必须严格分开（1.26.40 修，改 `topology_widget.py` 前必读）**：
+    - **现象**：协议0 点「查询拓扑」不绘制（日志里有 `[原始帧]`，画布永远空态）。
+    - **两条真根因（都不在绘制，也不在组帧）**：① `_handle_south_response` 读
+      `用户数据区["数据标识"]` —— 解析器真实键是 **`数据标识(DI)`**（内含 `整数值` 如 `0xE8040365`）
+      ⇒ DI 恒为 0 ⇒ 应答整帧丢弃；② 拓扑数据起点少跳 6 字节 —— 南网用户数据区 =
+      `AFN(1) + SEQ(1) + DI(4, DI0 字节在前) + 数据`，所以数据从 `SOUTH_UD_HEADER_LEN=6` 之后取，
+      否则「节点总数量」读到的是 AFN/SEQ。
+    - **查询 DI ≠ 应答 DI**：查询 `E8 03 03 65`（schema 里才有，可组帧）、应答 `E8 04 03 65`
+      （schema 无、也不该有 —— 别为了「能组帧」把应答 DI 塞进 `DI_FIELD_SCHEMA`）。
+    - **交互槽必须自带 try/except + 用户可见提示**：Qt 槽里抛出的异常打包后无控制台 = 静默
+      （现场表现为「点了没反应」）。`_on_query` 弹窗 + 日志、`_send_hex` 区分「未连接 / 未打开」。
+    - 回归：`test/test_topology_south.py`（30 项，含分页续查、绘制图元数、失败可见）。
 
 105. **测试方案页：多轮次执行 + 结构化判决条件（1.26.41 起，改 `test_plan_widget` / `verdict_engine.py` 前必读）**：
     - **判决输入是解析器的结构化结果，不是屏幕文字**：主窗口注入

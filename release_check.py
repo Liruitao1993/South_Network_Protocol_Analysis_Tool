@@ -52,8 +52,14 @@ CORE_TESTS = [
     "test/test_dl698_parse_level.py",
     # 批量导出后台线程化（62,999 帧导出 Excel 曾把主线程堵死 → 未响应）
     "test/test_batch_export_async.py",
+    # 测试方案页：日志报文纯文字解析 + 匹配模式「HEX包含」
+    "test/test_test_plan_parse_and_contains.py",
+    # 测试方案页：测试日志浮动窗口 + 自动保存日志
+    "test/test_test_plan_log_window.py",
     # 测试方案页：判决引擎（相位帧 golden + 运算符矩阵 + 无法判定诚实性）
     "test/test_verdict_engine.py",
+    # 协议0 拓扑页：查询帧 / 应答 DI / 数据对齐 / 绘制 / 失败可见
+    "test/test_topology_south.py",
     "test/test_crash_handler.py",
     "test/test_github_issue.py",
     "test/test_downloader.py",
@@ -271,8 +277,6 @@ GUI_TESTS = [
     "test/test_test_plan_rounds.py",
     # 测试方案页：Python 脚本测试项端到端（PASS/FAIL/IGNORE + 轮次 + 超时打断）
     "test/test_test_plan_python_script.py",
-    "test/test_test_plan_log_window.py",   # 测试方案日志窗口（浮动/停靠/自动保存/搜索控件）
-    "test/test_test_plan_log_search.py",   # 日志窗口自动滚动 + 搜索（1.26.46）
     # 状态栏串口/蓝牙连接指示（图标染色/点击/蓝牙信号同步）—— 见 test_statusbar_stats.py
     # 批量详情表双击内层报文 → 自动识别协议（645/698/依瓦/南网上行/HDLC/Wrapper）并弹对应解析
     "test/test_nested_frame_detect.py",

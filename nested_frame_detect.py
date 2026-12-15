@@ -581,3 +581,78 @@ def summary_item_ids(
         return " | " + " | ".join(parts) if parts else ""
     except Exception:
         return ""
+
+
+# ══════════════════════════════════════════════════════
+# 内嵌报文继续解析（测试方案页收发解析用）：645 / 698.45
+# ══════════════════════════════════════════════════════
+
+#: 自动继续解析的内嵌协议索引（6 = DL/T645-2007，8 = DL/T698.45）
+EMBEDDED_PARSE_PROTOCOLS = (6, 8)
+
+#: 解析器为已展开的内嵌明细行加的字段名前缀（这些行不能再被当候选）
+NESTED_ROW_MARK = "[内嵌"
+
+
+def embedded_frames(
+    table_data,
+    frame_bytes: Optional[bytes] = None,
+    default_index: Optional[int] = None,
+    protocols=EMBEDDED_PARSE_PROTOCOLS,
+) -> list:
+    """从解析表的字段行提取**完整内嵌 645/698 报文**（按首次出现去重）。
+
+    返回 ``[(协议索引, 报文字节, 识别依据), ...]``。规则：
+
+    - 只认能自证的完整帧（``detect_frame_protocol`` 的长度域自证）；截断或长度
+      不自洽的内层字节**不猜、不硬解**；
+    - 字段名不是「报文内容 / 数据内容」但单元格文本完整时就用它自身（**不做偏移
+      回溯**：``报文长度``、``通信对象地址`` 这类短字段的偏移会误命中后面的内嵌报文）；
+    - 字段名含 :data:`NESTED_ROW_MARK` 的派生明细行跳过（避免把已展开的内容再当候选）；
+    - 与外层帧字节完全相同（即外层报文自身）跳过；
+    - 单行异常吞掉继续下一行，整个函数不抛异常。
+    """
+    if not table_data:
+        return []
+    allowed = tuple(int(p) for p in (protocols or ()))
+    found: list = []
+    seen: set = set()
+    outer = bytes(frame_bytes) if isinstance(frame_bytes, (bytes, bytearray)) else None
+    for row in table_data:
+        try:
+            if not row or len(row) < 2:
+                continue
+            name = str(row[0]) if row[0] is not None else ""
+            if NESTED_ROW_MARK in name:
+                continue
+            payload_like = any(k in name for k in ITEM_ROW_KEYWORDS)
+            start = row[4] if len(row) > 4 else None
+            end = row[5] if len(row) > 5 else None
+            if not isinstance(start, int) or isinstance(start, bool):
+                start = None
+            if not isinstance(end, int) or isinstance(end, bool):
+                end = None
+            own = hex_cell_to_bytes(row[1])
+            if own is not None and not payload_like:
+                data = own
+            else:
+                data = cell_frame_bytes(
+                    row[1],
+                    frame=outer,
+                    start=start,
+                    end=end,
+                    default_index=default_index,
+                )
+            if not data or (outer is not None and data == outer):
+                continue
+            idx, note = detect_frame_protocol(data, default_index)
+            if idx is None or (allowed and idx not in allowed):
+                continue
+            key = (idx, data)
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append((idx, data, note))
+        except Exception:
+            continue
+    return found

@@ -28,6 +28,11 @@ from gui_utils import set_btn, set_btn_icon
 
 import canvas_theme          # 画布配色单源（深浅主题；自绘颜色不走 QSS）
 
+#: 南网用户数据区前缀长度：AFN(1) + SEQ(1) + DI(4, DI0 字节在前)。
+#: 数据内容（拓扑应答里的「节点总数量」等）从这之后开始 —— 拿 user_data[0:2]
+#: 当总数量会把 AFN/SEQ 读成数字（1.26.40 修的「点查询不绘制」根因之一）。
+SOUTH_UD_HEADER_LEN = 6
+
 
 @dataclass
 class TopoNode:
@@ -654,6 +659,15 @@ class TopologyWidget(QWidget):
         if not self.serial_worker:
             QMessageBox.warning(self, "警告", "串口未连接！")
             return
+        # 串口存在但没打开时也必须提示：此前直接 send 会静默失败，
+        # 现场表现同样是「点了查询但什么都不发生」（1.26.40）
+        try:
+            opened = self.serial_worker.is_open()
+        except Exception:  # noqa: BLE001
+            opened = False
+        if not opened:
+            QMessageBox.warning(self, "警告", "串口未打开，无法发送拓扑查询。\n请先在上方「串口配置」里打开串口。")
+            return
         self.serial_worker.send_hex_string(hex_str)
         self._log(f"[发送] {cmd_name}: {hex_str}")
 
@@ -820,7 +834,17 @@ class TopologyWidget(QWidget):
     # Query & pagination
     # ------------------------------------------------------------------
     def _on_query(self):
-        # 如果不是自动刷新模式，重置组网状态防止手动查询污染计时
+        """「查询拓扑」：按当前协议模式起一次分页查询。
+
+        用户报障（2026-12-14，协议0）：「点击拓扑查询和绘制，无法绘制」。
+        根因在**应答处理**（不在绘制，也不在组帧）：① 读的是不存在的
+        `用户数据区["数据标识"]` —— 解析器真实键是 `数据标识(DI)` ⇒ DI 恒为 0 ⇒
+        收到应答也整帧丢弃；② 即使 DI 对上，拓扑数据起点少跳 6 字节
+        （AFN+SEQ+DI），会把 AFN/SEQ 当「节点总数量」。两处均已修（见
+        `_south_di_key` 与 `SOUTH_UD_HEADER_LEN`）。
+        这里额外把组帧/发送异常**显式弹出**：此前异常在 Qt 槽里被静默吞掉
+        （打包无控制台），现场只看到「点了没反应」。
+        """
         if not self._refresh_timer.isActive():
             self._formation_start_time = None
             self._formation_node_count = None
@@ -831,15 +855,23 @@ class TopologyWidget(QWidget):
         self._pending_query = True
         self._total_nodes = 0
 
-        if self.protocol_mode == "south":
-            self._next_start = 0
-            self._query_south_page()
-        else:
-            self._gdw_fn = self.gdw_mode_combo.currentData()
-            self._gdw_start_seq = 1
-            self._query_gdw_page()
+        try:
+            if self.protocol_mode == "south":
+                self._next_start = 0
+                self._query_south_page()
+            else:
+                self._gdw_fn = self.gdw_mode_combo.currentData()
+                self._gdw_start_seq = 1
+                self._query_gdw_page()
+        except Exception as exc:  # noqa: BLE001 —— 组帧失败必须让用户看见，不能静默
+            self._pending_query = False
+            msg = f"拓扑查询帧生成失败：{exc}"
+            self._log(f"[错误] {msg}")
+            QMessageBox.warning(self, "查询拓扑失败", msg)
 
     def _query_south_page(self):
+        # 查询用**请求 DI** `E8 03 03 65`；应答是 `E8 04 03 65`
+        # （规范 §E8 03 03 65「查询网络拓扑信息」/ §E8 04 03 65「返回网络拓扑信息」）。
         frame = self._build_south_frame(
             (0xE8, 0x03, 0x03, 0x65),
             {"节点起始序号": self._next_start, "节点数量": 50}
@@ -877,18 +909,16 @@ class TopologyWidget(QWidget):
         if not user_data:
             return
 
-        di_info = result.get("用户数据区", {}).get("数据标识", {})
-        di_key = (
-            di_info.get("DI3", 0),
-            di_info.get("DI2", 0),
-            di_info.get("DI1", 0),
-            di_info.get("DI0", 0)
-        )
+        di_key = self._south_di_key(result, user_data)
+        # 用户数据区 = AFN(1) + SEQ(1) + DI(4, DI0 在前) + 数据内容
+        # ⇒ 数据内容从第 6 字节开始（此前直接拿 user_data[0:2] 当「节点总数量」，
+        #    读到的是 AFN/SEQ，必然解析不出节点 —— 用户报障「点查询不绘制」的另一半根因）
+        data = user_data[SOUTH_UD_HEADER_LEN:]
 
         # 查询从节点数量响应（组网计时用）
         if di_key == (0xE8, 0x00, 0x03, 0x05):
-            if len(user_data) >= 2:
-                count = int.from_bytes(user_data[0:2], 'little')
+            if len(data) >= 2:
+                count = int.from_bytes(data[0:2], 'little')
                 self._formation_node_count = count
                 self._log(f"[组网] CCO 从节点总数: {count}")
             return
@@ -896,7 +926,7 @@ class TopologyWidget(QWidget):
         if di_key != (0xE8, 0x04, 0x03, 0x65):
             return
 
-        nodes = self._parse_south_topology(user_data)
+        nodes = self._parse_south_topology(data)
         if nodes:
             for n in nodes:
                 self.nodes[n.tei] = n
@@ -906,11 +936,11 @@ class TopologyWidget(QWidget):
             self._log(f"[应答] 南网拓扑: 本次{len(nodes)}个节点，累计{len(self.nodes)}个")
 
             # 检查是否需要继续分页
-            if len(user_data) >= 5:
-                total = int.from_bytes(user_data[0:2], 'little')
+            if len(data) >= 5:
+                total = int.from_bytes(data[0:2], 'little')
                 self._total_nodes = total
-                start = int.from_bytes(user_data[2:4], 'little')
-                count = user_data[4]
+                start = int.from_bytes(data[2:4], 'little')
+                count = data[4]
                 self._next_start = start + count
                 if self._pending_query and self._next_start < total:
                     self._query_south_page()
@@ -921,6 +951,40 @@ class TopologyWidget(QWidget):
         else:
             self._pending_query = False
             self._log("[应答] 南网拓扑: 无有效节点数据")
+
+    @staticmethod
+    def _south_di_key(result: Dict[str, Any], user_data: bytes) -> Tuple[int, ...]:
+        """从解析结果（或原始用户数据区）取 DI 四元组 ``(DI3, DI2, DI1, DI0)``。
+
+        解析器的键是 ``数据标识(DI)``（带后缀），旧代码读的是 ``数据标识`` ⇒ 恒为空
+        ⇒ DI 恒为 0 ⇒ 任何应答都被丢弃（电网现场实测「能收到原始帧但不绘制」）。
+        这里优先读 ``整数值``（如 ``0xE8030365``），再退到原始字节兜底，
+        两者都拿不到时返回空元组（调用方按「不认识的 DI」忽略）。
+        """
+        ud = (result or {}).get("用户数据区") or {}
+        di_info = ud.get("数据标识(DI)") or ud.get("数据标识") or {}
+        raw_value = ""
+        if isinstance(di_info, dict):
+            raw_value = str(di_info.get("整数值") or di_info.get("原始值") or "")
+        if raw_value:
+            try:
+                value = int(raw_value, 16) if raw_value.lower().startswith("0x") else int(
+                    "".join(ch for ch in raw_value if ch in "0123456789abcdefABCDEF"),
+                    16,
+                )
+                return (
+                    (value >> 24) & 0xFF,
+                    (value >> 16) & 0xFF,
+                    (value >> 8) & 0xFF,
+                    value & 0xFF,
+                )
+            except ValueError:
+                pass
+        # 兜底：用户数据区第 3~6 字节是 DI（DI0 在前）
+        if len(user_data) >= SOUTH_UD_HEADER_LEN:
+            di_bytes = user_data[2:6]
+            return (di_bytes[3], di_bytes[2], di_bytes[1], di_bytes[0])
+        return ()
 
     def _handle_gdw_response(self, frame: bytes):
         if len(frame) < 13 or frame[0] != 0x68:

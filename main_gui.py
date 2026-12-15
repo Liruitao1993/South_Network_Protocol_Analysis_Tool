@@ -268,70 +268,113 @@ CHANGELOG = [
         ],
     ),
     (
-        "1.26.44",
+        "1.26.41",
         "2026-12-15",
         [
-            "**协议0 档案管理：查询从节点版本 / 详细版本不再只限国网，南网同样支持**（用户口径：南网与国网都是信息条目实现、数据内容做法一致）："
-            "南网下端到从节点的载体是 **添加任务 `E8 02 02 01`**（地址域=从节点；任务模式字 D7=1 需数据返回；超时=界面查询超时秒；"
-            "报文内容=与国网 13H F1 相同的内层 645 帧），结果由 **上报任务数据 `E8 05 05 01`**（任务ID 2B + 报文长度 1B + 内层 645 应答）回来，"
-            "集中器回 `E8 01 00 01` 确认（模块收到确认才删除任务）。内层帧：详细版本=**LME 4.6 `FF00DD01` 全条目（信息条目 TLV）**，"
-            "查询从节点版本=**LME 4.2 `04FFAAF9`**（厂商/芯片/软件版本/日期）。",
-            "详细版本的 TLV 展示与国网共用 `_apply_detail_inner_frame`（禁止第二份实现）；否认 `E8 01 00 02`（如 0x0B 从节点不应答）"
-            "外显错误状态字并按既有重试口径（不冒充成功）；上报任务状态 `E8 05 05 05` 失败同样重试；修 `_south_int` 两处同名方法互盖"
-            "（0x 前缀 hex 取不到值 → 错误状态字恒 0）。",
-            "回归：新增 `test/test_south_archive_version.py`（14 项：添加任务帧 DI/地址域/内层报文、上报任务数据→版本列、"
-            "详细版本 TLV→详细列+tooltip、回确认、队列推进、否认重试）；协议0 从节点信息 27 项、国网三套档案测试全绿；变异反证 5 条均变红。",
+            "**修「启动时协议选择控件偶尔空白、点一下才出现」（用户报障 + 截图：窗口打开后协议选择区一片空白）**："
+            "根因是**构造期排版**——`FlowLayout` 只按**可见**子项量尺寸与排版，而构造期所有子控件都还不可见 ⇒ "
+            "初始化那次 `bar_lay.activate()` 把分组框摆到了正确宽度，内层 `FlowLayout` 却**一个子项都没摆**，"
+            "下拉框停在默认几何 `(0,0,270x480)`（压在分组标题上）；此后分组框几何不再变化，Qt 就不会再调内层 "
+            "`setGeometry` ⇒ **首帧画成空白**，要等某次布局/交互事件才刷新（`QTimer.singleShot(0)` 的重排排在首帧之后）。"
+            "实测（offscreen，6/6 复现）：show 后立刻 `protocol_combo.geometry()=(0,0,270,480)`、"
+            "`visibleRegion` 落在分组标题上",
+            "**修复四条**：① `showEvent` 里**同步**重排一次协议组（再挂 0ms / 120ms 两轮兜底，覆盖最大化等在 show 后才改尺寸的场景）；"
+            "② `_reflow_proto_group()` **删掉 `adjustSize()`**（分组框由外层顶栏布局管理，自己按「单行自然宽度」resize 只会制造"
+            "多余的换行/裁剪），改为外层 `activate()` 之后**内层也 `invalidate()+activate()`**，让子项在首帧绘制前就位；"
+            "③ `resizeEvent` 检测顶栏宽度变化（最大化/还原/切分辨率/多屏拖动）自动重排——宽度变了却没人 invalidate 时，"
+            "子项会停在旧换行位置（窄时排两行 → 第二行被顶栏裁掉，看着就是空白）；"
+            "④ **换行高度同步抬成分组框最小高度**（`FlowLayout.heightForWidth(当前宽度) + 标题/边框`）：顶栏按单行 "
+            "`sizeHint` 给高，**最大化启动**时若当前宽度要排两行，第二行会被裁掉（首帧照样少一条控件）——"
+            "设完最小高度必须**再同步重排顶栏与中央布局**，否则顶栏仍停在 53px（实测 `bar=53 / group=72`，第二行被裁）",
+            "**最大化启动专项验证**（用户追加要求）：显式 `showMaximized()` 与「配置恢复为最大化」（`restoreGeometry` 后 "
+            "`show()`）两条路径，`show()` 返回瞬间（**不跑事件循环**）实测 `combo` 完整落在顶栏内、`bar` 高 ≥ 分组框高；"
+            "窗口再由窄变宽时回单行且最小高度回落（`minHeight/bar` 从 72/72 → 53/53）",
+            "回归：`test/test_flow_layout_proto_group.py` 扩到 **25 项**，新增 [5]「首次 `show()` 后**不跑事件循环、"
+            "不手动 reflow** 就断言下拉框已跳出默认几何且完整落在顶栏内」、[6]「resize 后记录宽度并重排」、"
+            "[7]「最大化启动（显式 / 配置恢复）首帧不被裁剪」、[8]「变宽后回单行、最小高度回落」；"
+            "**变异反证 2 条**：① 屏蔽 `showEvent` 内的同步重排（等价修复前只挂 `singleShot(0)`）实测下拉框回到 "
+            "`(0,0,270,480)`、被裁；② 去掉「设完最小高度后重排顶栏/中央布局」实测最大化首帧 `bar=53 / group=72` 被裁 "
+            "→ 对应新增判据全部变红，还原后全绿",
         ],
     ),
     (
-        "1.26.43",
-        "2026-12-15",
+        "1.26.40",
+        "2026-12-14",
         [
-            "**修「协议0 档案管理 → 查询从节点信息：应答读回来了但表格一行都不显示」（现场：选南网协议、点查询，串口日志有回帧、界面空白）**："
-            "根因两处都在 `archive_widget._handle_south_response` —— ① 读 `用户数据区[数据标识]`，而解析器的键是 **`数据标识(DI)`** "
-            "⇒ DI 恒为 (0,0,0,0)，应答整帧落空；② 即便读对键，`DI3/DI2` 也是字典（形如 值→「0xE8」的字典）而非整数 ⇒ 元组永远对不上。"
-            "现统一从解析器 `数据标识(DI).原始值`（线上低字节在前）反推书写序 DI（`_south_di_key`，单一来源），"
-            "应答结构直接取解析器 `用户数据区.数据标识内容`（`_parse_return_slave_node_info_data`：总数量 / 本次应答数量 / 从节点地址列表），"
-            "**不再按字节猜偏移**（旧代码还把 `AFN+SEQ+DI(4)` 的 6 字节头当成「总数量」，属于第二处错位）",
-            "同时把南网并入「按响应总数翻页取全」的共用逻辑（与国网 10H F2 同一条 `_apply_node_info_page`）："
-            "南网起始序号从 0 开始（国网 1 开始），`南网起始 + 本次数量` 推进下一页，跨页按地址去重、本次 0 条/全重复即收尾；"
-            "设备主动上报（非本按钮触发）仍直接刷新表格；「查询从节点数量」应答（E8 00/04 03 05）显示总数量；未知 DI 只打通用日志不误判",
-            "回归：新增 `test/test_south_archive_node_info.py`（27 项：真实帧自证 / 点查询显示 2 条并自动翻页 0→2 / 取全 3 条 / 主动上报 / 数量应答 / 未知 DI），"
-            "国网三套档案测试仍全绿；变异反证 4 条（DI 键改回旧名 / 元组用字典字段 / 不查用户数据区 / 翻页起点恒 1）均变红",
+            "**修「协议0 点『查询拓扑』不绘制」（用户报障：选择协议0 → 拓扑信息页 → 点拓扑查询和绘制，"
+            "无法绘制）**：根因两条，都在**应答处理**（绘制本身与查询组帧都正常 —— 现场其实查询帧发出去了）："
+            "① `_handle_south_response` 读 `用户数据区['数据标识']`，而解析器的真实键是 `数据标识(DI)` ⇒ "
+            "DI 恒为 0 ⇒ 收到拓扑应答也整帧丢弃（日志里有 `[原始帧]`，画布永远空）；"
+            "② 即使 DI 对上，拓扑数据起点少跳 6 字节（AFN(1)+SEQ(1)+DI(4)），会把 AFN/SEQ 当「节点总数量」",
+            "**修复**：新增 `_south_di_key()`（优先读 `数据标识(DI).整数值`，再按用户数据区第 3~6 字节兜底）；"
+            "数据内容统一从 `SOUTH_UD_HEADER_LEN=6` 之后取（拓扑分页的 total/start/count 与「从节点数量」"
+            "组网计时同源修正）",
+            "**失败不再静默**：`_on_query` 捕获组帧/发送异常 → `QMessageBox` + 日志（此前异常在 Qt 槽里被吞，"
+            "打包后无控制台，现场只看到「点了没反应」）；`_send_hex` 增加「串口未打开」明确提示"
+            "（此前仅在 `serial_worker is None` 时提示，串口关着点查询同样毫无反应）",
+            "**端到端实测（无硬件，构造规范应答）**：2 节点应答 → DI=(232,4,3,101) 正确、解析出 CCO(载波,"
+            "层级0)/STA(无线,层级1)、地址按规范逆序显示、**画布 2 个节点图元**、统计「CCO: 1 / STA: 1」；"
+            "total=3 时自动发第二帧（起始序号=2）；非拓扑 DI 不产生节点；`E8 00 03 05` 应答写入组网计时",
+            "测试：新增 `test/test_topology_south.py`（**30 项**，此前本页零测试：查询用请求 DI `E8 03 03 65`、"
+            "应答 DI 分派、数据对齐、绘制图元数、分页、从节点数量、串口未打开提示、组帧异常提示、静态接线守卫），"
+            "登记 `release_check.py:CORE_TESTS`",
         ],
     ),
     (
-        "1.26.42",
-        "2026-12-15",
+        "1.26.39",
+        "2026-12-14",
         [
-            "**测试方案：多轮次执行 + 结构化判决条件（用户需求：要能测出问题出在哪一轮、相位识别结果要能灵活判定）**："
-            "① 工具栏「轮次」（1~9999）与「轮间间隔(ms)」，条目新增「重复次数」（1~999，每轮内连续执行，全部通过才算该条本轮通过）；"
-            "日志逐次带 `[轮 r/N][项 i/M][重复 k/K]`，新增可折叠「轮次统计」面板（通过/失败/超时/延时到/忽略 + 首个失败项），"
-            "Excel 报告新增「轮次明细」sheet；`test_plan.json` 升级 v2（兼容旧数组、templates 可读）",
-            "② 判决条件：输入是**解析器结构化结果**，条件 = 分组（留空/#N/节点地址）+ 字段 + 运算符 + 期望值，多条 AND/OR；"
-            "运算符 13 种（等于/不等/包含/不包含/正则/集合/数值比较/存在/不存在），并支持 `字段.原始值/解析值/说明` 值选择后缀；"
-            "编辑对话框与表格右键均提供「判决条件…」，支持粘贴导入（`分组 字段 运算符 = 期望值`）；"
-            "无解析结果/解析异常 ⇒ 判「无法判定」= 失败，不冒充通过；相位识别四节点 12 条条件已作 golden 验证",
-            "**测试方案：Python 脚本测试项（用户需求：用 Python 写任意测试流程：发送、接收、判决、延时）**：新模块 "
-            "`python_script_engine.py`（沙箱 exec）+ `script_frame_bridge.py`（Lua/Python 共用帧桥接唯一实现）；"
-            "脚本可用 `send` / `wait_for_frame(ms)` / `wait` / `log`·`print` / `parse`（JSON 安全）/ `parse_rows`（与判决条件同行语义）/ "
-            "`pass_case`·`fail_case`·`ignore_case` / `check` / `stop` / `get_var`·`set_var`，以及 `json/re/struct/math/time`；"
-            "禁 `import`/`open`（防误用，不防恶意）；PASS→通过 / FAIL→失败 / IGNORE→忽略（不算失败、不中断整表、成功率分母排除）；"
-            "脚本项吃「整表 N 轮 × 重复 K 次」，`超时(ms)` 到点用 `PyThreadState_SetAsyncExc` 真打断阻塞等待/死循环；"
-            "内置 4 个模板（含「完整流程：发送→重试→解析→判决」与「相位识别四节点判定」）",
-            "**测试方案对话框改非模态（用户报障：脚本编辑窗口打开后其他窗口不可编辑，无法复制）**：测试项编辑与判决条件对话框改 "
-            "`_show_modeless_dialog`（非模态 + 拥有窗口关系，主窗口可继续操作/跨窗口复制）；同一时刻只保留一个实例，"
-            "**判重先于构造**（旧写法先 new 再判重会留下从未 show 的子 QDialog，offscreen 退出期稳定 `0xC0000005`）",
-            "**修脚本编辑器键入括号即崩溃（用户报障「程序遇到错误」，崩溃日志指向 `_update_bracket_match` ImportError）**："
-            "① `QPlainTextEdit` 误从 `PySide6.QtGui` 导入（它在 QtWidgets）→ 键入 `(` 触发括号匹配抛 `ImportError`；"
-            "② `QPlainTextEdit.ExtraSelection` 不存在（`ExtraSelection` 只在 `QTextEdit` 上）→ 改 `QTextEdit.ExtraSelection()`；"
-            "③ `extraSelections()` 返回值类型拷贝，旧实现靠 `sel._is_bracket` 过滤导致高亮越积越多 → 选择存入 "
-            "`self._bracket_selections` 持有 shiboken 生命周期；④ 相邻配对 `f()` 恒判不匹配（起点括号被计入 depth）→ 改为从下一格扫描",
-            "**测试方案表格列宽/行高自适应**：12 列按表头文字实测宽度与单元格控件 `sizeHint` 取宽（下限=默认宽），"
-            "行高按单元格内下拉框/按钮 `minimumSizeHint` 取高，主题刷新（`refresh_qss_font`）后再抬回下限，不再被裁/压扁",
-            "回归：`test_test_plan_rounds`（71）、`test_verdict_engine`（81）、`test_python_script_engine`（54）、"
-            "`test_test_plan_python_script`（58）、`test_test_plan_widget`（50）等全绿；门禁 `release_check.py --with-gui` "
-            "PASS=195（2 项为 HEAD 既有 csg_pb_highlight_gui / csg_pbcs_fill_gui 失败）",
+            "**测试方案页：测试日志可浮动成独立窗口（用户口径：可以浮动拖动到主窗口左右下，"
+            "也能拖到主窗口外）**：点「测试日志」组头部的「浮动」按钮，把日志区弹出为**无父顶层窗口**"
+            "（`FloatingLogWindow`），可拖到主窗口左/右/下方、也能拖到主窗口之外；日志控件是**本体搬动**"
+            "（`log_edit` 换父对象，不是复制文本）—— 浮动前后内容、滚动位置与后续写入都不变；关闭浮动"
+            "窗口或点「停靠/停靠回页面」即搬回页面，且**不销毁**任何日志内容",
+            "**测试日志自动保存（默认开启）**：新增「自动保存」勾选框 + 「打开日志目录」按钮 + 保存状态"
+            "标签；日志走**唯一写入点** `_append_log_line`（界面一行 == 文件一行，不存在第二套过滤），"
+            "复用串口/蓝牙工具的 `LogFileWriter`（逐行 flush、同名不覆盖、写失败不抛）；文件落在"
+            "`<数据目录>/Output/test_plan_<时间戳>.log`，文件头记录方案文件与开始时间、文件尾记录结束时间"
+            "与总行数，方便事后核查流程与测试结果",
+            "**写失败自愈**：磁盘满/无权限/文件被删时自动取消勾选并在状态标签说明原因（不把日志系统带崩，"
+            "与串口工具同口径）；重新勾选会**新建**一个日志文件（不覆盖上一段）",
+            "**一键「新建日志」**（用户口径：支持一键新建日志存储，按时间命名一个新的 log 文件）："
+            "先给当前文件写尾（结束时间/行数）再立刻建新文件并切过去，旧文件完整保留；"
+            "文件名 `test_plan_<YYYYMMDD_HHMMSS>.log`，同一秒连点两次也走 `unique_log_path` 不互相覆盖"
+            "（实测两份文件都在）；未开「自动保存」时点它=开启并建文件（否则新文件没人写）",
+            "**退出链收口**：`main_gui._shutdown_threads` 第 6h 步调用 `test_plan_tab.shutdown()` —— 浮动窗口"
+            "停靠回来 + 日志文件写尾关闭（幂等，重复调用无副作用）",
+            "`gui_utils._STANDARD_ICON_MAP` 新增语义键 `float`（窗口还原）/ `dock`（最大化），目录类按钮复用"
+            "既有 `folder` 键 —— 避免像早前那样写错图标键被静默跳过",
+            "测试：新增 `test/test_test_plan_log_window.py`（47 项：自动保存逐行同源/文件头尾/重开新文件、"
+            "浮动是顶层无父窗口/可移出主窗口/浮动中写入仍落盘/主题切换、关闭停靠不丢内容、"
+            "浮动中 shutdown、退出链接线与图标键、**「日志写入只有一个入口」守卫**），登记 "
+            "`release_check.py:CORE_TESTS`；既有 `test_test_plan_widget.py`(13)、"
+            "`test_test_plan_parse_and_contains.py`(55)、`test_tcp_monitor_record_dir.py`(61) 全过",
+        ],
+    ),
+    (
+        "1.26.38",
+        "2026-12-14",
+        [
+            "**测试方案页：支持日志报文的纯文字解析（用户口径：按当前选中协议，比如协议0，输出纯文字的"
+            "解析格式）**：新增工具栏「解析日志」按钮 + 同名对话框（输入日志行或 hex 报文 → 纯文字结果，"
+            "可「复制结果」）；解析走**与批量/单帧同一套分派** —— 先按协议剥离日志前缀（协议9/10/11 的"
+            "监控/TCP 包装前缀）→ 清洗 → 提取帧 → 逐帧 `parse_to_table`，再由 `testplan_parse` 用"
+            "`testpage_render` 渲成四列文本（CJK 按 2 列宽对齐，与 698/645/国网测试页同一份口径）。"
+            "一帧都提不出时把整段 hex 当一帧再试（可直接贴「响应帧」那串 hex）；单帧解析异常只影响该帧，"
+            "不吞掉整段输出",
+            "**对话框预填规则**：优先取当前选中行的「响应帧」，没有则取最近一次收到的报文（新增 "
+            "`_last_received_hex` 记录）",
+            "**新增「接收时解析」勾选框（默认关）**：勾选后每收到一帧就在「测试日志」里追加纯文字解析"
+            "（`解析 <-` 块，受既有 500 行上限保护），现场可边测边看设备应答的中文明细",
+            "**匹配模式新增「HEX包含」（用户口径：只需要响应报文中包含了规则子串就认为通过）**："
+            "`_match_frame` 支持「包含」语义 —— 规则与响应**长度可不等**，按滑动窗口逐位比对（`XX` 仍作"
+            "通配，即「包含 + 通配」）；无 `XX` 时退化为直接子串查找。**`HEX`/`ASCII` 的整帧等长语义逐字"
+            "不变**（旧方案文件与既有断言零影响）；空规则在包含模式下恒不通过（不能「什么都匹配」）；"
+            "新增项目对话框与表格内下拉共用 `MATCH_MODES`，提示文案同步说明「包含」",
+            "测试：新增 `test/test_test_plan_parse_and_contains.py`（55 项：包含/通配/边界、精确模式回归、"
+            "渲染（单帧/多帧/上限/无帧/非法 hex/异常/长报文截断）、主窗口按协议0 解析日志行、页面按钮与"
+            "「接收时解析」开关、对话框自动解析），登记 `release_check.py:CORE_TESTS`；"
+            "既有 `test_test_plan_widget.py`(13) 全过",
         ],
     ),
     (
@@ -4624,6 +4667,8 @@ class MainWindow(QMainWindow):
             file_path=self._file_paths.get("test_plan"),
         )
         self.test_plan_tab.set_serial_worker(self.serial_worker)
+        # 日志报文解析：按**当前协议**把日志/响应报文解析成纯文字（用户口径 2026-12-14）
+        self.test_plan_tab.set_parse_provider(self._test_plan_parse_text)
         # 判决条件：按当前协议把一帧解析成结构化 dict（页面不 import 解析器）
         self.test_plan_tab.set_parse_dict_provider(self._test_plan_parse_dict)
         self._test_plan_tab_index = self.tab_widget.addTab(
@@ -8838,6 +8883,80 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001 —— 判决只看有没有可判结构
             return None
         return result if isinstance(result, dict) else None
+
+    def _test_plan_parse_text(self, text: str) -> str:
+        """「测试方案」页「解析日志」：按**当前协议**把日志/报文解析成纯文字。
+
+        用户口径（2026-12-14）：测试方案页要支持日志报文的解析能力，按当前选中
+        协议解析、输出纯文字格式（不是表格），供现场记录/报告直接粘贴。
+
+        与批量/单帧解析走**同一套分派**：按协议剥离日志前缀（协议 9/10/11 的
+        监控/TCP 包装前缀）→ `_clean_hex_input` → `_extract_frames_for_protocol`
+        → 逐帧 `parse_to_table` → `testplan_parse.render_log_parse` 渲成四列文本
+        （CJK 按 2 列宽对齐，与 698/645/国网测试页同一份 `testpage_render`）。
+
+        一帧都提不出时把整段 hex 当一帧再试一次（便于直接贴「响应帧」那串 hex）。
+        """
+        from testplan_parse import render_log_parse
+
+        proto = int(self.current_protocol)
+        try:
+            name = protocol_registry.get_protocol(proto).name
+        except Exception:  # noqa: BLE001 —— 未知协议索引只影响标题
+            name = f"协议{proto}"
+
+        raw = str(text or "")
+        src = raw
+        frames: list = []
+        try:
+            if proto == 9:
+                src = self._strip_csg_new_gen_frame_prefix(
+                    src, getattr(self, "_csg_parse_level", "auto")
+                )
+            elif proto in (10, 11):
+                src = self._strip_gw_new_gen_prefix(src)
+            clean = self._clean_hex_input(src, keep_newlines=True)
+            frames = list(self._extract_frames_for_protocol(clean, proto) or [])
+        except Exception:  # noqa: BLE001 —— 预处理失败退回「整段当一帧」
+            frames = []
+        if not frames:
+            blob = "".join(ch for ch in raw if ch in "0123456789abcdefABCDEF")
+            frames = [blob] if blob else []
+
+        parser = self._get_current_parser()
+
+        def _parse_table(data: bytes):
+            return parser.parse_to_table(data)
+
+        return render_log_parse(
+            raw,
+            name,
+            frames,
+            _parse_table,
+            nested_parse=self._test_plan_nested_parse,
+            default_index=proto,
+        )
+
+    def _test_plan_nested_parse(self, data: bytes, protocol_index: int):
+        """测试方案页收发解析的**内嵌报文**解析（645 / 698.45 一层展开）。
+
+        与单帧页同一套分派（`parser_registry.get_parser` +
+        `protocol_registry.build_gui_parser`），但**不复用界面上的解析级别**：
+        内嵌内容一定是完整链路帧，698.45 固定 `parse_level="frame"`
+        （否则主界面选的「仅APDU / 仅数据域」会把内嵌整帧解析错位）。
+
+        返回 ``(协议短名, 解析行)``；识别不出/解析器缺失时由调用方兜住异常。
+        """
+        spec = protocol_registry.get_protocol(int(protocol_index))
+        base = get_parser(spec.parser_key)
+        parser = protocol_registry.build_gui_parser(
+            int(protocol_index),
+            base,
+            parse_level="frame" if int(protocol_index) == 8 else None,
+            frame_type=None,
+            channel="plc",
+        )
+        return spec.short_name, parser.parse_to_table(bytes(data))
 
     @staticmethod
     def _clean_hex_input(text: str, keep_newlines: bool = False) -> str:

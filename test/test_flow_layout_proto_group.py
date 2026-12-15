@@ -24,6 +24,7 @@ import _path_setup  # noqa: E402,F401 —— F401 必须一并抑制，否则 ru
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import json  # noqa: E402
 import sys  # noqa: E402
 from unittest.mock import patch  # noqa: E402
 
@@ -194,6 +195,102 @@ def main():
     finally:
         main_gui.FlowLayout.sizeHint = orig_hint
         main_gui.MainWindow._reflow_proto_group = orig_reflow
+
+    section("[5] 首次 show 的第一帧就必须是对的（不跑事件循环、不手动 reflow）")
+    # 现场故障（2026-12-15「启动偶尔协议选项控件空白，点一下才出现」）：
+    # 构造期子控件都不可见 ⇒ 初始化那次排版没摆放任何子项；旧实现只挂
+    # singleShot(0) 重排 ⇒ **首帧先画成空白**（下拉框停在默认几何 0,0,270x480，
+    # 压在分组标题上），之后若没有布局/交互事件就一直空白。
+    win3 = main_gui.MainWindow()
+    win3.resize(1400, 900)
+    win3.show()
+    combo = win3.protocol_combo
+    clipped3, detail3 = combo_clipped(win3)
+    check("首次 show 后（未跑事件循环）下拉框不被裁剪", not clipped3, detail3)
+    check(
+        "首次 show 后下拉框已跳出默认几何（高度收敛为单行）",
+        combo.height() < 60,
+        f"combo={combo.geometry().getRect()}",
+    )
+    check(
+        "首次 show 后下拉框落在分组框第一行（没有压在标题上）",
+        combo.mapTo(win3.proto_group, QPoint(0, 0)).y() >= 0
+        and combo.mapTo(win3.proto_group, QPoint(0, 0)).y()
+        < win3.proto_group.height() // 2,
+        f"y={combo.mapTo(win3.proto_group, QPoint(0, 0)).y()}"
+        f" group_h={win3.proto_group.height()}",
+    )
+    check(
+        "首次 show 后分组框没有被 adjustSize 压成「单行自然宽度」以外的怪值",
+        win3.proto_group.width() > 500,
+        f"group_w={win3.proto_group.width()}",
+    )
+    win3.close()
+
+    section("[6] 顶栏宽度变化后自动重排（最大化 / 还原 / 切分辨率）")
+    win4 = fresh_window(app)
+    win4.resize(1100, 800)
+    app.processEvents()
+    check(
+        "resize 后记录并重排顶栏宽度",
+        getattr(win4, "_proto_reflow_width", -1) == win4.top_bar_widget.width(),
+        f"{getattr(win4, '_proto_reflow_width', None)} vs {win4.top_bar_widget.width()}",
+    )
+    clipped4, detail4 = combo_clipped(win4)
+    check("缩小窗口后下拉框仍不被裁剪", not clipped4, detail4)
+    win4.close()
+
+    section("[7] 最大化启动：首帧就完整（显式 showMaximized / 配置恢复最大化）")
+    # 最大化时窗口宽度远大于「单行自然宽度」以外的情形也可能换行（窄屏/大字号），
+    # 此时顶栏若只按单行 sizeHint 给高，第二行会被裁 —— 首帧就少一条控件。
+    win5 = main_gui.MainWindow()
+    win5.resize(1000, 700)
+    win5.showMaximized()
+    clipped5, detail5 = combo_clipped(win5)
+    check("showMaximized 后（未跑事件循环）协议组不被裁剪", not clipped5, detail5)
+    check(
+        "showMaximized 后顶栏高度 ≥ 分组框高度（换行也放得下）",
+        win5.top_bar_widget.height() >= win5.proto_group.height(),
+        f"bar={win5.top_bar_widget.height()} group={win5.proto_group.height()}",
+    )
+    blob = bytes(win5.saveGeometry().toBase64()).decode("ascii")
+    check("最大化窗口 saveGeometry 可序列化（用于配置恢复）", bool(blob), f"len={len(blob)}")
+    win5._shutdown_threads()
+    win5.close()
+
+    # 配置恢复为最大化的真实启动路径：restoreGeometry 后 show()
+    cfg = {"window": {"geometry": blob}, "ui": {}}
+    main_gui.data_path("config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    win6 = main_gui.MainWindow()
+    win6.show()
+    check("配置里的最大化状态被恢复", win6.isMaximized())
+    clipped6, detail6 = combo_clipped(win6)
+    check("配置恢复最大化启动后（未跑事件循环）协议组不被裁剪", not clipped6, detail6)
+    win6._shutdown_threads()
+    win6.close()
+
+    section("[8] 变宽后回单行、分组框最小高度回落（不残留两行的下限）")
+    win7 = main_gui.MainWindow()
+    win7.showMaximized()
+    app.processEvents()
+    win7.resize(1568, 900)
+    app.processEvents()
+    hfw7 = win7.proto_group.layout().heightForWidth(win7.proto_group.width())
+    check(
+        "变宽后协议组回到单行",
+        hfw7 <= max(40, win7.protocol_combo.height() + 12),
+        f"hfw={hfw7} combo_h={win7.protocol_combo.height()}",
+    )
+    clipped7, detail7 = combo_clipped(win7)
+    check("变宽后下拉框不被裁剪", not clipped7, detail7)
+    check(
+        "变宽后分组框最小高度回落（顶栏跟着缩回单行）",
+        win7.proto_group.minimumHeight() <= win7.proto_group.height()
+        and win7.top_bar_widget.height() <= win7.proto_group.minimumHeight() + 8,
+        f"min={win7.proto_group.minimumHeight()} group_h={win7.proto_group.height()} "
+        f"bar={win7.top_bar_widget.height()}",
+    )
+    win7.close()
 
     print()
     print("=" * 64)
