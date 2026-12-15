@@ -123,8 +123,8 @@ from theme_settings import ThemeManager, ThemeSettingsDialog
 #: 目前只有 698.45（协议8）实现了 parse_to_table(..., verify=False)。
 TOLERANT_PARSE_PROTOCOLS = {8}
 
-APP_VERSION = "1.26.37"
-BUILD_DATE = "2026-12-10"  # 编译日期，每次打包前更新
+APP_VERSION = "1.26.42"
+BUILD_DATE = "2026-12-15"  # 编译日期，每次打包前更新
 
 # 作者 GitHub 仓库地址 —— 「关于」对话框 Star 按钮的**唯一来源**。
 # 改地址只改这一处（按钮文案/提示/跳转都读它，不要在别处再写死一份）。
@@ -165,6 +165,40 @@ _WINDOW_STATE_TABLES = (
 )
 
 CHANGELOG = [
+    (
+        "1.26.42",
+        "2026-12-15",
+        [
+            "**测试方案：多轮次执行 + 结构化判决条件（用户需求：要能测出问题出在哪一轮、相位识别结果要能灵活判定）**："
+            "① 工具栏「轮次」（1~9999）与「轮间间隔(ms)」，条目新增「重复次数」（1~999，每轮内连续执行，全部通过才算该条本轮通过）；"
+            "日志逐次带 `[轮 r/N][项 i/M][重复 k/K]`，新增可折叠「轮次统计」面板（通过/失败/超时/延时到/忽略 + 首个失败项），"
+            "Excel 报告新增「轮次明细」sheet；`test_plan.json` 升级 v2（兼容旧数组、templates 可读）",
+            "② 判决条件：输入是**解析器结构化结果**，条件 = 分组（留空/#N/节点地址）+ 字段 + 运算符 + 期望值，多条 AND/OR；"
+            "运算符 13 种（等于/不等/包含/不包含/正则/集合/数值比较/存在/不存在），并支持 `字段.原始值/解析值/说明` 值选择后缀；"
+            "编辑对话框与表格右键均提供「判决条件…」，支持粘贴导入（`分组 字段 运算符 = 期望值`）；"
+            "无解析结果/解析异常 ⇒ 判「无法判定」= 失败，不冒充通过；相位识别四节点 12 条条件已作 golden 验证",
+            "**测试方案：Python 脚本测试项（用户需求：用 Python 写任意测试流程：发送、接收、判决、延时）**：新模块 "
+            "`python_script_engine.py`（沙箱 exec）+ `script_frame_bridge.py`（Lua/Python 共用帧桥接唯一实现）；"
+            "脚本可用 `send` / `wait_for_frame(ms)` / `wait` / `log`·`print` / `parse`（JSON 安全）/ `parse_rows`（与判决条件同行语义）/ "
+            "`pass_case`·`fail_case`·`ignore_case` / `check` / `stop` / `get_var`·`set_var`，以及 `json/re/struct/math/time`；"
+            "禁 `import`/`open`（防误用，不防恶意）；PASS→通过 / FAIL→失败 / IGNORE→忽略（不算失败、不中断整表、成功率分母排除）；"
+            "脚本项吃「整表 N 轮 × 重复 K 次」，`超时(ms)` 到点用 `PyThreadState_SetAsyncExc` 真打断阻塞等待/死循环；"
+            "内置 4 个模板（含「完整流程：发送→重试→解析→判决」与「相位识别四节点判定」）",
+            "**测试方案对话框改非模态（用户报障：脚本编辑窗口打开后其他窗口不可编辑，无法复制）**：测试项编辑与判决条件对话框改 "
+            "`_show_modeless_dialog`（非模态 + 拥有窗口关系，主窗口可继续操作/跨窗口复制）；同一时刻只保留一个实例，"
+            "**判重先于构造**（旧写法先 new 再判重会留下从未 show 的子 QDialog，offscreen 退出期稳定 `0xC0000005`）",
+            "**修脚本编辑器键入括号即崩溃（用户报障「程序遇到错误」，崩溃日志指向 `_update_bracket_match` ImportError）**："
+            "① `QPlainTextEdit` 误从 `PySide6.QtGui` 导入（它在 QtWidgets）→ 键入 `(` 触发括号匹配抛 `ImportError`；"
+            "② `QPlainTextEdit.ExtraSelection` 不存在（`ExtraSelection` 只在 `QTextEdit` 上）→ 改 `QTextEdit.ExtraSelection()`；"
+            "③ `extraSelections()` 返回值类型拷贝，旧实现靠 `sel._is_bracket` 过滤导致高亮越积越多 → 选择存入 "
+            "`self._bracket_selections` 持有 shiboken 生命周期；④ 相邻配对 `f()` 恒判不匹配（起点括号被计入 depth）→ 改为从下一格扫描",
+            "**测试方案表格列宽/行高自适应**：12 列按表头文字实测宽度与单元格控件 `sizeHint` 取宽（下限=默认宽），"
+            "行高按单元格内下拉框/按钮 `minimumSizeHint` 取高，主题刷新（`refresh_qss_font`）后再抬回下限，不再被裁/压扁",
+            "回归：`test_test_plan_rounds`（71）、`test_verdict_engine`（81）、`test_python_script_engine`（54）、"
+            "`test_test_plan_python_script`（58）、`test_test_plan_widget`（50）等全绿；门禁 `release_check.py --with-gui` "
+            "PASS=195（2 项为 HEAD 既有 csg_pb_highlight_gui / csg_pbcs_fill_gui 失败）",
+        ],
+    ),
     (
         "1.26.37",
         "2026-12-10",
