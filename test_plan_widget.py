@@ -17,11 +17,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QRect, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QDesktopServices,
     QFont,
+    QKeySequence,
+    QShortcut,
     QSyntaxHighlighter,
     QTextCharFormat,
     QTextCursor,
@@ -71,14 +74,23 @@ except ImportError:
 # 自动持久化文件路径
 TEST_PLAN_PATH = data_path("test_plan.json")
 
+#: 匹配模式（下拉框选项，同时作为持久化值；旧方案里的 "HEX"/"ASCII" 原义保留）。
+#: - ``HEX``      整帧等长逐字节比对，``XX`` 为通配符（不判断该字节）；
+#: - ``HEX包含``  只要响应报文里**包含**该规则子串就算通过（``XX`` 仍可作通配，
+#:                即「滑动窗口 + 通配」），规则通常比整帧短；
+#: - ``ASCII``    按可见字符等长比对。
+#: 用户口径（2026-12-14）：现场应答常带前后缀/长度不固定，只需「包含规则子串」即判通过。
+MATCH_MODES = ["HEX", "HEX包含", "ASCII"]
 
 #: 表格 12 列的默认列宽（列宽/行高自适应的**唯一来源**）。
 #: 自适应只会在此基础上**加宽**，不会缩到比默认更窄（避免用户习惯被改坏）。
 _DEFAULT_COL_WIDTHS = (40, 120, 180, 60, 50, 60, 70, 180, 60, 60, 70, 180)
+
 _HEADER_PAD_H = 24      # QHeaderView::section padding(4px 8px) + 边框/余量
 _CELL_PAD_H = 8         # 单元格左右留白
 _CELL_PAD_V = 6         # 单元格上下留白（QTableWidget::item padding 4px + 余量）
 _ROW_HEIGHT_FLOOR = 30  # 行高下限（不低于历史默认 30px）
+
 #: 方案级默认：整表轮次 / 轮间间隔（ms）
 ROUND_COUNT_DEFAULT = 1
 ROUND_GAP_MS_DEFAULT = 0
@@ -2202,7 +2214,7 @@ class AddTestItemDialog(QDialog):
         self.frame_input.setPlaceholderText("68 0E 00 00 00 00 ...")
         layout.addWidget(self.frame_input)
 
-        layout.addWidget(QLabel("匹配规则 (HEX/ASCII，XX 为通配符):"))
+        layout.addWidget(QLabel("匹配规则 (HEX/ASCII，XX 为通配符；HEX包含 模式只看子串):"))
         self.match_input = QLineEdit(data.get("match_rule", data.get("frame_hex", "")))
         self.match_input.setPlaceholderText("默认与帧内容相同，可修改为 XX 通配...")
         layout.addWidget(self.match_input)
@@ -2210,7 +2222,12 @@ class AddTestItemDialog(QDialog):
         row = QHBoxLayout()
         row.addWidget(QLabel("匹配模式:"))
         self.mode_combo = QComboBox()
-        self.mode_combo.addItems(["HEX", "ASCII"])
+        self.mode_combo.addItems(MATCH_MODES)
+        self.mode_combo.setToolTip(
+            "HEX：整帧等长比对（XX 通配）；\n"
+            "HEX包含：响应报文**包含**该规则子串即通过（XX 仍可作通配，规则可比整帧短）；\n"
+            "ASCII：按可见字符等长比对"
+        )
         self.mode_combo.setCurrentText(data.get("match_mode", "HEX"))
         row.addWidget(self.mode_combo)
         row.addWidget(QLabel("超时 (ms):"))
@@ -2466,6 +2483,194 @@ class AddTestItemDialog(QDialog):
         return self._result
 
 
+class LogParseDialog(QDialog):
+    """「解析日志」对话框：输入日志/报文 → 按当前协议输出**纯文字**解析。
+
+    用户口径（2026-12-14）：测试方案页要能按当前协议把收到的日志报文解析成
+    纯文字（便于贴进记录/报告）。输入既可以是带时间戳的日志行，也可以是单帧 hex。
+    """
+
+    def __init__(self, text: str, render_fn, parent=None):
+        super().__init__(parent)
+        self._render_fn = render_fn
+        self.setWindowTitle("解析日志 / 收发报文（纯文字）")
+        self.resize(920, 620)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(6)
+        layout.setContentsMargins(10, 10, 10, 10)
+
+        layout.addWidget(QLabel("输入（发送/接收的日志行或 HEX 报文，按当前协议解析）："))
+        self.input_edit = QPlainTextEdit()
+        self.input_edit.setPlainText(str(text or ""))
+        self.input_edit.setFixedHeight(110)
+        self.input_edit.setPlaceholderText(
+            "粘贴日志行或 68 … 16 的十六进制报文；带时间戳/前缀的日志行会先剥离前缀"
+        )
+        self.input_edit.setFont(QFont("Consolas", 9))
+        layout.addWidget(self.input_edit)
+
+        btn_row = QHBoxLayout()
+        self.btn_run = QPushButton("解析")
+        set_btn(self.btn_run, "primary")
+        self.btn_run.clicked.connect(self._run)
+        btn_row.addWidget(self.btn_run)
+
+        self.btn_copy = QPushButton("复制结果")
+        self.btn_copy.clicked.connect(self._copy)
+        btn_row.addWidget(self.btn_copy)
+
+        btn_row.addStretch()
+        self.btn_close = QPushButton("关闭")
+        self.btn_close.clicked.connect(self.accept)
+        btn_row.addWidget(self.btn_close)
+        layout.addLayout(btn_row)
+
+        self.result_edit = QPlainTextEdit()
+        self.result_edit.setReadOnly(True)
+        self.result_edit.setFont(QFont("Consolas", 9))
+        layout.addWidget(self.result_edit, 1)
+
+        if self.input_edit.toPlainText().strip():
+            self._run()
+
+    def _run(self):
+        text = self.input_edit.toPlainText()
+        if not text.strip():
+            self.result_edit.setPlainText("（请输入日志或报文）")
+            return
+        if self._render_fn is None:
+            self.result_edit.setPlainText(
+                "（未注入解析器：该页面未接主窗口的协议解析能力）"
+            )
+            return
+        try:
+            self.result_edit.setPlainText(self._render_fn(text) or "")
+        except Exception as exc:  # noqa: BLE001 —— 解析失败要给可读原因，不能崩页面
+            self.result_edit.setPlainText(f"解析失败：{exc}")
+
+    def _copy(self):
+        from PySide6.QtWidgets import QApplication
+
+        QApplication.clipboard().setText(self.result_edit.toPlainText())
+
+
+# ----------------------------------------------------------------------
+# 日志窗口：自动滚动 / 搜索（用户口径 2026-12-15：日志窗口要能搜索、能选滚动与否）
+# ----------------------------------------------------------------------
+LOG_SEARCH_MAX_HITS = 2000          # 命中上限（防御超长日志把 UI 拖死）
+
+
+def log_search_hits(text: str, needle: str, case_sensitive: bool = False) -> list:
+    """返回 ``needle`` 在 ``text`` 中所有**不重叠**命中的 ``(start, end)``。
+
+    空 needle / 空文本 ⇒ 空列表；命中数上限 :data:`LOG_SEARCH_MAX_HITS`。
+    纯函数（无 Qt），便于单测。
+    """
+    hits: list = []
+    if not text or not needle:
+        return hits
+    hay = text if case_sensitive else text.lower()
+    pat = needle if case_sensitive else needle.lower()
+    start = 0
+    while len(hits) < LOG_SEARCH_MAX_HITS:
+        i = hay.find(pat, start)
+        if i < 0:
+            break
+        hits.append((i, i + len(pat)))
+        start = i + len(pat)
+    return hits
+
+
+def clamp_search_index(index: int, total: int) -> int:
+    """把命中下标夹到 ``[0, total-1]``（越界/负数按环回）；``total<=0`` 返回 0。"""
+    if total <= 0:
+        return 0
+    return int(index) % int(total)
+
+
+def load_log_ui_state(path=None) -> dict:
+    """读日志窗口 UI 偏好（``{"autoscroll": bool, "search_case": bool}``）。
+
+    文件缺失 / 坏 JSON / 非对象 / 字段类型不对 ⇒ 回落空字典（调用方用默认值），不抛异常。
+    """
+    p = Path(path) if path else Path(data_path("test_plan_log_ui.json"))
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict = {}
+    if isinstance(data.get("autoscroll"), bool):
+        out["autoscroll"] = data["autoscroll"]
+    if isinstance(data.get("search_case"), bool):
+        out["search_case"] = data["search_case"]
+    return out
+
+
+def save_log_ui_state(state: dict, path=None) -> None:
+    """原子写日志窗口 UI 偏好（失败静默：偏好丢了不影响测试流程）。"""
+    p = Path(path) if path else Path(data_path("test_plan_log_ui.json"))
+    payload = {
+        "autoscroll": bool((state or {}).get("autoscroll", True)),
+        "search_case": bool((state or {}).get("search_case", False)),
+    }
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        from atomic_io import atomic_write_json
+
+        atomic_write_json(p, payload)
+    except Exception:  # noqa: BLE001 —— 偏好写失败不影响测试
+        pass
+
+
+class FloatingLogWindow(QWidget):
+    """「测试日志」浮动窗口（顶层 QWidget，**无父**，可拖到主窗口之外）。
+
+    用户口径（2026-12-14）：测试日志窗口可以浮动拖动到主窗口（左/右/下），也能拖到
+    主窗口外，方便一边看设备/台体一边核对测试流程。
+
+    实现要点：
+    - `log_edit` **本体**搬进本窗口（不是复制文本）—— 浮动前后是同一个控件、同一条
+      滚动位置与内容，测试日志的写入方（`_append_log_line`）无需感知是否浮动；
+    - 关闭本窗口 = 停靠回页面（发 `dock_requested`，由页面把 `log_edit` 搬回布局），
+      不销毁日志内容；
+    - 真正销毁时先让页面把 `log_edit` 搬走，再 `deleteLater()`，避免子控件随窗口被删。
+    """
+
+    dock_requested = Signal()
+
+    def __init__(self, log_widget: QWidget):
+        super().__init__(None)  # 无父：独立顶层窗口，可移出主窗口
+        self.setWindowFlag(Qt.WindowType.Window, True)
+        self.setWindowTitle("测试日志 — 测试方案（可拖出主窗口）")
+        self.resize(860, 460)
+
+        self._log_widget = log_widget
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        layout.setSpacing(4)
+
+        row = QHBoxLayout()
+        hint = QLabel("可拖动到主窗口外任意位置（左 / 右 / 下）；关闭本窗口即停靠回页面")
+        hint.setStyleSheet("color: #666666; font-size: 12px;")
+        row.addWidget(hint)
+        row.addStretch()
+        self.btn_dock = QPushButton("停靠回页面")
+        self.btn_dock.setToolTip("把测试日志放回「测试方案」页（内容不丢）")
+        self.btn_dock.clicked.connect(self.dock_requested.emit)
+        row.addWidget(self.btn_dock)
+        layout.addLayout(row)
+
+        layout.addWidget(log_widget, 1)
+
+    def closeEvent(self, event):  # noqa: N802 —— Qt 命名
+        """关闭即停靠（先让页面搬走 log_edit，再隐藏本窗口）。"""
+        self.dock_requested.emit()
+        event.accept()
+
+
 class _TestPlanTable(ZoomableTableWidget):
     """测试方案表格：行高下限保护（容纳单元格控件），且不被主题刷新压小。
 
@@ -2505,9 +2710,13 @@ class TestPlanWidget(QWidget):
     # 当帧被添加到测试方案时发出（供外部日志或联动）
     item_added = Signal(str, str)  # name, frame_hex
 
-    def __init__(self, parent=None, file_path: Path | None = None):
+    def __init__(self, parent=None, file_path: Path | None = None,
+                 log_ui_path: Path | None = None):
         super().__init__(parent)
         self._file_path = file_path or TEST_PLAN_PATH
+        # 日志窗口 UI 偏好（自动滚动 / 搜索区分大小写）；测试可注入临时路径
+        self._log_ui_path = Path(log_ui_path) if log_ui_path else Path(
+            data_path("test_plan_log_ui.json"))
         self._items: list[dict[str, Any]] = []
         self._serial_worker = None
         self._current_test_index: int = -1
@@ -2521,8 +2730,14 @@ class TestPlanWidget(QWidget):
         self._test_vars: dict[str, Any] = {}  # Lua 脚本共享变量
         self._lua_engine = None  # 当前运行的 Lua 引擎
         self._dark = False        # 当前是否深色主题（restyle_for_theme 的唯一写入点）
+        # 日志/报文解析回调（主窗口注入；None = 未注入，只提示不报错）
+        self._parse_provider = None
+        # 最近一次收到的报文（hex，无空格）——「解析日志」在选中行无响应帧时用它
+        self._last_received_hex = ""
         # 判决条件：主窗口注入「报文 hex → 解析器结构化结果」回调（None = 未注入）
         self._parse_dict_provider = None
+        # Python 脚本引擎（当前正在跑的实例；停止/收尾要 request_stop）
+        self._python_engine = None
         # 轮次执行状态（整表 N 轮 + 条目重复次数 + 轮间间隔）
         self._round_count = ROUND_COUNT_DEFAULT
         self._round_gap_ms = ROUND_GAP_MS_DEFAULT
@@ -2535,6 +2750,19 @@ class TestPlanWidget(QWidget):
         self._run_history: list[dict] = []
         self._round_stats: list[dict] = []
         self._attempt_started_at: datetime | None = None
+        # 最近一次发出的报文（hex，无空格）——同上，接收帧与发送帧都没有时用它
+        self._last_sent_hex = ""
+        # 测试日志：自动保存（LogFileWriter）与浮动窗口
+        self._log_writer = None          # serial_tool_widget.LogFileWriter（惰性 import）
+        self._log_auto_save = True       # 用户口径：默认开启，方便事后核查
+        self._log_last_path = ""
+        self._log_layout = None          # 「测试日志」组内布局（浮动/停靠时搬控件用）
+        self._float_log = None           # FloatingLogWindow 实例（None = 已停靠）
+        # 日志窗口：自动滚动 + 搜索状态（用户口径 2026-12-15）
+        self._log_autoscroll = True
+        self._log_search_hits: list = []
+        self._log_search_index = 0
+        self._log_search_selections: list = []   # QTextEdit.ExtraSelection（值类型，须持引用）
         self.setup_ui()
 
     # ------------------------------------------------------------------
@@ -2596,6 +2824,31 @@ class TestPlanWidget(QWidget):
         set_btn_icon(self.btn_edit_item, "edit")
         self.btn_edit_item.clicked.connect(self._on_edit_item)
         toolbar.addWidget(self.btn_edit_item)
+
+        # 「解析日志」：按当前协议把日志/响应报文解析成纯文字（用户口径 2026-12-14）
+        self.btn_parse_log = QPushButton("解析日志")
+        self.btn_parse_log.setToolTip(
+            "按当前协议把发送/接收报文解析成纯文字：\n"
+            "· 选中行有「响应帧」则解析它（没有则用该行的发送帧）；\n"
+            "· 都没有时解析最近一次收到/发出的报文。\n"
+            "支持带时间戳/前缀的日志行（先剥离前缀再提取帧）；\n"
+            "外层结果里出现完整内嵌 645/698 报文时会继续展开"
+        )
+        set_btn_icon(self.btn_parse_log, "search")
+        self.btn_parse_log.clicked.connect(self._on_parse_log)
+        toolbar.addWidget(self.btn_parse_log)
+
+        toolbar.addSpacing(8)
+
+        # 自动解析：发送/接收报文都在「测试日志」里追加纯文字解析（默认关，避免刷屏）
+        self.chk_parse_traffic = QCheckBox("收发时解析")
+        self.chk_parse_traffic.setToolTip(
+            "勾选后每次发送和接收报文都在「测试日志」里输出纯文字解析"
+            "（含内嵌 645/698 报文，最多 20 帧）"
+        )
+        self.chk_parse_traffic.setChecked(False)
+        self._apply_parse_traffic_style()
+        toolbar.addWidget(self.chk_parse_traffic)
 
         toolbar.addSpacing(12)
 
@@ -2677,7 +2930,8 @@ class TestPlanWidget(QWidget):
 
         # ---- 提示说明 ----
         hint_label = QLabel(
-            "提示：匹配规则中的 <b>XX</b> 表示通配符（不判断该字节），可直接双击编辑规则修改需要匹配的报文内容"
+            "提示：匹配规则中的 <b>XX</b> 表示通配符（不判断该字节），可直接双击编辑规则修改需要匹配的报文内容；"
+            "匹配模式选 <b>HEX包含</b> 时只要求响应报文<b>包含</b>该规则子串即判通过（长度可不等）"
         )
         hint_label.setStyleSheet("color: #666666; font-size: 12px; padding: 2px 4px;")
         main_layout.addWidget(hint_label)
@@ -2761,7 +3015,100 @@ class TestPlanWidget(QWidget):
         log_group = QGroupBox("测试日志")
         log_layout = QVBoxLayout(log_group)
         log_layout.setContentsMargins(4, 4, 4, 4)
-        from PySide6.QtWidgets import QPlainTextEdit
+        self._log_layout = log_layout          # 浮动/停靠时把 log_panel 搬来搬去
+
+        # 整个日志面板（工具条 + 搜索条 + 文本框）一起浮动/停靠 ——
+        # 只搬 log_edit 会让「搜索/自动滚动」留在页面里，浮动后不可用。
+        self.log_panel = QWidget(log_group)
+        panel = QVBoxLayout(self.log_panel)
+        panel.setContentsMargins(0, 0, 0, 0)
+        panel.setSpacing(4)
+
+        # 日志工具条：浮动 / 自动保存 / 自动滚动 / 新建 / 目录 / 状态
+        log_tools = QHBoxLayout()
+        log_tools.setSpacing(6)
+
+        self.btn_float_log = QPushButton("浮动")
+        self.btn_float_log.setToolTip(
+            "把测试日志弹出为**独立窗口**：可拖动到主窗口左/右/下方，也能拖到主窗口外；\n"
+            "关闭该窗口即停靠回页面（内容与滚动位置都不丢）"
+        )
+        set_btn_icon(self.btn_float_log, "float")
+        self.btn_float_log.clicked.connect(self._on_toggle_float_log)
+        log_tools.addWidget(self.btn_float_log)
+
+        self.chk_log_autosave = QCheckBox("自动保存")
+        self.chk_log_autosave.setChecked(True)
+        self.chk_log_autosave.setToolTip(
+            "把「测试日志」逐行写入日志文件（与界面完全一致），默认开启，方便事后核查流程与结果；\n"
+            "文件位置：数据目录 Output/test_plan_<时间戳>.log"
+        )
+        self.chk_log_autosave.toggled.connect(self._on_log_autosave_toggled)
+        log_tools.addWidget(self.chk_log_autosave)
+
+        self.chk_log_autoscroll = QCheckBox("自动滚动")
+        self.chk_log_autoscroll.setChecked(True)
+        self.chk_log_autoscroll.setToolTip(
+            "勾选：新日志到达时自动滚到最新一行（默认）；\n"
+            "取消：保持当前查看位置，方便回看/对照早期日志（搜索定位仍会滚动到命中处）"
+        )
+        self.chk_log_autoscroll.toggled.connect(self._on_log_autoscroll_toggled)
+        log_tools.addWidget(self.chk_log_autoscroll)
+
+        self.btn_new_log = QPushButton("新建日志")
+        self.btn_new_log.setToolTip(
+            "一键新建日志文件（按当前时间命名，如 test_plan_20261214_162530.log）：\n"
+            "先给当前文件写尾（结束时间/行数）再立刻切到新文件，旧文件保留；\n"
+            "未开「自动保存」时点它会自动开启"
+        )
+        set_btn_icon(self.btn_new_log, "add")
+        self.btn_new_log.clicked.connect(self._on_new_log_file)
+        log_tools.addWidget(self.btn_new_log)
+
+        self.btn_open_log_dir = QPushButton("打开日志目录")
+        self.btn_open_log_dir.setToolTip("在资源管理器中打开自动保存的日志目录")
+        set_btn_icon(self.btn_open_log_dir, "folder")
+        self.btn_open_log_dir.clicked.connect(self._on_open_log_dir)
+        log_tools.addWidget(self.btn_open_log_dir)
+
+        self.lbl_log_state = QLabel("")
+        self.lbl_log_state.setStyleSheet("color: #2E7D32; font-size: 11px;")
+        log_tools.addWidget(self.lbl_log_state)
+        log_tools.addStretch()
+        panel.addLayout(log_tools)
+
+        # ---- 日志搜索条（Ctrl+F 聚焦；Enter 下一处 / Shift+Enter 上一处；Esc 清空） ----
+        search_row = QHBoxLayout()
+        search_row.setSpacing(6)
+        self.edit_log_search = QLineEdit()
+        self.edit_log_search.setPlaceholderText(
+            "搜索日志（Ctrl+F；Enter 下一处，Shift+Enter 上一处，Esc 清空）")
+        self.edit_log_search.setClearButtonEnabled(True)
+        self.edit_log_search.setMaximumWidth(360)
+        self.edit_log_search.textChanged.connect(self._on_log_search_changed)
+        self.edit_log_search.installEventFilter(self)
+        search_row.addWidget(self.edit_log_search)
+
+        self.btn_log_find_prev = QPushButton("上一处")
+        self.btn_log_find_prev.setToolTip("跳到上一处命中（Shift+Enter）")
+        self.btn_log_find_prev.clicked.connect(self._on_log_search_prev)
+        search_row.addWidget(self.btn_log_find_prev)
+
+        self.btn_log_find_next = QPushButton("下一处")
+        self.btn_log_find_next.setToolTip("跳到下一处命中（Enter）")
+        self.btn_log_find_next.clicked.connect(self._on_log_search_next)
+        search_row.addWidget(self.btn_log_find_next)
+
+        self.chk_log_search_case = QCheckBox("区分大小写")
+        self.chk_log_search_case.setToolTip("默认不区分大小写；勾选后按原文精确匹配")
+        self.chk_log_search_case.toggled.connect(self._on_log_search_case_toggled)
+        search_row.addWidget(self.chk_log_search_case)
+
+        self.lbl_log_search_count = QLabel("")
+        self.lbl_log_search_count.setToolTip("当前命中 / 总命中（最多统计 2000 处）")
+        search_row.addWidget(self.lbl_log_search_count)
+        search_row.addStretch()
+        panel.addLayout(search_row)
 
         self.log_edit = QPlainTextEdit()
         self.log_edit.setReadOnly(True)
@@ -2770,15 +3117,23 @@ class TestPlanWidget(QWidget):
         self.log_edit.customContextMenuRequested.connect(self._on_log_context_menu)
         log_font = QFont("Consolas", 9)
         self.log_edit.setFont(log_font)
-        log_layout.addWidget(self.log_edit)
+        panel.addWidget(self.log_edit, 1)
+        log_layout.addWidget(self.log_panel, 1)
         main_layout.addWidget(log_group, 0)
         main_layout.setStretchFactor(log_group, 0)
         main_layout.setStretchFactor(self.table, 1)
+        for _host in (self.log_panel, self.log_edit):
+            _sc = QShortcut(QKeySequence.StandardKey.Find, _host)
+            _sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            _sc.activated.connect(self._focus_log_search)
 
         # ---- 超时定时器 ----
         self._wait_timer = QTimer(self)
         self._wait_timer.setSingleShot(True)
         self._wait_timer.timeout.connect(self._on_test_timeout)
+
+        # 日志窗口偏好（自动滚动 / 区分大小写）
+        self._load_log_ui_state()
 
         # 自动加载上次方案
         self._auto_load()
@@ -2803,6 +3158,15 @@ class TestPlanWidget(QWidget):
         绝不冒充通过。
         """
         self._parse_dict_provider = fn
+
+    def set_parse_provider(self, fn):
+        """注入「日志报文 → 纯文字解析」回调（由主窗口提供，widget 不 import 解析器）。
+
+        ``fn(text: str) -> str``：主窗口内部按当前协议剥离日志前缀、提取帧、
+        逐帧调解析器并渲成四列纯文字（见 ``main_gui._test_plan_parse_text``）。
+        未注入时「解析日志」按钮提示不可用，不影响其余功能。
+        """
+        self._parse_provider = fn
 
     def add_item(self, name: str, frame_hex: str):
         """从外部添加测试项（如协议组帧页面）"""
@@ -2956,8 +3320,13 @@ class TestPlanWidget(QWidget):
             self.table.setItem(row, 7, rule_item)
             # 匹配模式
             mode_combo = QComboBox()
-            mode_combo.addItems(["HEX", "ASCII"])
+            mode_combo.addItems(MATCH_MODES)
             mode_combo.setCurrentText(item.get("match_mode", "HEX"))
+            mode_combo.setToolTip(
+                "HEX：整帧等长比对（XX 通配）\n"
+                "HEX包含：响应报文包含该规则子串即通过（XX 仍可通配）\n"
+                "ASCII：按可见字符等长比对"
+            )
             mode_combo.currentTextChanged.connect(
                 lambda text, r=row: self._on_match_mode_changed(r, text)
             )
@@ -3759,7 +4128,7 @@ class TestPlanWidget(QWidget):
         self._waiting_for_response = True
         self._any_frame_received = False
         if send_enabled:
-            self._serial_worker.send_hex_string(frame)
+            self._send_hex(frame)
         self._wait_timer.start(timeout)
 
     def _on_test_timeout(self):
@@ -3819,8 +4188,8 @@ class TestPlanWidget(QWidget):
         t.start()
 
     def _on_lua_log(self, msg: str):
-        """将 Lua 引擎日志输出到测试日志"""
-        self.log_edit.appendPlainText(msg)
+        """将 Lua 引擎日志输出到测试日志（走唯一写入点，自动保存同源落盘）"""
+        self._append_log_line(msg)
 
     def _on_lua_timeout(self):
         """Lua 脚本超时"""
@@ -3906,6 +4275,419 @@ class TestPlanWidget(QWidget):
         if "[接收]" in msg or "[发送]" in msg or "[接收(容错)]" in msg:
             self._log(msg)
 
+    # ------------------------------------------------------------------
+    # 日志报文解析（纯文字；用户口径 2026-12-14）
+    # ------------------------------------------------------------------
+    def _parse_text(self, raw_text: str) -> str:
+        """调主窗口注入的解析回调；未注入/异常都返回可读文案（不抛）。"""
+        if self._parse_provider is None:
+            return "（未注入解析器：该页未接主窗口的协议解析能力）"
+        try:
+            return self._parse_provider(raw_text) or ""
+        except Exception as exc:  # noqa: BLE001 —— 解析失败不能崩页面
+            return f"解析失败：{exc}"
+
+    def _maybe_parse_tx(self, frame_hex: str) -> None:
+        """勾选「收发时解析」时，发出报文后在测试日志里输出纯文字解析。"""
+        if not self.chk_parse_traffic.isChecked():
+            return
+        self._append_parse_log("解析 ->", self._parse_text(frame_hex))
+
+    def _maybe_parse_rx(self, frame_hex: str) -> None:
+        """勾选「收发时解析」时，收到报文后在测试日志里输出纯文字解析。"""
+        if not self.chk_parse_traffic.isChecked():
+            return
+        self._append_parse_log("解析 <-", self._parse_text(frame_hex))
+
+    def _send_hex(self, frame_hex: str) -> None:
+        """发送报文（唯一出口）：记最近发送帧 + 真实下发 + 可选纯文字解析。
+
+        发送解析必须发生在**真实发送之后**，日志里 `[n] 发送 ->` 与 `解析 ->`
+        才对应得上；``frame_hex`` 不是合法 HEX 时由串口层负责报错，这里不拦。
+        """
+        frame_hex = str(frame_hex or "").replace(" ", "").upper()
+        self._last_sent_hex = frame_hex
+        if self._serial_worker is not None:
+            self._serial_worker.send_hex_string(frame_hex)
+        self._maybe_parse_tx(frame_hex)
+
+    def _on_parse_log(self):
+        """「解析日志」：选中行响应帧 → 选中行发送帧 → 最近收到 → 最近发出。
+
+        用户口径（2026-12-14 追加）：发送与接收报文都要能解析，因此种子按
+        「哪个方向最近有报文」依次回落，而不是只认接收帧。
+        """
+        seed = ""
+        row = self.table.currentRow()
+        if 0 <= row < len(self._items):
+            item = self._items[row]
+            seed = (item.get("response_frame") or "").strip()
+            if not seed:
+                seed = str(item.get("frame_hex") or "").strip()
+        if not seed:
+            seed = self._fmt_hex(getattr(self, "_last_received_hex", ""))
+        if not seed:
+            seed = self._fmt_hex(getattr(self, "_last_sent_hex", ""))
+        LogParseDialog(seed, self._parse_text, self).exec()
+
+    def _append_parse_log(self, title: str, text: str):
+        """把多行解析结果整体追加到测试日志（每行一个 block，受 500 行上限保护）。"""
+        if not text:
+            return
+        ts = datetime.now().strftime("%H:%M:%S")
+        self._append_log_line(f"[{ts}] {title}")
+        for line in text.splitlines():
+            self._append_log_line(f"    {line}")
+
+    # ------------------------------------------------------------------
+    # 测试日志：自动保存（落盘）+ 浮动窗口
+    # ------------------------------------------------------------------
+    def _log_dir(self) -> Path:
+        """日志目录：``<数据目录>/Output``（与串口工具/蓝牙工具同一约定）。"""
+        return Path(self._file_path).parent / "Output"
+
+    def _update_log_state(self, text: str, tooltip: str = ""):
+        """右下角日志状态文案（保存中 / 已保存 / 失败原因）。"""
+        lbl = getattr(self, "lbl_log_state", None)
+        if lbl is None:
+            return
+        lbl.setText(text)
+        lbl.setToolTip(tooltip or text)
+
+    def _ensure_log_writer(self):
+        """惰性打开日志文件（首次写日志时创建，避免空会话留下空文件）。
+
+        复用串口/蓝牙工具的 `LogFileWriter`（**单一实现**：逐行 flush、写失败不抛、
+        同名不覆盖）；文件头记录方案文件与开始时间，便于事后对上是哪一版方案。
+        """
+        writer = self._log_writer
+        if writer is not None and writer.is_open:
+            return writer
+        try:
+            from serial_tool_widget import LogFileWriter, format_log_time
+        except Exception as exc:  # noqa: BLE001 —— 缺依赖不能把测试流程带崩
+            self._update_log_state(f"自动保存不可用：{exc}")
+            return None
+
+        writer = LogFileWriter(timestamp=True)
+        header = [
+            "# 测试方案日志（自动保存，与界面「测试日志」逐行一致）",
+            f"# 方案文件: {self._file_path}",
+            f"# 开始时间: {format_log_time()}",
+        ]
+        name = f"test_plan_{datetime.now():%Y%m%d_%H%M%S}.log"
+        if not writer.open(self._log_dir(), header=header, name=name):
+            reason = writer.error or "未知错误"
+            self._update_log_state(f"自动保存失败：{reason}", reason)
+            return None
+        self._log_writer = writer
+        self._log_last_path = writer.path
+        self._update_log_state(f"自动保存中：{Path(writer.path).name}", writer.path)
+        return writer
+
+    def _close_log_writer(self, reason: str = ""):
+        """写文件尾（结束时间 / 行数）并关闭；幂等。"""
+        writer = self._log_writer
+        self._log_writer = None
+        if writer is None:
+            return
+        try:
+            from serial_tool_widget import format_log_time
+
+            tail = f"# 结束时间: {format_log_time()}"
+            if reason:
+                tail += f"  {reason}"
+            writer.write_raw(tail)
+            writer.write_raw(f"# 共 {writer.line_count} 行")
+        except Exception:  # noqa: BLE001 —— 收尾失败不影响退出
+            pass
+        try:
+            writer.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if writer.path:
+            self._update_log_state(f"已保存：{Path(writer.path).name}", writer.path)
+
+    def _append_log_line(self, text: str):
+        """**日志唯一写入点**：界面一行 == 文件一行（面板看到什么，文件里就有什么）。
+
+        `LogFileWriter` 写失败（磁盘满 / 无权限 / 文件被删）时不抛：关掉自动保存并
+        在状态标签说明原因，测试流程继续（与串口工具同口径）。
+        """
+        self.log_edit.appendPlainText(text)
+        if getattr(self, "_log_autoscroll", True):
+            self._scroll_log_to_end()
+        if getattr(self, "edit_log_search", None) is not None and self.edit_log_search.text():
+            self._refresh_log_search()      # 新日志可能带来新命中：重算并保持当前命中
+        if not self._log_auto_save and self._log_writer is None:
+            return
+        writer = self._log_writer if self._log_writer is not None else self._ensure_log_writer()
+        if writer is None:
+            return
+        if writer.write_line(text):
+            return
+        reason = writer.error or "未知错误"
+        self._log_writer = None
+        try:
+            writer.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self._log_auto_save = False
+        self.chk_log_autosave.blockSignals(True)
+        self.chk_log_autosave.setChecked(False)
+        self.chk_log_autosave.blockSignals(False)
+        self._update_log_state(f"自动保存已停止：{reason}", reason)
+
+    def _on_log_autosave_toggled(self, checked: bool):
+        self._log_auto_save = bool(checked)
+        if checked:
+            self._ensure_log_writer()
+        else:
+            self._close_log_writer("手动关闭自动保存")
+
+    def _on_new_log_file(self):
+        """一键新建日志文件（按时间命名，如 ``test_plan_20261214_162530.log``）。
+
+        用户口径（2026-12-14）：测试中途要分段留存（换测试项/换台体/复测）时，
+        点一下就能起一个新文件，旧文件保留。
+
+        做法：
+        1. 先给当前文件写尾（结束时间 / 行数）并关闭 —— 不留半截文件；
+        2. 未开「自动保存」时点它**视为开启**（否则新文件建了也没人写）；
+        3. 立刻建新文件（`LogFileWriter.open` 用 `unique_log_path` 同名不覆盖，
+           同一秒连点两次也不会互相覆盖），并把「已新建」写进新文件。
+        """
+        self._close_log_writer("手动新建日志")
+        if not self._log_auto_save:
+            self._log_auto_save = True
+            self.chk_log_autosave.blockSignals(True)
+            self.chk_log_autosave.setChecked(True)
+            self.chk_log_autosave.blockSignals(False)
+        writer = self._ensure_log_writer()
+        if writer is None:
+            QMessageBox.warning(
+                self,
+                "无法新建日志",
+                f"无法创建日志文件，请检查目录权限：\n{self._log_dir()}",
+            )
+            return
+        ts = datetime.now().strftime("%H:%M:%S")
+        self._append_log_line(f"[{ts}] 已新建日志文件：{Path(writer.path).name}")
+
+    def _on_open_log_dir(self):
+        """打开日志目录（不存在则先建，避免「打开失败」的困惑）。"""
+        log_dir = self._log_dir()
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_dir))):
+            QMessageBox.warning(self, "提示", f"无法打开日志目录：\n{log_dir}")
+
+    # ------------------------------------------------------------------
+    # 日志窗口：自动滚动 / 搜索（用户口径 2026-12-15）
+    # ------------------------------------------------------------------
+    def _on_log_autoscroll_toggled(self, checked: bool):
+        """自动滚动开关：关掉后新日志不再抢走视图（仍写入文件）。"""
+        self._log_autoscroll = bool(checked)
+        self._save_log_ui_state()
+        if self._log_autoscroll:
+            self._scroll_log_to_end()
+
+    def _scroll_log_to_end(self):
+        bar = getattr(self, "log_edit", None)
+        if bar is None:
+            return
+        sb = bar.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _focus_log_search(self):
+        edit = getattr(self, "edit_log_search", None)
+        if edit is None:
+            return
+        edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        edit.selectAll()
+
+    def eventFilter(self, obj, event):  # noqa: N802 —— Qt 命名
+        """搜索框按键：Enter 下一处 / Shift+Enter 上一处 / Esc 清空。"""
+        if obj is getattr(self, "edit_log_search", None) and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                    self._on_log_search_prev()
+                else:
+                    self._on_log_search_next()
+                return True
+            if key == Qt.Key.Key_Escape:
+                self.edit_log_search.clear()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _on_log_search_case_toggled(self, _checked: bool):
+        self._save_log_ui_state()
+        self._refresh_log_search(reset=True)
+
+    def _on_log_search_changed(self):
+        self._refresh_log_search(reset=True)
+
+    def _refresh_log_search(self, reset: bool = False):
+        """按当前搜索框重算命中：刷新高亮、计数与当前命中位置。"""
+        edit = getattr(self, "edit_log_search", None)
+        if edit is None:
+            return
+        needle = edit.text()
+        case = bool(getattr(self, "chk_log_search_case", None) and self.chk_log_search_case.isChecked())
+        hits = log_search_hits(self.log_edit.toPlainText(), needle, case)
+        self._log_search_hits = hits
+        if reset or self._log_search_index >= len(hits):
+            self._log_search_index = 0
+        self._apply_log_search_highlights()
+        if hits:
+            self._goto_log_hit(self._log_search_index, scroll=False)
+        else:
+            self._update_log_search_label()
+
+    def _update_log_search_label(self):
+        lbl = getattr(self, "lbl_log_search_count", None)
+        if lbl is None:
+            return
+        needle = self.edit_log_search.text() if hasattr(self, "edit_log_search") else ""
+        n = len(self._log_search_hits)
+        if not needle:
+            lbl.setText("")
+        elif not n:
+            lbl.setText("无匹配")
+        else:
+            suffix = "（已截断）" if n >= LOG_SEARCH_MAX_HITS else ""
+            lbl.setText(f"{self._log_search_index + 1}/{n}{suffix}")
+
+    def _apply_log_search_highlights(self):
+        """把全部命中画成高亮（当前命中用橙色），并保住 ExtraSelection 的 shiboken 生命周期。"""
+        widget = getattr(self, "log_edit", None)
+        if widget is None:
+            return
+        doc = widget.document()
+        base = QColor(255, 235, 59, 80)
+        current = QColor(255, 152, 0, 140)
+        sels = []
+        for i, (start, end) in enumerate(self._log_search_hits):
+            sel = QTextEdit.ExtraSelection()
+            cur = QTextCursor(doc)
+            cur.setPosition(int(start))
+            cur.setPosition(int(end), QTextCursor.MoveMode.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setBackground(current if i == self._log_search_index else base)
+            sel.cursor = cur
+            sel.format = fmt
+            sels.append(sel)
+        self._log_search_selections = sels          # 必须先持引用再 setExtraSelections
+        widget.setExtraSelections(sels)
+
+    def _goto_log_hit(self, index: int, scroll: bool = True):
+        hits = self._log_search_hits
+        if not hits:
+            return
+        index = clamp_search_index(index, len(hits))
+        self._log_search_index = index
+        self._apply_log_search_highlights()
+        start, end = hits[index]
+        cur = QTextCursor(self.log_edit.document())
+        cur.setPosition(int(start))
+        cur.setPosition(int(end), QTextCursor.MoveMode.KeepAnchor)
+        self.log_edit.setTextCursor(cur)
+        if scroll:
+            self.log_edit.ensureCursorVisible()
+        self._update_log_search_label()
+
+    def _on_log_search_next(self):
+        if not self._log_search_hits:
+            self._refresh_log_search(reset=True)
+            return
+        self._goto_log_hit(self._log_search_index + 1)
+
+    def _on_log_search_prev(self):
+        if not self._log_search_hits:
+            self._refresh_log_search(reset=True)
+            return
+        self._goto_log_hit(self._log_search_index - 1)
+
+    def _load_log_ui_state(self):
+        state = load_log_ui_state(getattr(self, "_log_ui_path", None))
+        self._log_autoscroll = bool(state.get("autoscroll", True))
+        case = bool(state.get("search_case", False))
+        for holder, value in (
+            (getattr(self, "chk_log_autoscroll", None), self._log_autoscroll),
+            (getattr(self, "chk_log_search_case", None), case),
+        ):
+            if holder is None:
+                continue
+            holder.blockSignals(True)
+            holder.setChecked(value)
+            holder.blockSignals(False)
+
+    def _save_log_ui_state(self):
+        save_log_ui_state(
+            {
+                "autoscroll": bool(getattr(self, "_log_autoscroll", True)),
+                "search_case": bool(
+                    getattr(self, "chk_log_search_case", None)
+                    and self.chk_log_search_case.isChecked()
+                ),
+            },
+            getattr(self, "_log_ui_path", None),
+        )
+
+    def _on_toggle_float_log(self):
+        """浮动 / 停靠：把 `log_edit` 本体在页面布局与顶层窗口之间搬动。"""
+        if self._float_log is not None:
+            self._float_log.close()      # closeEvent → dock_requested → _dock_log_back
+            return
+        win = FloatingLogWindow(self.log_panel)
+        win.dock_requested.connect(self._dock_log_back)
+        self._float_log = win
+        self.btn_float_log.setText("停靠")
+        set_btn_icon(self.btn_float_log, "dock")
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _dock_log_back(self):
+        """把日志控件搬回页面（幂等；由浮动窗口关闭/按钮触发）。"""
+        win = self._float_log
+        self._float_log = None
+        if win is not None:
+            # 先搬回页面布局（自动 reparent），再销毁窗口 —— 反过来会把面板一起删掉
+            if self._log_layout is not None:
+                self._log_layout.addWidget(self.log_panel, 1)
+            try:
+                win.hide()
+                win.deleteLater()
+            except RuntimeError:
+                pass
+        self.btn_float_log.setText("浮动")
+        set_btn_icon(self.btn_float_log, "float")
+
+    def shutdown(self):
+        """主窗口关闭时收尾：浮动窗口停靠 + 非模态对话框关闭 + 日志文件落尾关闭（幂等）。"""
+        for attr in ("_item_dialog", "_verdict_dialog"):
+            dlg = getattr(self, attr, None)
+            if dlg is not None:
+                try:
+                    dlg.close()
+                    dlg.deleteLater()
+                except RuntimeError:
+                    pass
+                setattr(self, attr, None)
+        try:
+            if self._float_log is not None:
+                self._dock_log_back()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._close_log_writer("程序退出")
+        except Exception:  # noqa: BLE001
+            pass
+
     def _check_persistent_items(self, received_hex: str):
         """检查所有后台监听项，匹配则自动响应"""
         check_count = 0
@@ -3933,7 +4715,7 @@ class TestPlanWidget(QWidget):
                     self._log(
                         f"[后台 {pi_idx + 1}] 响应 -> {self._fmt_hex(resp_frame)}"
                     )
-                    self._serial_worker.send_hex_string(resp_frame)
+                    self._send_hex(resp_frame)
                 else:
                     self._log(f"[后台 {pi_idx + 1}] 未响应 -> 响应帧为空或串口未打开")
                 pi["match_count"] = pi.get("match_count", 0) + 1
@@ -3989,6 +4771,10 @@ class TestPlanWidget(QWidget):
 
     def _on_frame_received(self, frame: bytes):
         received_hex = frame.hex().upper()
+        # 记住最近一帧：「解析日志」在选中行没有响应帧时用它
+        self._last_received_hex = received_hex
+        # 可选：收到即输出纯文字解析（勾「收发时解析」才刷日志，默认关）
+        self._maybe_parse_rx(received_hex)
 
         # ---- 当前步骤匹配 ----
         if self._waiting_for_response:
@@ -4069,27 +4855,58 @@ class TestPlanWidget(QWidget):
         Args:
             rule: 匹配规则，XX 为通配符
             actual: 实际接收到的帧（HEX 字符串无空格）
-            mode: "HEX" 或 "ASCII"
+            mode: ``HEX`` / ``HEX包含`` / ``ASCII``（见 `MATCH_MODES`）
+
+        语义：
+        - ``HEX`` / ``ASCII``：**整帧等长**比对，``XX``（两个字符）不判断；
+        - ``HEX包含`` / ``ASCII包含``：只要 ``actual`` 中**任意起始位置**的片段
+          与规则匹配即通过（``XX`` 仍作通配，故按滑动窗口逐位比对）；
+          规则为空 → 不通过（空规则不能"什么都匹配"，否则每帧都算通过）。
+
+        用户口径（2026-12-14）：现场应答常带前后缀，长度也不固定，只要求
+        「响应报文里包含了规则子串」就判通过。
         """
-        if mode == "HEX":
-            expected = rule.replace(" ", "").upper()
-            actual_clean = actual.replace(" ", "").upper()
-        else:
+        mode_text = str(mode or "HEX")
+        contains = "包含" in mode_text
+        is_ascii = "ASCII" in mode_text.upper()
+
+        if is_ascii:
             expected = rule
             actual_clean = actual
+        else:
+            expected = rule.replace(" ", "").upper()
+            actual_clean = actual.replace(" ", "").upper()
+
+        if not expected:
+            return False
+
+        def _matches_at(start: int) -> bool:
+            """expected 是否与 actual_clean[start:] 起等长匹配（XX 通配）。"""
+            i = 0
+            n = len(expected)
+            while i < n:
+                if i + 1 < n and expected[i] == "X" and expected[i + 1] == "X":
+                    i += 2
+                    continue
+                if start + i >= len(actual_clean) or expected[i] != actual_clean[start + i]:
+                    return False
+                i += 1
+            return True
+
+        if contains:
+            if len(expected) > len(actual_clean):
+                return False
+            # 无通配符时直接子串查找（更快，也避免逐位移窗）
+            if "XX" not in expected:
+                return expected in actual_clean
+            return any(
+                _matches_at(start)
+                for start in range(len(actual_clean) - len(expected) + 1)
+            )
 
         if len(expected) != len(actual_clean):
             return False
-
-        i = 0
-        while i < len(expected):
-            if i + 1 < len(expected) and expected[i] == "X" and expected[i + 1] == "X":
-                i += 2
-            else:
-                if expected[i] != actual_clean[i]:
-                    return False
-                i += 1
-        return True
+        return _matches_at(0)
 
     # ------------------------------------------------------------------
     # 辅助方法
@@ -4146,11 +4963,11 @@ class TestPlanWidget(QWidget):
 
     def _log(self, msg: str):
         ts = datetime.now().strftime("%H:%M:%S")
-        self.log_edit.appendPlainText(f"[{ts}] {msg}")
+        self._append_log_line(f"[{ts}] {msg}")
 
     # ── 主题（勾选框/徽章的浅色硬编码必须跟着主题走）─────────────────
-    def _apply_stop_on_fail_style(self) -> None:
-        """「失败时停止」勾选框的胶囊样式（深色下用深底浅字）。"""
+    def _toolbar_check_qss(self) -> str:
+        """工具栏胶囊勾选框样式（「失败时停止」「收发时解析」共用同一套配色）。"""
         if self._dark:
             box = ("background-color: #1B3A5C; border: 1px solid #3F6E9E; "
                    "color: #90CAF9;")
@@ -4161,7 +4978,7 @@ class TestPlanWidget(QWidget):
                    "color: #1565C0;")
             chk, border = "#1565C0", "#90CAF9"
             unchecked = "#FFFFFF"
-        self.chk_stop_on_fail.setStyleSheet(
+        return (
             f"QCheckBox {{ spacing: 6px; padding: 4px 10px; {box}"
             " border-radius: 4px; font-weight: bold; }"
             "QCheckBox::indicator { width: 16px; height: 16px; }"
@@ -4170,6 +4987,16 @@ class TestPlanWidget(QWidget):
             f"QCheckBox::indicator:unchecked {{ background-color: {unchecked};"
             f" border: 2px solid {border}; }}"
         )
+
+    def _apply_stop_on_fail_style(self) -> None:
+        """「失败时停止」勾选框的胶囊样式（深色下用深底浅字）。"""
+        self.chk_stop_on_fail.setStyleSheet(self._toolbar_check_qss())
+
+    def _apply_parse_traffic_style(self) -> None:
+        """「收发时解析」勾选框：与「失败时停止」同一套胶囊样式（深/浅都跟主题）。"""
+        chk = getattr(self, "chk_parse_traffic", None)
+        if chk is not None:
+            chk.setStyleSheet(self._toolbar_check_qss())
 
     def _apply_table_check_style(self) -> None:
         """表格内勾选框（启用/后台）样式：未勾选底色不能是白块。"""
@@ -4189,6 +5016,7 @@ class TestPlanWidget(QWidget):
         self._dark = bool(dark)
         try:
             self._apply_stop_on_fail_style()
+            self._apply_parse_traffic_style()
             self._apply_table_check_style()
             self._update_bg_status()
             self._fit_table_layout()

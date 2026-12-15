@@ -271,6 +271,8 @@ GUI_TESTS = [
     "test/test_test_plan_rounds.py",
     # 测试方案页：Python 脚本测试项端到端（PASS/FAIL/IGNORE + 轮次 + 超时打断）
     "test/test_test_plan_python_script.py",
+    "test/test_test_plan_log_window.py",   # 测试方案日志窗口（浮动/停靠/自动保存/搜索控件）
+    "test/test_test_plan_log_search.py",   # 日志窗口自动滚动 + 搜索（1.26.46）
     # 状态栏串口/蓝牙连接指示（图标染色/点击/蓝牙信号同步）—— 见 test_statusbar_stats.py
     # 批量详情表双击内层报文 → 自动识别协议（645/698/依瓦/南网上行/HDLC/Wrapper）并弹对应解析
     "test/test_nested_frame_detect.py",

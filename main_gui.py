@@ -124,7 +124,7 @@ from theme_settings import ThemeManager, ThemeSettingsDialog
 #: 目前只有 698.45（协议8）实现了 parse_to_table(..., verify=False)。
 TOLERANT_PARSE_PROTOCOLS = {8}
 
-APP_VERSION = "1.26.45"
+APP_VERSION = "1.26.46"
 BUILD_DATE = "2026-12-15"  # 编译日期，每次打包前更新
 
 # 作者 GitHub 仓库地址 —— 「关于」对话框 Star 按钮的**唯一来源**。
@@ -166,6 +166,22 @@ _WINDOW_STATE_TABLES = (
 )
 
 CHANGELOG = [
+    (
+        "1.26.46",
+        "2026-12-15",
+        [
+            "**测试方案日志窗口：新增「自动滚动」开关与搜索（用户口径 2026-12-15）**：日志工具条新增「自动滚动」（默认开；"
+            "关闭后新日志继续追加/落盘，但不再把视图抢到最新一行，方便回看对照；搜索定位仍会滚到命中处），偏好落盘 "
+            "test_plan_log_ui.json；新增搜索条（Ctrl+F 聚焦、Enter 下一处、Shift+Enter 上一处、Esc 清空、区分大小写），"
+            "全部命中高亮并给「当前/总数」计数（上限 2000 处，超出标注截断），搜索期间新增日志会重算命中且不打断当前命中。"
+            "日志面板（工具条 + 搜索条 + 文本框）作为一个整体浮动/停靠 —— 只搬文本框会让浮动后无法搜索；"
+            "ExtraSelection 存 Python 列表保住 shiboken 生命周期。",
+            "回归：新增 test/test_test_plan_log_search.py（50 项：纯函数命中矩阵/偏好读写容错/自动滚动开关行为/搜索计数与环回/"
+            "大小写/Esc·Enter·Shift+Enter/新增日志重算/浮动后搜索可用/停靠还原）与 test/test_test_plan_log_window.py 适配"
+            "（62 项，浮动断言改为面板级）；test_plan_widget / rounds / python_script / verdict_engine 全绿；"
+            "变异反证 4 条（写死滚动 / 忽略大小写开关 / 不做高亮 / 浮动只搬文本框）均变红。",
+        ],
+    ),
     (
         "1.26.45",
         "2026-12-15",
@@ -11313,6 +11329,14 @@ class MainWindow(QMainWindow):
         if gdw_test_tab is not None:
             try:
                 gdw_test_tab.cleanup()
+            except Exception:
+                pass
+
+        # 6h) 测试方案页：把浮动的测试日志停靠回来 + 日志文件写尾关闭（1.26.39）
+        test_plan_tab = getattr(self, "test_plan_tab", None)
+        if test_plan_tab is not None:
+            try:
+                test_plan_tab.shutdown()
             except Exception:
                 pass
 

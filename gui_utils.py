@@ -32,6 +32,8 @@ _STANDARD_ICON_MAP = {
     "copy": QStyle.StandardPixmap.SP_FileDialogContentsView,    # 复制/查询/搜索/定位
     "search": QStyle.StandardPixmap.SP_FileDialogContentsView,  # 查询/搜索（归档页、拓扑页在用）
     "settings": QStyle.StandardPixmap.SP_FileDialogDetailedView,  # 设置/初始化（归档页在用）
+    "float": QStyle.StandardPixmap.SP_TitleBarNormalButton,     # 浮动/独立窗口（测试方案日志窗）
+    "dock": QStyle.StandardPixmap.SP_TitleBarMaxButton,         # 停靠回页面
     "help": QStyle.StandardPixmap.SP_MessageBoxInformation,     # 帮助/说明
     "warning": QStyle.StandardPixmap.SP_MessageBoxWarning,      # 警告类
 }

@@ -2585,6 +2585,18 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
     - **测试坑**：`if __name__ == "__main__"` 里 `os._exit(main())` 会**丢掉缓冲输出**（重定向到文件时全缓冲）——
       必须 `code = main(); sys.stdout.flush(); os._exit(code)`，否则变异反证只看到 RC=1、没有任何 `[NG]`。
 
+112. **测试方案日志窗口：自动滚动与搜索的四个约定（1.26.46，改 `TestPlanWidget` 日志区前必读）**：
+    - **日志面板整体浮动**：`FloatingLogWindow` 收的是 `log_panel`（工具条 + 搜索条 + `log_edit`）；只搬 `log_edit`
+      会让浮动后搜索/自动保存不可用。停靠时 `self._log_layout.addWidget(self.log_panel, 1)`。
+    - **自动滚动只影响视图**：`_append_log_line` 里「自动滚动」为假时不调 `_scroll_log_to_end()`，写入文件与
+      命中重算照旧；偏好存 `app_paths.data_path("test_plan_log_ui.json")`（原子写、坏文件宽容、字段类型过滤）。
+    - **搜索高亮用 `QTextEdit.ExtraSelection` 且必须存 Python 列表**（值类型拷贝：临时列表释放会连 QTextCursor
+      一起失效）；当前命中橙色、其余黄色；计数「当前/总数」，上限 `LOG_SEARCH_MAX_HITS=2000`（超出标「已截断」）。
+    - **纯逻辑在模块级**：`log_search_hits` / `clamp_search_index` / `load_log_ui_state` / `save_log_ui_state`（无 Qt 可测）。
+      搜索期间新增日志会重算命中并保持当前序号；Ctrl+F / Enter / Shift+Enter / Esc 在 `eventFilter` 里处理。
+    - 回归：`test/test_test_plan_log_search.py`（50）+ `test/test_test_plan_log_window.py`（62）；变异反证 4 条
+      （写死滚动 / 忽略大小写 / 不做高亮 / 浮动只搬文本框）。
+
 ## 9. 开发原则
 1. **协议定义优先**：遇到不确定的协议字段、字节序、校验范围，**先查 §5 对应文档**，不要凭记忆或猜测。
 2. **PDF 文档用 pdf skill 检索**：645 补遗、IEC 62056-46、DLT645 原始标准都是 PDF，调用 pdf skill 而非人工翻阅。
