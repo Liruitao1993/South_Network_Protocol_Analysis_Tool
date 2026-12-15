@@ -372,8 +372,14 @@ class FlowLayout(QLayout):
         return size
 
     def _row_widths(self, items, avail_width):
-        """一行内各子项的最终宽度（默认就是各自 sizeHint，不做任何拉伸）。"""
-        widths = [hint.width() for _, hint, _, _ in items]
+        """一行内各子项的最终宽度（默认就是各自 sizeHint，不做任何拉伸）。
+
+        单个子项比容器还宽时**贴容器收窄**：否则它会溢出分组框（协议下拉按文字拟合
+        出 406px、而首帧分组只有 327px 时，下拉框右边连文字一起被父容器裁掉/压住，
+        现场看着就是「启动协议选项白框」，用户 2026-12-15 反馈）。
+        """
+        avail = max(1, int(avail_width))
+        widths = [min(int(hint.width()), avail) for _, hint, _, _ in items]
         if not self._stretch or not widths:
             return widths
         used = sum(widths) + self.spacing() * (len(widths) - 1)
@@ -409,6 +415,10 @@ class FlowLayout(QLayout):
             if wid is not None and not (self._ignore_visibility or wid.isVisible()):
                 continue
             hint = item.sizeHint()
+            avail_w = max(1, int(effective.width()))
+            if hint.width() > avail_w:
+                # 单个子项比容器还宽（如上一条注释）：按容器宽度收窄，绝不溢出
+                hint = QSize(avail_w, hint.height())
             space_x = self.spacing()
             space_y = self.spacing()
             next_x = x + hint.width() + space_x

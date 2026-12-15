@@ -2570,6 +2570,21 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
     - 回归：`test/test_south_archive_version.py`（14 项，含变异反证 5 条：恢复仅国网限制 / 南网不走任务 /
       不解析内层 / 不回确认 / 否认不重试 —— 全在 `QMessageBox` 静音下跑，否则 offscreen 模态阻塞会挂住）。
 
+111. **启动「协议选项白框 / 点一下才正常」= 协议初始化没跑 + 下拉宽度溢出（1.26.45，改 `_restore_saved_protocol` / `_reflow_proto_group` / `_fit_combo_to_current` 前必读）**：
+    - **根因三件，缺一都会复发**：① 构造期信号连接在 `addItem` 之后，且上次协议就是 0 时 `setCurrentIndex(0)` **不发** `currentIndexChanged`
+      ⇒ `_on_protocol_changed` 一次都不跑（下拉自适应宽度/占位符/协议专属 tab/协议组换行停在构造态）。
+      修法：`_restore_saved_protocol()` 用 `QSignalBlocker` 挡住 `setCurrentIndex` 的信号，再**恰一次**显式调 `_on_protocol_changed(当前索引)`。
+      ② 构造期主题字体可能还没生效 ⇒ 下拉宽度按旧字体算、之后无人重算；`showEvent` 首次同步重排**之前**先 `_fit_combo_to_current(protocol_combo, min_w=120)`。
+      ③ 文字拟合出的 `minimumWidth` 可能大于首帧分组宽度（实测 406 > 327）：`QWidget.setGeometry` 受 minimumWidth 约束，
+      **光改 layout 的 hint 无效**，子项会溢出分组、文字被父容器裁掉。修法：`_fit_combo_to_current` 记 `naturalMinWidth` 属性；
+      `_reflow_proto_group` 按「分组可用宽度 − 其它可见子项」夹 `setMinimumWidth(min(natural, avail))`，变宽后自动放开；
+      `gui_utils.FlowLayout` 另做「单个子项比容器宽 → 收窄」兜底。
+    - **排查手法**：show 后**不跑 processEvents**，打印 `combo.geometry()`、`combo.sizeHint()`、`combo.minimumWidth()`、
+      `group.geometry()`、`lay.geometry()`；只要 `minimumWidth > 可用宽度` 就属于第 ③ 条（改 hint 不生效）。
+    - **回归**：`test/test_proto_first_frame.py`（40 项：上次 0/7/3/越界 + 最大化；初始化恰一次、首帧重拟合、所有可见子项落在分组内）。
+    - **测试坑**：`if __name__ == "__main__"` 里 `os._exit(main())` 会**丢掉缓冲输出**（重定向到文件时全缓冲）——
+      必须 `code = main(); sys.stdout.flush(); os._exit(code)`，否则变异反证只看到 RC=1、没有任何 `[NG]`。
+
 ## 9. 开发原则
 1. **协议定义优先**：遇到不确定的协议字段、字节序、校验范围，**先查 §5 对应文档**，不要凭记忆或猜测。
 2. **PDF 文档用 pdf skill 检索**：645 补遗、IEC 62056-46、DLT645 原始标准都是 PDF，调用 pdf skill 而非人工翻阅。

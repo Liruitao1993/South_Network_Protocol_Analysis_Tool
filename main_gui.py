@@ -18,6 +18,7 @@ from PySide6.QtCore import (
     QModelIndex,
     QObject,
     QRect,
+    QSignalBlocker,
     QSize,
     Qt,
     QThread,
@@ -123,7 +124,7 @@ from theme_settings import ThemeManager, ThemeSettingsDialog
 #: 目前只有 698.45（协议8）实现了 parse_to_table(..., verify=False)。
 TOLERANT_PARSE_PROTOCOLS = {8}
 
-APP_VERSION = "1.26.44"
+APP_VERSION = "1.26.45"
 BUILD_DATE = "2026-12-15"  # 编译日期，每次打包前更新
 
 # 作者 GitHub 仓库地址 —— 「关于」对话框 Star 按钮的**唯一来源**。
@@ -165,6 +166,91 @@ _WINDOW_STATE_TABLES = (
 )
 
 CHANGELOG = [
+    (
+        "1.26.45",
+        "2026-12-15",
+        [
+            "**修「软件启动后协议选项白框，重选一次具体协议立刻恢复」（用户 2026-12-15 反馈，1.26.44 仍复现）**：三条一起处理 —— "
+            "① **启动显式跑一次协议初始化**：构造期信号连接在 addItem 之后，索引没变化（上次就是 0）时 currentIndexChanged 不发信号，"
+            "_on_protocol_changed 一次都不跑 ⇒ 下拉自适应宽度/占位符/协议专属 tab/协议组换行停在构造态。现 _restore_saved_protocol "
+            "用 QSignalBlocker 挡住 setCurrentIndex 的信号，再恰一次显式调用（上次 0 / 7 / 越界回落路径行为一致）。"
+            "② **首帧前按最终字体重新拟合下拉宽度**：构造期主题字体可能未生效，宽度按旧字体算出、之后无人重算 ⇒ 白框；"
+            "showEvent 首次同步重排前先 _fit_combo_to_current。"
+            "③ **下拉宽度按分组可用宽度夹**：文字拟合出的 minimumWidth（实测 406px）大于首帧分组宽度（327px）时，"
+            "QWidget.setGeometry 受 minimumWidth 约束会溢出分组、文字被裁；_reflow_proto_group 按可用宽度夹一次，"
+            "窗口变宽后由 naturalMinWidth 放开；FlowLayout 同时对「单个子项比容器宽」做收窄兜底。",
+            "回归：新增 test/test_proto_first_frame.py（40 项：上次 0/7/3/越界四条启动路径 + 最大化启动；协议初始化恰一次、"
+            "首帧字体重拟合、下拉非默认几何且所有可见子项落在分组内），已登记 release_check；FlowLayout 三套"
+            "（协议组 / 批量工具栏 / 收发机页）全绿；变异反证 3 条（去显式初始化 / 去首帧拟合 / 去宽度夹）分别 5/5/4 项变红。",
+        ],
+    ),
+    (
+        "1.26.44",
+        "2026-12-15",
+        [
+            "**协议0 档案管理：查询从节点版本 / 详细版本不再只限国网，南网同样支持**（用户口径：南网与国网都是信息条目实现、数据内容做法一致）："
+            "南网下端到从节点的载体是 **添加任务 `E8 02 02 01`**（地址域=从节点；任务模式字 D7=1 需数据返回；超时=界面查询超时秒；"
+            "报文内容=与国网 13H F1 相同的内层 645 帧），结果由 **上报任务数据 `E8 05 05 01`**（任务ID 2B + 报文长度 1B + 内层 645 应答）回来，"
+            "集中器回 `E8 01 00 01` 确认（模块收到确认才删除任务）。内层帧：详细版本=**LME 4.6 `FF00DD01` 全条目（信息条目 TLV）**，"
+            "查询从节点版本=**LME 4.2 `04FFAAF9`**（厂商/芯片/软件版本/日期）。",
+            "详细版本的 TLV 展示与国网共用 `_apply_detail_inner_frame`（禁止第二份实现）；否认 `E8 01 00 02`（如 0x0B 从节点不应答）"
+            "外显错误状态字并按既有重试口径（不冒充成功）；上报任务状态 `E8 05 05 05` 失败同样重试；修 `_south_int` 两处同名方法互盖"
+            "（0x 前缀 hex 取不到值 → 错误状态字恒 0）。",
+            "回归：新增 `test/test_south_archive_version.py`（14 项：添加任务帧 DI/地址域/内层报文、上报任务数据→版本列、"
+            "详细版本 TLV→详细列+tooltip、回确认、队列推进、否认重试）；协议0 从节点信息 27 项、国网三套档案测试全绿；变异反证 5 条均变红。",
+        ],
+    ),
+    (
+        "1.26.43",
+        "2026-12-15",
+        [
+            "**修「协议0 档案管理 → 查询从节点信息：应答读回来了但表格一行都不显示」（现场：选南网协议、点查询，串口日志有回帧、界面空白）**："
+            "根因两处都在 `archive_widget._handle_south_response` —— ① 读 `用户数据区[数据标识]`，而解析器的键是 **`数据标识(DI)`** "
+            "⇒ DI 恒为 (0,0,0,0)，应答整帧落空；② 即便读对键，`DI3/DI2` 也是字典（形如 值→「0xE8」的字典）而非整数 ⇒ 元组永远对不上。"
+            "现统一从解析器 `数据标识(DI).原始值`（线上低字节在前）反推书写序 DI（`_south_di_key`，单一来源），"
+            "应答结构直接取解析器 `用户数据区.数据标识内容`（`_parse_return_slave_node_info_data`：总数量 / 本次应答数量 / 从节点地址列表），"
+            "**不再按字节猜偏移**（旧代码还把 `AFN+SEQ+DI(4)` 的 6 字节头当成「总数量」，属于第二处错位）",
+            "同时把南网并入「按响应总数翻页取全」的共用逻辑（与国网 10H F2 同一条 `_apply_node_info_page`）："
+            "南网起始序号从 0 开始（国网 1 开始），`南网起始 + 本次数量` 推进下一页，跨页按地址去重、本次 0 条/全重复即收尾；"
+            "设备主动上报（非本按钮触发）仍直接刷新表格；「查询从节点数量」应答（E8 00/04 03 05）显示总数量；未知 DI 只打通用日志不误判",
+            "回归：新增 `test/test_south_archive_node_info.py`（27 项：真实帧自证 / 点查询显示 2 条并自动翻页 0→2 / 取全 3 条 / 主动上报 / 数量应答 / 未知 DI），"
+            "国网三套档案测试仍全绿；变异反证 4 条（DI 键改回旧名 / 元组用字典字段 / 不查用户数据区 / 翻页起点恒 1）均变红",
+        ],
+    ),
+    (
+        "1.26.42",
+        "2026-12-15",
+        [
+            "**测试方案：多轮次执行 + 结构化判决条件（用户需求：要能测出问题出在哪一轮、相位识别结果要能灵活判定）**："
+            "① 工具栏「轮次」（1~9999）与「轮间间隔(ms)」，条目新增「重复次数」（1~999，每轮内连续执行，全部通过才算该条本轮通过）；"
+            "日志逐次带 `[轮 r/N][项 i/M][重复 k/K]`，新增可折叠「轮次统计」面板（通过/失败/超时/延时到/忽略 + 首个失败项），"
+            "Excel 报告新增「轮次明细」sheet；`test_plan.json` 升级 v2（兼容旧数组、templates 可读）",
+            "② 判决条件：输入是**解析器结构化结果**，条件 = 分组（留空/#N/节点地址）+ 字段 + 运算符 + 期望值，多条 AND/OR；"
+            "运算符 13 种（等于/不等/包含/不包含/正则/集合/数值比较/存在/不存在），并支持 `字段.原始值/解析值/说明` 值选择后缀；"
+            "编辑对话框与表格右键均提供「判决条件…」，支持粘贴导入（`分组 字段 运算符 = 期望值`）；"
+            "无解析结果/解析异常 ⇒ 判「无法判定」= 失败，不冒充通过；相位识别四节点 12 条条件已作 golden 验证",
+            "**测试方案：Python 脚本测试项（用户需求：用 Python 写任意测试流程：发送、接收、判决、延时）**：新模块 "
+            "`python_script_engine.py`（沙箱 exec）+ `script_frame_bridge.py`（Lua/Python 共用帧桥接唯一实现）；"
+            "脚本可用 `send` / `wait_for_frame(ms)` / `wait` / `log`·`print` / `parse`（JSON 安全）/ `parse_rows`（与判决条件同行语义）/ "
+            "`pass_case`·`fail_case`·`ignore_case` / `check` / `stop` / `get_var`·`set_var`，以及 `json/re/struct/math/time`；"
+            "禁 `import`/`open`（防误用，不防恶意）；PASS→通过 / FAIL→失败 / IGNORE→忽略（不算失败、不中断整表、成功率分母排除）；"
+            "脚本项吃「整表 N 轮 × 重复 K 次」，`超时(ms)` 到点用 `PyThreadState_SetAsyncExc` 真打断阻塞等待/死循环；"
+            "内置 4 个模板（含「完整流程：发送→重试→解析→判决」与「相位识别四节点判定」）",
+            "**测试方案对话框改非模态（用户报障：脚本编辑窗口打开后其他窗口不可编辑，无法复制）**：测试项编辑与判决条件对话框改 "
+            "`_show_modeless_dialog`（非模态 + 拥有窗口关系，主窗口可继续操作/跨窗口复制）；同一时刻只保留一个实例，"
+            "**判重先于构造**（旧写法先 new 再判重会留下从未 show 的子 QDialog，offscreen 退出期稳定 `0xC0000005`）",
+            "**修脚本编辑器键入括号即崩溃（用户报障「程序遇到错误」，崩溃日志指向 `_update_bracket_match` ImportError）**："
+            "① `QPlainTextEdit` 误从 `PySide6.QtGui` 导入（它在 QtWidgets）→ 键入 `(` 触发括号匹配抛 `ImportError`；"
+            "② `QPlainTextEdit.ExtraSelection` 不存在（`ExtraSelection` 只在 `QTextEdit` 上）→ 改 `QTextEdit.ExtraSelection()`；"
+            "③ `extraSelections()` 返回值类型拷贝，旧实现靠 `sel._is_bracket` 过滤导致高亮越积越多 → 选择存入 "
+            "`self._bracket_selections` 持有 shiboken 生命周期；④ 相邻配对 `f()` 恒判不匹配（起点括号被计入 depth）→ 改为从下一格扫描",
+            "**测试方案表格列宽/行高自适应**：12 列按表头文字实测宽度与单元格控件 `sizeHint` 取宽（下限=默认宽），"
+            "行高按单元格内下拉框/按钮 `minimumSizeHint` 取高，主题刷新（`refresh_qss_font`）后再抬回下限，不再被裁/压扁",
+            "回归：`test_test_plan_rounds`（71）、`test_verdict_engine`（81）、`test_python_script_engine`（54）、"
+            "`test_test_plan_python_script`（58）、`test_test_plan_widget`（50）等全绿；门禁 `release_check.py --with-gui` "
+            "PASS=195（2 项为 HEAD 既有 csg_pb_highlight_gui / csg_pbcs_fill_gui 失败）",
+        ],
+    ),
     (
         "1.26.44",
         "2026-12-15",
@@ -4691,10 +4777,25 @@ class MainWindow(QMainWindow):
                 pass
 
     def _restore_saved_protocol(self):
-        """启动时恢复上次选择的协议索引（config parse.protocol）"""
+        """启动时恢复上次选择的协议索引（config parse.protocol），并**显式跑一次协议初始化**。
+
+        为什么不能只靠 ``setCurrentIndex``：构造期的信号连接在 ``addItem`` 之后，
+        而索引如果没变化（例如上次就是 0），``currentIndexChanged`` 不会发信号，
+        ``_on_protocol_changed`` 就**一次都不跑** —— 协议下拉的自适应宽度、输入占位符、
+        协议专属 tab 显隐、协议组换行都停在构造态。现场表现就是「启动后协议选项白框/空白，
+        重选一次具体协议立刻恢复正常」（用户 2026-12-15 反馈）。
+
+        这里用 ``QSignalBlocker`` 挡住 ``setCurrentIndex`` 的信号，再**恰一次**显式调用，
+        保证不同启动路径（上次 0 / 上次 7 / 上次越界回落）行为一致。
+        """
         saved = getattr(self, "_saved_protocol", 0)
         if 0 <= saved < self.protocol_combo.count():
-            self.protocol_combo.setCurrentIndex(saved)
+            blocker = QSignalBlocker(self.protocol_combo)
+            try:
+                self.protocol_combo.setCurrentIndex(saved)
+            finally:
+                del blocker
+        self._on_protocol_changed(self.protocol_combo.currentIndex())
 
     def create_single_parse_tab(self) -> QWidget:
         """创建单帧解析标签页 - 上下布局"""
@@ -6291,7 +6392,26 @@ class MainWindow(QMainWindow):
             w.update()
 
     def _reflow_proto_group(self):
-        """协议组内控件显隐变化后，触发 FlowLayout 重新计算换行与高度。"""
+        """协议组内控件显隐变化 / 首次显示后，重算换行并把子项**同步摆到位**。
+
+        启动时「协议选项控件偶尔空白、点一下才出现」的根因（2026-12-15 现场）：
+        构造期所有子控件都还不可见，``FlowLayout`` 只按**可见**子项量尺寸与排版，
+        于是初始化那次 ``bar_lay.activate()`` 虽然把分组框摆到了正确宽度，内层
+        ``FlowLayout`` 却**一个子项都没摆**（全被跳过，子项停在默认几何
+        ``270x480``，压在分组标题上）。此后分组框几何不再变化 ⇒ Qt 不会再调内层
+        ``setGeometry`` ⇒ 首次绘制画成空白，要等某次布局/交互才刷新。
+
+        三条规矩（缺一条都会复发这次故障）：
+        ① **不要 ``adjustSize()``**：分组框由外层顶栏布局管理，自己按「单行自然
+           宽度」resize 只会制造与最终宽度不一致的中间态（多余的换行 + 裁剪）；
+        ② 外层顶栏 ``invalidate() + activate()``（分组框拿到最终宽度，既有要求）；
+        ③ 内层 ``invalidate() + activate()``：把子项**立刻**摆进分组框现有矩形，
+           不必等下一轮事件循环/绘制 —— 首次绘制前就位，才不会闪空白；
+        ④ 换行需要的高度**同步**抬成分组框最小高度：外层顶栏按 ``sizeHint``（单行）
+           给高，宽度窄到要排两行时第二行会被裁掉（最大化启动 / 窄窗 + 大字号时可见，
+           首帧就少一条控件）。按「当前宽度下 FlowLayout 实际需要的高度 + 标题/边框」
+           设 ``minimumHeight``，顶栏随即长到够高；窗口变宽回单行时下一轮自然回落。
+        """
         group = getattr(self, "proto_group", None)
         if group is None:
             return
@@ -6299,18 +6419,70 @@ class MainWindow(QMainWindow):
         if lay is not None:
             lay.invalidate()
         group.updateGeometry()
-        group.adjustSize()
-        # 关键：必须让**外层顶栏**这一层也重排一次。只动内层（invalidate / updateGeometry /
-        # adjustSize）时，协议分组框拿不到最终宽度，内层 FlowLayout 也不会被重新调用，子项就
-        # 停在旧的换行位置 —— 协议下拉框留在第二行、被顶栏裁成一条缝（实测 visibleRegion
-        # 仅 266x5）→ 启动后显示为空白，点一下才刷新。重排外层后分组框立刻拿到最终宽度，
-        # 内层随之重排，下拉框回到第一行（实测同步恢复到 (76,20) / 266x26，无需交互）。
         bar = getattr(self, "top_bar_widget", None)
         if bar is not None:
             bar_lay = bar.layout()
             if bar_lay is not None:
                 bar_lay.invalidate()
                 bar_lay.activate()
+        if lay is not None:
+            # 外层刚把最终矩形给了分组框；这里同步排一次，子项不再留在默认几何
+            lay.invalidate()
+            lay.activate()
+            # 下拉按文字拟合出的最小宽度可能大于分组当前宽度（首帧 / 窄窗 / 大字号）：
+            # QWidget.setGeometry 受 minimumWidth 约束，此时会溢出分组、文字被父容器裁掉，
+            # 现场表现为「启动后协议选项白框，重选一次协议才恢复」。这里按可用宽度夹一次，
+            # 变宽后由 naturalMinWidth 放开（_fit_combo_to_current 每次会刷新它）。
+            try:
+                combo = getattr(self, "protocol_combo", None)
+                if combo is not None:
+                    natural = int(combo.property("naturalMinWidth")
+                                  or combo.minimumWidth())
+                    others = 0
+                    for i in range(lay.count()):
+                        it = lay.itemAt(i)
+                        w = it.widget()
+                        if w is None or w is combo or not w.isVisible():
+                            continue
+                        others += it.sizeHint().width() + lay.spacing()
+                    avail = max(120, lay.geometry().width()
+                                - lay.contentsMargins().left()
+                                - lay.contentsMargins().right() - others)
+                    want = max(120, min(natural, avail))
+                    if combo.minimumWidth() != want:
+                        combo.setMinimumWidth(want)
+                        lay.invalidate()
+                        lay.activate()
+            except Exception:
+                pass
+            # ④ 换行需要的高度同步抬到最小高度（见 docstring）：顶栏按单行 sizeHint 给高，
+            # 两行时第二行会被裁；这里按「当前宽度实际需要的高度 + 标题/边框」设下限。
+            raised = False
+            try:
+                width = lay.geometry().width()
+                if width <= 0:
+                    width = group.width()
+                rows_h = lay.heightForWidth(max(1, int(width)))
+                chrome = max(0, group.sizeHint().height() - lay.sizeHint().height())
+                if rows_h > 0:
+                    want = int(rows_h + chrome)
+                    if want != group.minimumHeight():
+                        group.setMinimumHeight(want)
+                        raised = True
+            except Exception:
+                pass
+            # 分组框最小高度变了 ⇒ 顶栏的 sizeHint 也随之变大（QWidgetItem::sizeHint 会按
+            # minimumSize 抬），但**必须同步再排一次**，否则顶栏还停在旧的单行高度，
+            # 第二行照样被裁（首帧就少一条控件）。两步：顶栏自身 → 中央布局给顶栏高度。
+            if raised:
+                if bar is not None and bar.layout() is not None:
+                    bar.layout().invalidate()
+                    bar.layout().activate()
+                    bar.updateGeometry()
+                central = self.centralWidget()
+                if central is not None and central.layout() is not None:
+                    central.layout().invalidate()
+                    central.layout().activate()
 
     # ==================== 顶部栏显隐（协议+串口一起，菜单栏图标开关） ====================
 
@@ -6508,7 +6680,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{left}{sep}{pad}{proto_name}")
 
     def resizeEvent(self, event):
-        """窗口尺寸变化时：顶栏折叠态下重算标题中协议名的居中填充。"""
+        """窗口尺寸变化时：顶栏折叠态下重算标题中协议名的居中填充；顶栏宽度变了就重排协议组。"""
         super().resizeEvent(event)
         try:
             if (
@@ -6516,6 +6688,18 @@ class MainWindow(QMainWindow):
                 and not self.topbar_toggle_btn.isChecked()
             ):
                 self._update_window_title()
+        except Exception:
+            pass
+        # 顶栏宽度变化（最大化/还原/切分辨率/多屏拖动）必须重排协议组：
+        # FlowLayout 只在**几何变化**时才会重排子项，宽度变了却没人 invalidate 时，
+        # 子项会停在旧换行位置（窄时排成两行 → 被顶栏裁掉第二行，看着就是空白）。
+        try:
+            bar = getattr(self, "top_bar_widget", None)
+            if bar is not None and bar.isVisible():
+                width = bar.width()
+                if width > 0 and width != getattr(self, "_proto_reflow_width", -1):
+                    self._proto_reflow_width = width
+                    self._reflow_proto_group()
         except Exception:
             pass
 
@@ -6690,6 +6874,9 @@ class MainWindow(QMainWindow):
             )
 
         cur_w = max(combo_width_for_text(combo.currentText()), min_w)
+        # 记录「文字需要的最小宽度」：_reflow_proto_group 在分组比它窄时按可用宽度夹，
+        # 窗口变宽后再放开到这个自然宽度（首帧/窄窗溢出防护）。
+        combo.setProperty("naturalMinWidth", int(cur_w))
         combo.setMinimumWidth(cur_w)
         combo.setMaximumWidth(cur_w)
 
@@ -10902,11 +11089,24 @@ class MainWindow(QMainWindow):
             timer = getattr(self, "_update_poll_timer", None)
             if timer is not None and not timer.isActive():
                 timer.start()
-        # 首次显示后让协议组 FlowLayout 按真实宽度重排一次，
-        # 修正启动时宽度未确定导致的黑块/错位（最大化后才正常的问题）
+        # 首次显示**同步**重排协议组，再挂两轮兜底（0ms / 120ms）。
+        # 为什么不能只挂 singleShot(0)（2026-12-15 现场「启动偶尔协议选项控件空白」）：
+        # 构造期子控件都还不可见 ⇒ 初始化那次排版没摆放任何子项；等下一轮事件循环
+        # 再排，**第一帧绘制已经画好了**（下拉框停在默认几何 270x480、压在分组标题上），
+        # 之后若没有布局/交互事件就不会再刷新 ⇒ 一直空白。同步排一次让首帧就是对的；
+        # 后两轮兜底覆盖「show 后才改尺寸」（如最大化由窗口管理器在 showEvent 之后完成）。
         if not getattr(self, "_proto_first_reflowed", False):
             self._proto_first_reflowed = True
+            # 主题/字体在构造期可能还没生效：首帧前按**最终字体**重新拟合一次下拉宽度。
+            # 否则宽度停在构造期口径，重选协议时才被 _on_protocol_changed 重新拟合 ——
+            # 现场「启动协议选项白框，重选一次立刻正常」（用户 2026-12-15）。
+            try:
+                self._fit_combo_to_current(self.protocol_combo, min_w=120)
+            except Exception:
+                pass
+            self._reflow_proto_group()
             QTimer.singleShot(0, self._reflow_proto_group)
+            QTimer.singleShot(120, self._reflow_proto_group)
         # 显示后按最终标题栏宽度重算协议名居中（构造期 width 可能还不是最终值；
         # Windows 可能在 show 时微调边框/按钮区，resizeEvent 未必触发）
         QTimer.singleShot(0, self._update_window_title)
