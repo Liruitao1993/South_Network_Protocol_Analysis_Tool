@@ -2540,6 +2540,19 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
       `QTest.keyClicks(editor, "(")`、两处高亮、`_bracket_selections` 持有、两条源码守卫）；
       变异反证：偷偷从 QtGui 导入 / 强制不配对 / 改回 `QPlainTextEdit.ExtraSelection` → 均变红（含 `[ERR]`）。
 
+109. **协议0「查询从节点信息」应答不显示：DI 键名 + DI 结构 + 6 字节头（1.26.43 修，改 `archive_widget._handle_south_response` / `_south_*` 前必读）**：
+    - 解析器的用户数据区键是 **`数据标识(DI)`**（不是 `数据标识`），且 `DI3/DI2` 是字典（形如 值→「0xE8」）；
+      旧代码两处都错 ⇒ `di_key` 恒 `(0,0,0,0)` ⇒ 应答整帧落空（现场：协议0 点「查询从节点信息」，串口有回帧、表格空白）。
+      统一从 `数据标识(DI).原始值`（线上顺序，DI0 在最前）反推书写序：`(raw[3], raw[2], raw[1], raw[0])`（`_south_di_key`）。
+    - `数据标识内容` 挂在 **`用户数据区`** 下（不是顶层）——`_south_content()` 是唯一取值口。
+    - 应答结构**不要再按字节猜**：`E8 04 03 06` 交给解析器 `_parse_return_slave_node_info_data`
+      （总数量 2B LE / 本次应答 1B / n×地址；地址「解析值」已是书写序）。
+      旧代码把 `AFN+SEQ+DI(4)` 的 6 字节头当成「总数量」是第二处错位。
+    - 南网并入共用翻页 `_apply_node_info_page`（与国网 10H F2 同一条）：起始序号**南网 0 起 / 国网 1 起**
+      （`_first_node_page_start`），下一页 = 本页起始 + 本次数量（两者同一算式），跨页按地址去重、0 条/全重复即收尾。
+    - 回归：`test/test_south_archive_node_info.py`（27 项）+ 国网 `test_gdw_archive_query` / `test_ops` / `copy_items`；
+      变异反证 4 条（DI 键改回旧名 / 元组用字典字段 / 只查顶层 / 起点恒 1）均变红。
+
 ## 9. 开发原则
 1. **协议定义优先**：遇到不确定的协议字段、字节序、校验范围，**先查 §5 对应文档**，不要凭记忆或猜测。
 2. **PDF 文档用 pdf skill 检索**：645 补遗、IEC 62056-46、DLT645 原始标准都是 PDF，调用 pdf skill 而非人工翻阅。

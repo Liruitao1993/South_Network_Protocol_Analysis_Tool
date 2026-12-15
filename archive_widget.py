@@ -1119,20 +1119,17 @@ class ArchiveWidget(QWidget):
         self._send_hex(frame.hex().upper(), "查询从节点数量")
 
     def _on_query_node_info(self):
-        """查询从节点信息（国网 10H F2）：**按响应里的总数翻页取全**。
+        """查询从节点信息：南网 `E8 03 03 06` / 国网 `10H F2`，**都按响应总数翻页取全**。
 
-        模块单帧最多回 `NODE_INFO_PAGE_SIZE` 条（现场请求 50 只回 20），
-        所以必须：发第 1 页 → 读响应的「从节点总数量/本次应答数量」→ 用
-        「上一页起始 + 本次数量」发下一页 → 直到取全 / 本次为 0 / 超时。
+        模块单帧最多回 `NODE_INFO_PAGE_SIZE` 条（现场请求 50 只回 20），所以：
+        发第 1 页 → 读响应的「从节点总数量 / 本次应答数量」→ 用「上一页起始 + 本次数量」
+        发下一页 → 直到取全 / 本次为 0 / 超时。南网起始序号从 0 开始、国网从 1 开始。
         """
-        if self.protocol_mode == "south":
-            frame = self._build_south_frame(
-                (0xE8, 0x03, 0x03, 0x06),
-                {"从节点起始序号": 0, "从节点数量": 50}
-            )
-            self._send_hex(frame.hex().upper(), "查询从节点信息")
-            return
         self._start_node_info_query()
+
+    def _first_node_page_start(self) -> int:
+        """翻页起点：南网 `E8 03 03 06` 起始序号从 0 开始，国网 `10H F2` 从 1 开始。"""
+        return 0 if self.protocol_mode == "south" else 1
 
     # ------------------------------------------------------------------
     # 查询从节点信息：翻页状态机
@@ -1141,10 +1138,10 @@ class ArchiveWidget(QWidget):
         """开始一轮翻页查询（会先停掉上一轮并清表）。"""
         self._stop_node_info_query()
         self._clear_table()                     # 清表只在这里做一次，翻页过程中只追加
-        self._node_query = {"total": 0, "received": 0, "page_start": 1, "pages": 0,
-                            "seen": set()}
+        self._node_query = {"total": 0, "received": 0, "page_start": 0, "pages": 0,
+                            "seen": set(), "mode": self.protocol_mode}
         self.status_label.setText("从节点信息 0/…")
-        self._send_node_info_page(1)
+        self._send_node_info_page(self._first_node_page_start())
 
     def _send_node_info_page(self, start: int) -> None:
         """发送一页 `10H F2`：起始序号 = start，数量 = min(每页, 剩余)。"""
@@ -1156,9 +1153,15 @@ class ArchiveWidget(QWidget):
         count = NODE_INFO_PAGE_SIZE
         if total > received:
             count = min(NODE_INFO_PAGE_SIZE, total - received)
+        mode = str(state.get("mode") or self.protocol_mode)
         try:
-            frame = self._build_gdw_frame(
-                0x10, 2, {"从节点起始序号": int(start), "从节点数量": int(count)})
+            if mode == "south":
+                frame = self._build_south_frame(
+                    (0xE8, 0x03, 0x03, 0x06),
+                    {"从节点起始序号": int(start), "从节点数量": int(count)})
+            else:
+                frame = self._build_gdw_frame(
+                    0x10, 2, {"从节点起始序号": int(start), "从节点数量": int(count)})
         except Exception as exc:                # noqa: BLE001 - 组帧失败按查询失败收尾
             self._finish_node_info_query(f"组帧失败：{exc}", ok=False)
             return
@@ -1211,8 +1214,13 @@ class ArchiveWidget(QWidget):
                   f"（共 {received} 个 / 总数 {total or '?'}，{pages} 页）")
 
     def _handle_node_info_response(self, table_data: list) -> None:
-        """处理一帧 `10H F2` 上行：追加本页节点，再决定是否继续翻页。"""
+        """处理一帧 `10H F2` 上行（国网）：取总数/本次数量/节点明细，交给共用翻页逻辑。"""
         total, count, nodes = self._extract_node_info_page(table_data)
+        self._apply_node_info_page(total, count, nodes)
+
+    def _apply_node_info_page(self, total: int, count: int,
+                              nodes: List[Dict[str, Any]]) -> None:
+        """南网/国网共用的「收到一页从节点」处理：按地址去重追加 → 推进下一页或收尾。"""
         state = self._node_query
         if not state:
             # 不是本按钮触发的上报（如设备主动上报）：按老口径清表重铺
@@ -1237,7 +1245,7 @@ class ArchiveWidget(QWidget):
 
         if self._node_query_timer is not None:
             self._node_query_timer.stop()
-        state["total"] = max(int(state.get("total") or 0), total)
+        state["total"] = max(int(state.get("total") or 0), int(total or 0))
         state["received"] = len(seen)
         received = int(state["received"])
         known_total = int(state.get("total") or 0)
@@ -1262,6 +1270,7 @@ class ArchiveWidget(QWidget):
             self._finish_node_info_query(
                 f"翻页达到上限 {NODE_INFO_MAX_PAGES} 页，已收 {received}", ok=False)
             return
+        # 南网起始序号从 0 开始、国网从 1 开始，两者的「下一页 = 本页起始 + 本次数量」相同
         self._send_node_info_page(int(state["page_start"]) + count)
 
     @staticmethod
@@ -2357,56 +2366,52 @@ class ArchiveWidget(QWidget):
     def _handle_south_response(self, frame: bytes):
         if len(frame) < 8 or frame[0] != 0x68:
             return
-        # 用解析器获取DI和AFN信息
         try:
             result = self.parser.parse(frame)
-        except Exception:
+        except Exception:                       # noqa: BLE001 - 坏帧不打断后续
+            self._log("[应答] 南网帧解析失败，已忽略")
             return
 
         user_data = self._extract_south_user_data(frame)
         if not user_data:
             return
 
-        di_info = result.get("用户数据区", {}).get("数据标识", {})
-        di_key = (
-            di_info.get("DI3", 0),
-            di_info.get("DI2", 0),
-            di_info.get("DI1", 0),
-            di_info.get("DI0", 0)
-        )
-        afn = di_info.get("AFN", result.get("用户数据区", {}).get("应用功能码", 0))
+        # 解析器的键是「数据标识(DI)」（**不是** 数据标识；历史 bug 让它恒为空 → 应答全丢）
+        user_zone = result.get("用户数据区", {}) or {}
+        di_info = user_zone.get("数据标识(DI)") or user_zone.get("数据标识") or {}
+        di_key = self._south_di_key(di_info)
+        afn_info = user_zone.get("应用功能码(AFN)")
+        afn = 0
+        if isinstance(afn_info, dict):
+            try:
+                afn = int(afn_info.get("十进制", 0))
+            except (TypeError, ValueError):
+                afn = 0
+        elif afn_info not in (None, ""):
+            try:
+                afn = int(afn_info)
+            except (TypeError, ValueError):
+                afn = 0
 
-        # 查询从节点数量响应
-        if di_key == (0xE8, 0x00, 0x03, 0x05):
-            if len(user_data) >= 2:
-                count = int.from_bytes(user_data[0:2], 'little')
+        # 查询从节点数量应答：E8 00 03 05（部分厂家）或 E8 04 03 05
+        if di_key in ((0xE8, 0x04, 0x03, 0x05), (0xE8, 0x00, 0x03, 0x05)):
+            count = self._south_node_count(result)
+            if count:
                 self.status_label.setText(f"从节点总数量: {count}")
                 self._log(f"[应答] 从节点总数量: {count}")
+            else:
+                self._log("[应答] 从节点数量应答：未解析出数量（检查 DI/帧结构）")
             return
 
-        # 返回查询从节点信息 (E8 04 03 06)
+        # 返回查询从节点信息 (E8 04 03 06)：用解析器给出的结构，别再自己按字节猜
         if di_key == (0xE8, 0x04, 0x03, 0x06):
-            if len(user_data) < 3:
-                return
-            total = int.from_bytes(user_data[0:2], 'little')
-            count = user_data[2]
-            self._clear_table()
-            offset = 3
-            for i in range(count):
-                if offset + 6 > len(user_data):
-                    break
-                addr_bytes = user_data[offset:offset+6]
-                addr_str = addr_bytes[::-1].hex().upper()  # reverse for display
-                info = {
-                    "meter_id": addr_str, "module_id": "",
-                    "comm_type": "电力载波", "protocol": "-",
-                    "phase": "-", "meter_type": "电能表",
-                    "remark": "", "status": "在线"
-                }
-                self._add_meter_to_table(info)
-                offset += 6
-            self.status_label.setText(f"从节点总数量: {total}, 本次应答: {count}")
-            self._log(f"[应答] 返回查询从节点信息: 总数{total}, 本次{count}")
+            total, count, nodes = self._south_node_info_page(result)
+            self._log(f"[应答] 返回查询从节点信息：总数 {total or '?'}，本次 {count} 条")
+            if nodes or total or count:
+                self._apply_node_info_page(total, count, nodes)
+            else:
+                raw = str(self._south_content(result).get("原始数据") or "")
+                self._log(f"[应答] 未解析出从节点结构，原始数据 {raw or user_data.hex().upper()}")
             return
 
         # 确认/否认响应 (AFN=00)
@@ -2414,8 +2419,88 @@ class ArchiveWidget(QWidget):
             self._log("[应答] 确认/否认")
             return
 
-        # 通用日志
-        self._log(f"[应答] 收到上行帧 DI={di_key[0]:02X} {di_key[1]:02X} {di_key[2]:02X} {di_key[3]:02X}")
+        self._log(f"[应答] 收到上行帧 DI={di_key[0]:02X} {di_key[1]:02X} "
+                  f"{di_key[2]:02X} {di_key[3]:02X}")
+
+    @staticmethod
+    def _south_content(result: Dict[str, Any]) -> Dict[str, Any]:
+        """取 `数据标识内容`：解析器把它挂在 **`用户数据区`** 下（容错顶层旧结构）。"""
+        zone = result.get("用户数据区") or {}
+        if isinstance(zone, dict):
+            content = zone.get("数据标识内容")
+            if isinstance(content, dict):
+                return content
+        content = result.get("数据标识内容")
+        return content if isinstance(content, dict) else {}
+
+    @staticmethod
+    def _south_di_key(di_info: Dict[str, Any]) -> Tuple[int, int, int, int]:
+        """`数据标识(DI)` 字典 → (DI3, DI2, DI1, DI0)（与命令 DI 同一书写序）。
+
+        解析器里 DI3/DI2 是字典（{"值": "0xE8"}），且 `原始值` 是**线上低字节在前**
+        （DI0 在最前）。统一从 `原始值` 反推，避免逐字段解析字符串。
+        """
+        raw = str((di_info or {}).get("原始值") or "").replace(" ", "")
+        try:
+            data = bytes.fromhex(raw)
+        except ValueError:
+            data = b""
+        if len(data) == 4:
+            return (data[3], data[2], data[1], data[0])
+        return (0, 0, 0, 0)
+
+    @staticmethod
+    def _south_int(value: Any) -> int:
+        """取解析器字段里的整数（支持 {"十进制": n} / int / 纯数字字符串）。"""
+        if isinstance(value, dict):
+            value = value.get("十进制", value.get("值"))
+        try:
+            return int(str(value).strip())
+        except (TypeError, ValueError):
+            return 0
+
+    def _south_node_count(self, result: Dict[str, Any]) -> int:
+        """从「查询/返回从节点数量」应答里取数量（优先结构化内容，兜底原始字节）。"""
+        content = self._south_content(result)
+        count = self._south_int(content.get("从节点总数量"))
+        if count:
+            return count
+        raw = str(content.get("原始数据") or "").replace(" ", "")
+        try:
+            data = bytes.fromhex(raw)
+        except ValueError:
+            return 0
+        if len(data) >= 2:
+            return int.from_bytes(data[0:2], "little")
+        return data[0] if data else 0
+
+    def _south_node_info_page(self, result: Dict[str, Any]):
+        """`E8 04 03 06` 应答 → (总数, 本次数量, 节点列表)。
+
+        节点结构以解析器 `_parse_return_slave_node_info_data` 为**单一来源**
+        （`从节点总数量` / `本次应答的从节点数量` / `从节点列表[].从节点地址`），
+        地址取「解析值」（书写序，已按线上低字节在前还原）。
+        """
+        content = self._south_content(result)
+        if not content:
+            return 0, 0, []
+        total = self._south_int(content.get("从节点总数量"))
+        count = self._south_int(content.get("本次应答的从节点数量"))
+        nodes: List[Dict[str, Any]] = []
+        for item in content.get("从节点列表") or []:
+            if not isinstance(item, dict):
+                continue
+            addr = item.get("从节点地址")
+            if isinstance(addr, dict):
+                addr = addr.get("解析值") or addr.get("原始值") or ""
+            addr = str(addr or "").strip().upper()
+            if not addr:
+                continue
+            nodes.append({"addr": addr, "relay": None, "signal": None,
+                          "phase": "-", "protocol": "-"})
+        if not count:
+            count = len(nodes)
+        return total, count, nodes
 
     def _handle_gdw_response(self, frame: bytes):
         try:
