@@ -289,6 +289,26 @@ def test_parse():
 
 
 # ------------------------------------------------------------------------------
+# 4b. 完整流程模板（发送→重试→解析→判决）
+# ------------------------------------------------------------------------------
+def test_full_flow_template():
+    worker = FakeWorker()
+    _, logs, verdict, message = run(
+        pse.PY_TEMPLATES["完整流程：发送→重试→解析→判决"],
+        worker=worker, provider=phase_provider, pushes=((0.05, PHASE_FRAME),),
+    )
+    joined = "\n".join(logs)
+    check("模板：完整流程 → PASS", verdict == "pass", (verdict, message))
+    check("模板：四阶段日志齐全",
+          all(tag in joined for tag in ("1/4 发送", "2/4 收到应答", "3/4 解析", "4/4 判决")),
+          logs[-6:])
+    check("模板：首答命中即不重试（发送 1 次）", len(worker.sent) == 1, worker.sent)
+    check("模板：判决原因含应答字节与解析行数",
+          "应答" in message and "解析" in message and "行" in message, message)
+    check("模板：结构判决未误报错误", "解析器报告错误" not in joined, logs[-4:])
+
+
+# ------------------------------------------------------------------------------
 # 5. 判决
 # ------------------------------------------------------------------------------
 def test_verdicts():
@@ -386,8 +406,9 @@ def test_vars_and_frame():
 def run_all():
     global APP
     APP = QApplication.instance() or QApplication([])
-    for fn in [test_sandbox, test_send, test_wait_frame, test_parse, test_verdicts,
-               test_error_and_stop, test_vars_and_frame]:
+    for fn in [test_sandbox, test_send, test_wait_frame, test_parse,
+               test_full_flow_template, test_verdicts, test_error_and_stop,
+               test_vars_and_frame]:
         print(f"[{fn.__name__}]")
         try:
             fn()

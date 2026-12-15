@@ -2497,9 +2497,16 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
       旧方案 `is_lua_script=True` 无 `script_kind` → 自动补 `"lua"`；`item_to_dict` 落盘 `script_kind`；
       `_derive_nature` 两种脚本各自成性质（下拉多了「Python脚本」）；性质切换统一走 `_apply_script_mode(kind)`
       （旧 `_apply_lua_mode(bool)` 是薄包装；高亮器 `LuaSyntaxHighlighter`/`PythonSyntaxHighlighter` 用 `LuaCodeEditor.set_highlighter` 切换）。
-    - **日志唯一写入点**：引擎 `log_signal` → `_on_script_log` → `_append_log_line`（不进 `_log` 二次加时间戳）；
+
+    - **内置模板 4 个**（`python_script_engine.PY_TEMPLATES`，编辑区头部「插入模板…」按脚本类型切换）：
+      空脚本 / **完整流程：发送→重试→解析→判决**（`SEND_FRAME`/`TIMEOUT_MS`/`RETRIES`/`EXPECT_FIELD`/`EXPECT_VALUE`/`ALLOW_IGNORE`
+      就是参数表，`ALLOW_IGNORE=True` 演示「字段不符记忽略」）/ 发送-等待-解析-判决 / 相位识别四节点判定。
+      新增/改模板必须同步 `test_python_script_engine.py::test_full_flow_template` 或同类**真跑**用例
+      （模板不能只是示例文本：要么能被假 worker + 真解析器跑通，要么测试会红）。
+    - **日志唯一写入点**：引擎 `log_signal` → `_on_script_log` →（有 `_append_log_line` 用它，否则 `log_edit.appendPlainText`——
+      这样提交快照里没有并发会话的日志窗口改动也能跑）；不经过 `_log`（避免二次加时间戳）；
       `print` 由引擎转 `[Python] ...`，`send/wait` 等自带 `[Python发送]/[Python接收]/[Python等待超时]`。
-    - 回归：`test/test_python_script_engine.py`（49）+ `test/test_test_plan_python_script.py`（36）+
+    - 回归：`test/test_python_script_engine.py`（54）+ `test/test_test_plan_python_script.py`（37）+
       `test_lua_engine.py`（桥接抽取消回归）+ 既有四套测试方案测试；变异反证 6 条（沙箱注入 `__import__`/解析不 JSON 化/
       ignore 判失败/判决映射写死通过/Python 重复失效/忽略被当失败/脚本超时不生效）均实测变红后逐字节还原。
 

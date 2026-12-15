@@ -161,11 +161,12 @@ def test_model_and_dialog():
           dlg.frame_input.isHidden() and not dlg.script_input.isHidden())
     check("高亮器切换为 Python", isinstance(dlg.script_input._highlighter,
                                             tpmod.PythonSyntaxHighlighter))
-    check("模板下拉 3 个模板",
-          dlg.template_combo.count() == 4 and dlg.template_combo.isVisible())
-    check("模板名对得上", [dlg.template_combo.itemData(i) for i in (1, 2, 3)]
-          == list(tpmod.PY_TEMPLATES.keys()),
-          [dlg.template_combo.itemData(i) for i in (1, 2, 3)])
+    n_tpl = len(tpmod.PY_TEMPLATES)
+    names = [dlg.template_combo.itemData(i) for i in range(1, n_tpl + 1)]
+    check(f"模板下拉 {n_tpl} 个模板（含完整流程演示）",
+          dlg.template_combo.count() == n_tpl + 1 and dlg.template_combo.isVisible())
+    check("模板名对得上", names == list(tpmod.PY_TEMPLATES.keys()), names)
+    check("完整流程模板在列", "完整流程：发送→重试→解析→判决" in names, names)
     before = dlg.script_input.toPlainText()
     dlg.template_combo.setCurrentIndex(1)
     APP.processEvents()

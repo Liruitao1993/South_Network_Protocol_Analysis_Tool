@@ -558,6 +558,57 @@ if resp is None:
 log("收到：" + resp.hex)
 pass_case("脚本完成")
 ''',
+    "完整流程：发送→重试→解析→判决": '''# 完整流程演示：发送 → 等应答（带重试）→ 解析 → 结构化判决
+# 用法：把 SEND_FRAME 换成要发的帧；EXPECT_FIELD / EXPECT_VALUE 按需填（留空=只判结构）
+SEND_FRAME = "68 0E 00 00 00 00 68 11 04 33 33 33 33 16"   # ← 待发送的帧
+TIMEOUT_MS = 3000     # 每次等应答的超时（ms）
+RETRIES = 3           # 无应答时重发次数
+EXPECT_FIELD = ""     # 要判的字段名（如 "相序类型"；留空跳过字段判决）
+EXPECT_VALUE = ""     # 期望的解析值（如 "三相表ABC(正常相序)"）
+ALLOW_IGNORE = False  # True=字段不符时记「忽略」（不算失败、继续下一项）
+
+log("=== 1/4 发送 ===")
+resp = None
+for attempt in range(1, RETRIES + 1):
+    send(SEND_FRAME)
+    log(f"第 {attempt}/{RETRIES} 次已发送，等待 {TIMEOUT_MS}ms ...")
+    resp = wait_for_frame(TIMEOUT_MS)
+    if resp is not None:
+        break
+if resp is None:
+    fail_case(f"{RETRIES} 次重发都没有应答")
+
+log(f"=== 2/4 收到应答（{len(resp.data)} 字节）: {resp.hex}")
+
+log("=== 3/4 解析 ===")
+data = parse(resp)                       # 当前协议解析器（JSON 安全，可 json.dumps）
+rows = parse_rows(resp)                  # 摊平行：path/field/value/raw/comment/group
+log(f"解析顶层键: {list(data.keys())}")
+log(f"摊平行 {len(rows)} 行，样例: {rows[0] if rows else '（空）'}")
+if not data or not rows:
+    fail_case("解析结果为空（检查协议选择 / 帧结构）")
+
+log("=== 4/4 判决 ===")
+# 4.1 结构判决：容错解析会用 ⚠/❌ 标注结构性错误，出现即判失败
+bad = [f'{r["field"]}: {r["value"]}' for r in rows
+       if "❌" in str(r["value"]) + str(r["comment"])]
+if bad:
+    fail_case("解析器报告错误: " + "; ".join(bad[:3]))
+# 4.2 字段判决（EXPECT_FIELD 留空则跳过）
+if EXPECT_FIELD:
+    hits = [r for r in rows if r["field"] == EXPECT_FIELD]
+    if not hits:
+        fail_case(f"解析结果里没有字段「{EXPECT_FIELD}」")
+    got = hits[0]["value"]
+    if got != EXPECT_VALUE:
+        msg = f"{EXPECT_FIELD}: 期望 {EXPECT_VALUE} 实际 {got}"
+        if ALLOW_IGNORE:
+            ignore_case(msg)             # 记「忽略」：不算失败，继续下一项
+        fail_case(msg)
+    log(f"字段「{EXPECT_FIELD}」= {got} ✔")
+
+pass_case(f"收发+解析+判决通过：应答 {len(resp.data)} 字节，解析 {len(rows)} 行")
+''',
     "发送-等待-解析-判决": '''# 发送 → 等待 → 解析 → 判定
 send("68 0E 00 00 00 00 68 11 04 33 33 33 33 16")
 resp = wait_for_frame(3000)
