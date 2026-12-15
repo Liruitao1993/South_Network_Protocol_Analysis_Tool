@@ -2553,6 +2553,23 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
     - 回归：`test/test_south_archive_node_info.py`（27 项）+ 国网 `test_gdw_archive_query` / `test_ops` / `copy_items`；
       变异反证 4 条（DI 键改回旧名 / 元组用字典字段 / 只查顶层 / 起点恒 1）均变红。
 
+110. **协议0（南网）从节点版本/详细版本 = 任务机制承载内层 645（1.26.44 起，改 `_send_south_version_task` / `_handle_south_task_data` / `_apply_detail_inner_frame` 前必读）**：
+    - 用户口径：南网与国网都用**信息条目**取版本、数据内容做法一致。国网是 376.2 的 `03H F1` / `13H F1`（内层 645），
+      南网没有 376.2 ⇒ 用**添加任务 `E8 02 02 01`**（地址域标识=1，目标=从节点；数据=任务ID 2B + 任务模式字 1B
+      （**D7=1 需数据返回**、优先级 0）+ 超时 2B（秒）+ 报文长度 1B + **报文内容=内层 645 整帧**）。
+    - 内层帧：**详细版本 = LME 4.6 `FF00DD01` 全条目**（`archive_copy_items.build_module_version_frame`，与国网 13H F1 同一份）；
+      **查询从节点版本 = LME 4.2 `04FFAAF9`**（`dlt645_sim.lme_query.build_single_sta_query`，单一来源，别手搓 645 帧）。
+    - 结果：`E8 05 05 01 上报任务数据`（解析器已实现：`任务 ID` / `报文长度` / `报文内容` hex）→ **必须回确认**
+      `generator.create_afn00_di00(1, wait_time=0)`（模块收到确认才删任务）→ 内层 645 解析：
+      详细版本走 `_apply_detail_inner_frame`（与国网共用，禁止第二份 TLV 展示）；版本走
+      `parse_sta_version_single`（注意它从 data 偏移 4 开始，data 是含 DI 的减扰数据域）。
+    - 否认 `E8 01 00 02`：错误状态字**原始值是 `0x0B` 这种带 0x 前缀的 hex**，`_south_int` 必须支持（曾有两份同名方法互盖 →
+      恒取 0）；否认/任务状态失败都走 `_on_version_timeout` 的既有重试口径，不冒充成功。
+    - 任务ID 0x1000~0xEFFF 循环分配（不得连续复用），`_south_task_ids[addr]` 用于把上报映射回本节点；
+      报文长度字段 1 字节（>255 直接判本节点失败，别截断）。
+    - 回归：`test/test_south_archive_version.py`（14 项，含变异反证 5 条：恢复仅国网限制 / 南网不走任务 /
+      不解析内层 / 不回确认 / 否认不重试 —— 全在 `QMessageBox` 静音下跑，否则 offscreen 模态阻塞会挂住）。
+
 ## 9. 开发原则
 1. **协议定义优先**：遇到不确定的协议字段、字节序、校验范围，**先查 §5 对应文档**，不要凭记忆或猜测。
 2. **PDF 文档用 pdf skill 检索**：645 补遗、IEC 62056-46、DLT645 原始标准都是 PDF，调用 pdf skill 而非人工翻阅。

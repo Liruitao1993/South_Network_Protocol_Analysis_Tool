@@ -28,9 +28,11 @@ from gdw10376_parser import GDW10376Parser
 from dlt645_parser import DLT645Parser
 from lme_info_entry_parser import (
     parse_lme_info_entries,
+    parse_sta_version_single,
     format_lme_info_summary,
     format_lme_info_detail,
 )
+from dlt645_sim import lme_query as south_lme_query   # 南网 4.2 单模 STA 版本查询内层帧（单一来源）
 import archive_copy_items as C
 from gui_utils import ZoomableTableWidget, set_btn_icon
 from app_paths import data_path
@@ -503,6 +505,9 @@ class ArchiveWidget(QWidget):
         self._version_query_stats: Dict[str, Dict[str, int]] = {}
         self._version_query_tooltip: str = ""  # 本帧的逐条明细，随结果一起写到单元格 tooltip
         self._gdw_seq_counter: int = 0  # 1376.2 报文序列号，每次发送+1
+        # 南网版本查询走任务机制（E8 02 02 01 添加任务）：addr -> 任务ID
+        self._south_task_ids: Dict[str, int] = {}
+        self._south_task_counter: int = 0x1000
 
         # 抄表测试
         self._copy_test_queue: List[Tuple[int, str, str, int]] = []
@@ -1353,24 +1358,18 @@ class ArchiveWidget(QWidget):
         }
 
     def _on_query_node_version(self):
-        """查询从节点版本（AFN=03 F1 厂商代码和版本信息）"""
+        """查询从节点版本：国网 AFN=03 F1；南网 = 添加任务承载内层 645（LME 4.2）。"""
         checked_rows = self._get_checked_rows()
         if not checked_rows:
             QMessageBox.warning(self, "警告", "请先在表格中勾选要查询的从节点！")
-            return
-        if self.protocol_mode != "gdw":
-            QMessageBox.warning(self, "警告", "版本查询仅在国网协议模式下支持！")
             return
         self._start_version_query(checked_rows, "simple")
 
     def _on_query_node_version_detail(self):
-        """查询从节点详细版本信息（AFN=13 F1 + DLT645内层）"""
+        """查询从节点详细版本：国网 AFN=13 F1；南网 = 添加任务承载内层 645（LME 4.6 信息条目）。"""
         checked_rows = self._get_checked_rows()
         if not checked_rows:
             QMessageBox.warning(self, "警告", "请先在表格中勾选要查询的从节点！")
-            return
-        if self.protocol_mode != "gdw":
-            QMessageBox.warning(self, "警告", "版本查询仅在国网协议模式下支持！")
             return
         self._start_version_query(checked_rows, "detail")
 
@@ -2123,7 +2122,9 @@ class ArchiveWidget(QWidget):
         self._gdw_seq_counter = (self._gdw_seq_counter + 1) & 0xFF
         self.gdw_seq.setText(str(self._gdw_seq_counter))
 
-        if self._version_query_mode == "simple":
+        if self.protocol_mode == "south":
+            self._send_south_version_task(addr)
+        elif self._version_query_mode == "simple":
             # AFN=03 F1 厂商代码和版本信息
             info_config = {
                 "dir": self.gdw_dir.currentData(),
@@ -2189,6 +2190,160 @@ class ArchiveWidget(QWidget):
             self._version_query_timer.setSingleShot(True)
             self._version_query_timer.timeout.connect(self._on_version_timeout)
         self._version_query_timer.start(self._version_query_timeout_ms)
+
+    # ------------------------------------------------------------------
+    # 南网版本查询：添加任务（E8 02 02 01）+ 上报任务数据（E8 05 05 01）
+    # ------------------------------------------------------------------
+    def _next_south_task_id(self) -> int:
+        """分配任务ID（0x1000~0xEFFF 循环，协议规定不得连续复用同一个 ID）。"""
+        self._south_task_counter += 1
+        if self._south_task_counter > 0xEFFF:
+            self._south_task_counter = 0x1000
+        return self._south_task_counter
+
+    def _south_version_inner_frame(self, addr: str) -> bytes:
+        """内层 645 帧（与国网 13H F1 承载的**同一份公司扩展报文**）。
+
+        - 详细版本：LME 4.6（`FF00DD01` + 全条目清单，TLV 信息条目）；
+        - 查询从节点版本：LME 4.2（`04FFAAF9` 单模 STA 软件详细版本，厂商/软件版本/日期/硬件）。
+        """
+        if self._version_query_mode == "detail":
+            return C.build_module_version_frame(addr)
+        return south_lme_query.build_single_sta_query(addr)
+
+    def _send_south_version_task(self, addr: str) -> None:
+        """把内层 645 帧放进「添加任务」，地址域指向该从节点。"""
+        try:
+            inner = self._south_version_inner_frame(addr)
+        except Exception as exc:                # noqa: BLE001 - 组帧失败按本节点失败收尾
+            self._log(f"[版本查询] 组帧失败 [{addr}]: {exc}")
+            self._on_version_timeout()
+            return
+        if len(inner) > 0xFF:
+            self._log(f"[版本查询] 内层报文 {len(inner)} 字节超出任务报文长度上限(255)，跳过 [{addr}]")
+            self._on_version_timeout()
+            return
+        task_id = self._next_south_task_id()
+        self._south_task_ids[addr] = task_id
+        timeout_s = max(1, int(round(self._version_query_timeout_ms / 1000.0)))
+        task_info = (
+            bytes([task_id & 0xFF, (task_id >> 8) & 0xFF])   # 任务ID（低字节在前）
+            + bytes([0x80])                                  # 任务模式字：D7=1 需数据返回，优先级 0
+            + bytes([timeout_s & 0xFF, (timeout_s >> 8) & 0xFF])  # 超时时间（秒）
+            + bytes([len(inner) & 0xFF])                     # 报文长度（组合多帧=0 → 1B）
+            + inner                                          # 报文内容 = 内层 645 整帧
+        )
+        src = bytes.fromhex(self.src_addr.text().strip().zfill(12))
+        dst = bytes.fromhex(addr.zfill(12))
+        frame = self.generator.create_afn02_di02(1, task_info=task_info, src_addr=src, dst_addr=dst)
+        mode_text = "详细版本" if self._version_query_mode == "detail" else "版本"
+        self._send_hex(frame.hex().upper(),
+                       f"添加任务·查询从节点{mode_text}（任务 {task_id}，内层 {len(inner)}B）[{addr}]")
+
+    def _handle_south_task_data(self, result: Dict[str, Any]) -> None:
+        """上报任务数据（E8 05 05 01）：取内层 645 应答 → 回确认 → 解析并落列。"""
+        content = self._south_content(result)
+        task_id = self._south_int(content.get("任务 ID"))
+        addr = next((a for a, t in self._south_task_ids.items() if t == task_id), "")
+        if not addr:
+            self._log(f"[应答] 上报任务数据（任务 {task_id}）不属于本次版本查询，忽略")
+            return
+        if self._version_query_timer:
+            self._version_query_timer.stop()
+        # 回确认，模块收到确认后才会删除已完成任务
+        try:
+            ack = self.generator.create_afn00_di00(1, wait_time=0)
+            self._send_hex(ack.hex().upper(), f"确认上报任务数据（任务 {task_id}）")
+        except Exception as exc:                # noqa: BLE001 - 确认失败不影响解析
+            self._log(f"[警告] 确认帧组帧失败：{exc}")
+        self._south_task_ids.pop(addr, None)
+        raw = str(content.get("报文内容") or "")
+        try:
+            inner = bytes.fromhex(raw)
+        except ValueError:
+            inner = b""
+        if not inner:
+            self._set_version_query_result("无内层报文", col=7 if self._version_query_mode == "detail" else 6)
+            return
+        if self._version_query_mode == "detail":
+            self._apply_detail_inner_frame(inner)
+            return
+        self._set_version_query_result(self._south_simple_version_text(inner), col=6)
+
+    def _south_simple_version_text(self, inner: bytes) -> str:
+        """内层 LME 4.2 应答 → 「厂商/芯片/日期/版本」一行（写「版本信息」列）。"""
+        try:
+            parsed = DLT645Parser().parse(inner)
+            if not parsed.get("valid"):
+                return f"DLT645无效帧:{parsed.get('error', '未知错误')}"
+            data = parsed.get("data") or b""
+        except Exception as exc:                # noqa: BLE001 - 解析异常按失败展示
+            return f"DLT645解析异常:{exc}"
+        if not data:
+            return "无版本数据"
+        rows = parse_sta_version_single(data)
+        self._version_query_tooltip = "\n".join(f"{n}: {v}" for n, _raw, v, _c in rows[:40])
+        def pick(*keys: str) -> str:
+            for key in keys:
+                for name, _raw, value, _c in rows:
+                    if key in name and value:
+                        return str(value)
+            return ""
+        vendor = pick("外部厂商代码", "厂商代码")
+        chip = pick("外部芯片代码", "芯片代码")
+        date = pick("版本日期")
+        ver = pick("软件版本号", "版本号")
+        parts = [x for x in (
+            f"厂商:{vendor}" if vendor else "",
+            f"芯片:{chip}" if chip else "",
+            f"日期:{date}" if date else "",
+            f"版本:{ver}" if ver else "",
+        ) if x]
+        return " ".join(parts) or f"4.2 版本信息({len(rows)} 项)"
+
+    def _handle_south_task_status(self, result: Dict[str, Any]) -> None:
+        """上报任务状态（E8 05 05 05）：失败按重试口径处理（不冒充成功）。"""
+        content = self._south_content(result)
+        task_id = self._south_int(content.get("任务 ID"))
+        status = self._south_int(content.get("任务状态"))
+        if task_id not in self._south_task_ids.values():
+            return
+        if status == 0:
+            self._log(f"[应答] 任务 {task_id} 状态：成功（等待任务数据）")
+            return
+        self._log(f"[应答] 任务 {task_id} 状态失败（0x{status:02X}），重试")
+        self._on_version_timeout()
+
+    def _handle_south_denial(self, result: Dict[str, Any]) -> None:
+        """否认（E8 01 00 02）：错误状态字外显，按重试口径处理。"""
+        content = self._south_content(result)
+        # 优先按原始字节取错误状态字（解析器可能把「十进制」写成 0 而原始值才是真值）
+        status = content.get("错误状态字")
+        code = self._south_int(status)
+        if isinstance(status, dict):
+            raw = str(status.get("原始值") or "").replace(" ", "")
+            try:
+                raw_bytes = bytes.fromhex(raw)
+            except ValueError:
+                raw_bytes = b""
+            if raw_bytes:
+                code = raw_bytes[0]
+        if not code:                            # 解析器未单列该字段时用原始数据首字节
+            raw2 = str(content.get("原始数据") or "")
+            try:
+                data = bytes.fromhex(raw2)
+            except ValueError:
+                data = b""
+            if data:
+                code = data[0]
+        hints = {
+            7: "表号不存在", 9: "主节点忙", 11: "从节点不应答", 12: "从节点不在网内",
+            13: "剩余可分配任务数不足", 15: "任务ID重复",
+        }
+        hint = hints.get(code, "未定义")
+        self._log(f"[应答] 添加任务被否认：错误状态字={code}({hint})")
+        if self._is_querying_version:
+            self._on_version_timeout()
 
     def _build_detail_version_inner_frame(self, addr: str) -> bytes:
         """查询详细版本信息的内层 DLT645 帧（公司扩展协议 LME 4.6，DI=FF00DD01）
@@ -2393,6 +2548,21 @@ class ArchiveWidget(QWidget):
             except (TypeError, ValueError):
                 afn = 0
 
+        # 南网版本查询（任务机制）：确认 / 否认 / 上报任务数据 / 上报任务状态
+        if self.protocol_mode == "south":
+            if di_key == (0xE8, 0x05, 0x05, 0x01):
+                self._handle_south_task_data(result)
+                return
+            if di_key == (0xE8, 0x05, 0x05, 0x05):
+                self._handle_south_task_status(result)
+                return
+            if di_key == (0xE8, 0x01, 0x00, 0x02):
+                self._handle_south_denial(result)
+                return
+            if di_key == (0xE8, 0x01, 0x00, 0x01) and self._is_querying_version:
+                self._log("[应答] 添加任务已被模块确认，等待上报任务数据")
+                return
+
         # 查询从节点数量应答：E8 00 03 05（部分厂家）或 E8 04 03 05
         if di_key in ((0xE8, 0x04, 0x03, 0x05), (0xE8, 0x00, 0x03, 0x05)):
             count = self._south_node_count(result)
@@ -2451,13 +2621,31 @@ class ArchiveWidget(QWidget):
 
     @staticmethod
     def _south_int(value: Any) -> int:
-        """取解析器字段里的整数（支持 {"十进制": n} / int / 纯数字字符串）。"""
+        """取解析器字段里的整数（{"十进制"} / int / 十进制或 0x 十六进制字符串 / bytes）。
+
+        单一实现：此前有两份同名方法（一份不支持 0x 前缀），后者把前者覆盖，
+        导致「否认」错误状态字（原始值 `0x0B`）恒取到 0。
+        """
         if isinstance(value, dict):
-            value = value.get("十进制", value.get("值"))
-        try:
-            return int(str(value).strip())
-        except (TypeError, ValueError):
-            return 0
+            for key in ("十进制", "整数值", "值"):
+                try:
+                    return int(value.get(key))
+                except (TypeError, ValueError):
+                    continue
+            value = value.get("原始值", 0)
+        if isinstance(value, bytes):
+            return int.from_bytes(value, "little")
+        if isinstance(value, (int, float)):
+            return int(value)
+        text = str(value or "").strip().replace(" ", "")
+        if text.lower().startswith("0x"):
+            text = text[2:]
+        for base in (10, 16):
+            try:
+                return int(text, base)
+            except ValueError:
+                continue
+        return 0
 
     def _south_node_count(self, result: Dict[str, Any]) -> int:
         """从「查询/返回从节点数量」应答里取数量（优先结构化内容，兜底原始字节）。"""
@@ -2592,7 +2780,7 @@ class ArchiveWidget(QWidget):
         return len(entries) >= 2
 
     def _handle_version_response_detail(self, frame: bytes):
-        """处理AFN=13 F1/F2详细版本查询响应"""
+        """处理AFN=13 F1/F2详细版本查询响应（国网）：取内层 645 后交给公共解析。"""
         if self._version_query_timer:
             self._version_query_timer.stop()
         try:
@@ -2612,6 +2800,13 @@ class ArchiveWidget(QWidget):
         if not inner_frame:
             self._set_version_query_result("无内层数据", col=7)
             return
+        self._apply_detail_inner_frame(inner_frame)
+
+    def _apply_detail_inner_frame(self, inner_frame: bytes):
+        """解析内层 645 帧（LME 4.6/4.7 信息条目）并写「详细版本」列。
+
+        国网 13H F1 与南网任务上报共用这一份实现（禁止第二份 TLV 展示逻辑）。
+        """
         # 解析内层DLT645帧
         try:
             dlt_parser = DLT645Parser()

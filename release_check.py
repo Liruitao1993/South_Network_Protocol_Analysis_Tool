@@ -246,6 +246,7 @@ GUI_TESTS = [
     # 协议7 档案管理：抄读数据项配置 + 645/698 内层组帧（含 STA 模块 EB03→EB55 映射）
     "test/test_gdw_archive_copy_items.py",
     "test/test_south_archive_node_info.py",   # 协议0 查询从节点信息应答显示（南网 E8 03 03 06）
+    "test/test_south_archive_version.py",     # 协议0 从节点版本/详细版本（添加任务 + 上报任务数据）
     # 协议测试页的串口/蓝牙双通道控制器（就绪/文案/整帧单写/超限/双通道 RX 隔离）
     "test/test_channel_link.py",
     # 粘性入口：托盘菜单内嵌输入框 + 任务栏缩略图按钮（HICON/降级/WM_COMMAND 路由/按钮分派）
