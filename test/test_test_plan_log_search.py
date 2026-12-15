@@ -169,12 +169,64 @@ def test_search(app):
         check_eq("上一处 → 环回 2/2", w.lbl_log_search_count.text(), "2/2")
 
         # Enter / Shift+Enter
+        w._log_search_index = 0
         QTest.keyClick(w.edit_log_search, Qt.Key.Key_Return)
         app.processEvents()
-        check_eq("Enter = 下一处", w.lbl_log_search_count.text(), "1/2")
+        check_eq("Enter = 下一处", w.lbl_log_search_count.text(), "2/2")
         QTest.keyClick(w.edit_log_search, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
         app.processEvents()
-        check_eq("Shift+Enter = 上一处", w.lbl_log_search_count.text(), "2/2")
+        check_eq("Shift+Enter = 上一处", w.lbl_log_search_count.text(), "1/2")
+
+        # 全部命中高亮（当前命中颜色不同）
+        sels = w._log_search_selections
+        check_eq("全部命中都有高亮", len(sels), 2)
+        cur_colors = [s.format.background().color().getRgb()[:3] for s in sels]
+        check("当前命中与其它命中颜色不同（橙色 vs 黄色）",
+              cur_colors[0] != cur_colors[1], f"{cur_colors}")
+
+        # 焦点在日志文本里：F3 / Shift+F3 上下切换
+        w.log_edit.setFocus()
+        app.processEvents()
+        QTest.keyClick(w.log_edit, Qt.Key.Key_F3)
+        app.processEvents()
+        check_eq("日志区 F3 = 下一处", w.lbl_log_search_count.text(), "2/2")
+        check_eq("F3 后当前命中仍 2 处高亮都在", len(w.log_edit.extraSelections()), 2)
+        QTest.keyClick(w.log_edit, Qt.Key.Key_F3, Qt.KeyboardModifier.ShiftModifier)
+        app.processEvents()
+        check_eq("日志区 Shift+F3 = 上一处", w.lbl_log_search_count.text(), "1/2")
+
+        # Ctrl+G / Ctrl+Shift+G
+        QTest.keyClick(w.log_edit, Qt.Key.Key_G, Qt.KeyboardModifier.ControlModifier)
+        app.processEvents()
+        check_eq("Ctrl+G = 下一处", w.lbl_log_search_count.text(), "2/2")
+        QTest.keyClick(w.log_edit, Qt.Key.Key_G,
+                       Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+        app.processEvents()
+        check_eq("Ctrl+Shift+G = 上一处", w.lbl_log_search_count.text(), "1/2")
+
+        # Alt+↓ / Alt+↑ 不抢普通方向键滚动
+        QTest.keyClick(w.log_edit, Qt.Key.Key_Down, Qt.KeyboardModifier.AltModifier)
+        app.processEvents()
+        check_eq("Alt+↓ = 下一处", w.lbl_log_search_count.text(), "2/2")
+        QTest.keyClick(w.log_edit, Qt.Key.Key_Up, Qt.KeyboardModifier.AltModifier)
+        app.processEvents()
+        check_eq("Alt+↑ = 上一处", w.lbl_log_search_count.text(), "1/2")
+
+        # 搜索框内 ↑ / ↓ 切换命中
+        w.edit_log_search.setFocus()
+        app.processEvents()
+        QTest.keyClick(w.edit_log_search, Qt.Key.Key_Down)
+        app.processEvents()
+        check_eq("搜索框 ↓ = 下一处", w.lbl_log_search_count.text(), "2/2")
+        QTest.keyClick(w.edit_log_search, Qt.Key.Key_Up)
+        app.processEvents()
+        check_eq("搜索框 ↑ = 上一处", w.lbl_log_search_count.text(), "1/2")
+        QTest.keyClick(w.edit_log_search, Qt.Key.Key_F3)
+        app.processEvents()
+        check_eq("搜索框 F3 = 下一处", w.lbl_log_search_count.text(), "2/2")
+        QTest.keyClick(w.edit_log_search, Qt.Key.Key_F3, Qt.KeyboardModifier.ShiftModifier)
+        app.processEvents()
+        check_eq("搜索框 Shift+F3 = 上一处", w.lbl_log_search_count.text(), "1/2")
 
         # 大小写
         w.edit_log_search.setText("Alpha")
@@ -222,6 +274,19 @@ def test_search(app):
             w._on_log_search_next()
             app.processEvents()
             check("浮动后仍能跳转命中", w.lbl_log_search_count.text().startswith("2/"), 
+                  w.lbl_log_search_count.text())
+            # 浮动窗口内焦点在日志文本框：F3 / Shift+F3 同样生效
+            w.log_edit.setFocus()
+            app.processEvents()
+            QTest.keyClick(w.log_edit, Qt.Key.Key_F3)
+            app.processEvents()
+            check("浮动后 F3 仍能切换命中",
+                  w.lbl_log_search_count.text().startswith("3/"), 
+                  w.lbl_log_search_count.text())
+            QTest.keyClick(w.log_edit, Qt.Key.Key_F3, Qt.KeyboardModifier.ShiftModifier)
+            app.processEvents()
+            check("浮动后 Shift+F3 仍能切换命中",
+                  w.lbl_log_search_count.text().startswith("2/"),
                   w.lbl_log_search_count.text())
             win.close()
             app.processEvents()

@@ -3082,7 +3082,13 @@ class TestPlanWidget(QWidget):
         search_row.setSpacing(6)
         self.edit_log_search = QLineEdit()
         self.edit_log_search.setPlaceholderText(
-            "搜索日志（Ctrl+F；Enter 下一处，Shift+Enter 上一处，Esc 清空）")
+            "搜索日志（Ctrl+F 聚焦；F3 下一处 / Shift+F3 上一处；Esc 清空）")
+        self.edit_log_search.setToolTip(
+            "Ctrl+F 聚焦搜索框\n"
+            "F3 / Enter / Ctrl+G / Alt+↓：下一处\n"
+            "Shift+F3 / Shift+Enter / Ctrl+Shift+G / Alt+↑：上一处\n"
+            "搜索框内 ↑ / ↓：上一处 / 下一处\n"
+            "Esc：清空并清除高亮（全部命中黄色高亮，当前命中橙色）")
         self.edit_log_search.setClearButtonEnabled(True)
         self.edit_log_search.setMaximumWidth(360)
         self.edit_log_search.textChanged.connect(self._on_log_search_changed)
@@ -3090,12 +3096,14 @@ class TestPlanWidget(QWidget):
         search_row.addWidget(self.edit_log_search)
 
         self.btn_log_find_prev = QPushButton("上一处")
-        self.btn_log_find_prev.setToolTip("跳到上一处命中（Shift+Enter）")
+        self.btn_log_find_prev.setToolTip(
+            "跳到上一处命中（Shift+F3 / Shift+Enter / Ctrl+Shift+G / Alt+↑）")
         self.btn_log_find_prev.clicked.connect(self._on_log_search_prev)
         search_row.addWidget(self.btn_log_find_prev)
 
         self.btn_log_find_next = QPushButton("下一处")
-        self.btn_log_find_next.setToolTip("跳到下一处命中（Enter）")
+        self.btn_log_find_next.setToolTip(
+            "跳到下一处命中（F3 / Enter / Ctrl+G / Alt+↓）")
         self.btn_log_find_next.clicked.connect(self._on_log_search_next)
         search_row.addWidget(self.btn_log_find_next)
 
@@ -3113,6 +3121,10 @@ class TestPlanWidget(QWidget):
         self.log_edit = QPlainTextEdit()
         self.log_edit.setReadOnly(True)
         self.log_edit.setMaximumBlockCount(500)
+        self.log_edit.setToolTip(
+            "日志（只读）。Ctrl+F 搜索；F3 下一处 / Shift+F3 上一处"
+            "（全部命中黄色高亮，当前命中橙色）")
+        self.log_edit.installEventFilter(self)
         self.log_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.log_edit.customContextMenuRequested.connect(self._on_log_context_menu)
         log_font = QFont("Consolas", 9)
@@ -3126,6 +3138,14 @@ class TestPlanWidget(QWidget):
             _sc = QShortcut(QKeySequence.StandardKey.Find, _host)
             _sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             _sc.activated.connect(self._focus_log_search)
+        # 命中上下切换快捷键（挂在 log_panel：焦点在面板内任意控件都生效，浮动时随面板一起生效）
+        for _seq, _slot in (
+            (QKeySequence(Qt.Key.Key_F3), self._on_log_search_next),
+            (QKeySequence("Shift+F3"), self._on_log_search_prev),
+        ):
+            _sc = QShortcut(_seq, self.log_panel)
+            _sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            _sc.activated.connect(_slot)
 
         # ---- 超时定时器 ----
         self._wait_timer = QTimer(self)
@@ -4509,18 +4529,40 @@ class TestPlanWidget(QWidget):
         edit.selectAll()
 
     def eventFilter(self, obj, event):  # noqa: N802 —— Qt 命名
-        """搜索框按键：Enter 下一处 / Shift+Enter 上一处 / Esc 清空。"""
-        if obj is getattr(self, "edit_log_search", None) and event.type() == QEvent.Type.KeyPress:
+        """搜索框 / 日志文本框按键：命中上下切换。
+
+        - F3 / Shift+F3：下一处 / 上一处（两个控件都支持）
+        - Ctrl+G / Ctrl+Shift+G：下一处 / 上一处
+        - Alt+↓ / Alt+↑：下一处 / 上一处（不抢日志本身的 ↑/↓ 滚动）
+        - 搜索框内：Enter / Shift+Enter、↑ / ↓ 也是上一处 / 下一处；Esc 清空
+        """
+        search_edit = getattr(self, "edit_log_search", None)
+        log_edit = getattr(self, "log_edit", None)
+        if event.type() == QEvent.Type.KeyPress and obj in (search_edit, log_edit):
             key = event.key()
-            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
-                    self._on_log_search_prev()
-                else:
-                    self._on_log_search_next()
+            mods = event.modifiers()
+            shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+            alt = bool(mods & Qt.KeyboardModifier.AltModifier)
+            if key == Qt.Key.Key_F3:
+                (self._on_log_search_prev if shift else self._on_log_search_next)()
                 return True
-            if key == Qt.Key.Key_Escape:
-                self.edit_log_search.clear()
+            if ctrl and key == Qt.Key.Key_G:
+                (self._on_log_search_prev if shift else self._on_log_search_next)()
                 return True
+            if alt and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                (self._on_log_search_prev if key == Qt.Key.Key_Up else self._on_log_search_next)()
+                return True
+            if obj is search_edit:
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                    (self._on_log_search_prev if shift else self._on_log_search_next)()
+                    return True
+                if not ctrl and not alt and key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+                    (self._on_log_search_prev if key == Qt.Key.Key_Up else self._on_log_search_next)()
+                    return True
+                if key == Qt.Key.Key_Escape:
+                    self.edit_log_search.clear()
+                    return True
         return super().eventFilter(obj, event)
 
     def _on_log_search_case_toggled(self, _checked: bool):
