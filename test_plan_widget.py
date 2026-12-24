@@ -13,6 +13,7 @@
 import json
 import re
 import threading
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -45,6 +46,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSpinBox,
+    QStackedWidget,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -62,6 +64,8 @@ from gui_utils import (
 
 import verdict_engine as vengine
 from python_script_engine import PY_TEMPLATES, PythonScriptEngine
+from test_plan_flow_dialogs import FlowControlDialog
+from test_plan_flow_view import StepPalette, StepFlowView
 
 try:
     from lua_script_engine import LUA_TEMPLATES, LuaScriptEngine
@@ -98,6 +102,16 @@ ROUND_COUNT_RANGE = (1, 9999)
 ROUND_GAP_RANGE_MS = (0, 600000)
 REPEAT_COUNT_RANGE = (1, 999)
 
+#: 流程控制节点类型（空字符串 = 普通测试步骤）
+FLOW_TYPES = ("condition", "loop")
+#: 每轮内控制节点跳转次数上限（防条件分支/循环配置错误导致死循环）
+FLOW_MAX_TRANSITIONS = 2000
+#: 循环次数 / 条件循环最大迭代次数范围
+LOOP_COUNT_RANGE = (1, 999)
+LOOP_MAX_RANGE = (1, 9999)
+#: 分支跳转特殊目标
+FLOW_TARGET_END = "__end__"
+
 #: 轮次明细保留上限（超出丢最旧的，防长跑吃内存）
 RUN_HISTORY_LIMIT = 20000
 #: 轮次统计表列宽（表头文字自适应只加宽）
@@ -120,6 +134,22 @@ _ITEM_DEFAULTS: dict[str, Any] = {
     "verdict": None,
     # 脚本类型（"" / "lua" / "python"；旧 is_lua_script 兼容回填）
     "script_kind": "",
+    # 稳定步骤 ID（分支/循环目标按它绑定，拖拽重排不会错位）
+    "step_id": "",
+    # 流程控制节点："" 普通步骤 / "condition" 条件分支 / "loop" 循环跳转
+    "flow_type": "",
+    "cond_mode": "result",       # result = 上一步结果 / parse = 应答报文解析字段
+    "cond_result": "pass",       # pass / fail / 通过 / 失败 / 超时 / 忽略 / 延时到
+    "condition": None,           # 与 verdict 同构：{"logic","conditions"}
+    "true_target": "",           # "" = 下一步 / "__end__" = 结束本轮 / 否则 step_id
+    "false_target": "",
+    "loop_mode": "count",        # count = 固定次数 / condition = 条件满足时继续
+    "loop_count": 2,             # 固定次数循环：总共执行次数
+    "loop_start": "",            # 循环跳回目标 step_id
+    "loop_max": 10,              # 条件循环最大迭代次数（防死循环）
+    # 流程图画布位置（None = 按当前布局自动规律排列；拖拽后写入固定坐标）
+    "flow_x": None,
+    "flow_y": None,
 }
 
 #: 落盘/导出保留的字段（运行态字段不写盘）
@@ -139,10 +169,34 @@ def coerce_repeat_count(value: Any) -> int:
     return _clamp_int(value, REPEAT_COUNT_RANGE[0], REPEAT_COUNT_RANGE[1], 1)
 
 
+def new_step_id() -> str:
+    """生成步骤稳定 ID（分支/循环目标绑定用）。"""
+    return uuid.uuid4().hex[:10]
+
+
+def _coerce_optional_float(value: Any) -> float | None:
+    """可选坐标值：None / 非数值 → None。"""
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def coerce_item(entry: Any) -> dict:
     """旧/新方案条目 → 完整测试项（**唯一实现**：加载 / 导入 / 添加都走它）。"""
     entry = entry if isinstance(entry, dict) else {}
     item = dict(_ITEM_DEFAULTS)
+    flow_type = str(entry.get("flow_type") or "")
+    if flow_type not in FLOW_TYPES:
+        flow_type = ""
+    cond_mode = str(entry.get("cond_mode") or "result")
+    if cond_mode not in ("result", "parse"):
+        cond_mode = "result"
+    loop_mode = str(entry.get("loop_mode") or "count")
+    if loop_mode not in ("count", "condition"):
+        loop_mode = "count"
     item.update(
         {
             "name": str(entry.get("name") or _ITEM_DEFAULTS["name"]),
@@ -163,6 +217,23 @@ def coerce_item(entry: Any) -> dict:
             "script": str(entry.get("script") or ""),
             "repeat_count": coerce_repeat_count(entry.get("repeat_count")),
             "verdict": vengine.normalize_verdict(entry.get("verdict")),
+            "step_id": str(entry.get("step_id") or new_step_id()),
+            "flow_type": flow_type,
+            "cond_mode": cond_mode,
+            "cond_result": str(entry.get("cond_result") or "pass"),
+            "condition": vengine.normalize_verdict(entry.get("condition")),
+            "true_target": str(entry.get("true_target") or ""),
+            "false_target": str(entry.get("false_target") or ""),
+            "loop_mode": loop_mode,
+            "loop_count": _clamp_int(
+                entry.get("loop_count"), LOOP_COUNT_RANGE[0], LOOP_COUNT_RANGE[1], 2
+            ),
+            "loop_start": str(entry.get("loop_start") or ""),
+            "loop_max": _clamp_int(
+                entry.get("loop_max"), LOOP_MAX_RANGE[0], LOOP_MAX_RANGE[1], 10
+            ),
+            "flow_x": _coerce_optional_float(entry.get("flow_x")),
+            "flow_y": _coerce_optional_float(entry.get("flow_y")),
             # 运行态（不落盘）
             "match_count": _clamp_int(entry.get("match_count"), 0, 10**9, 0),
             "test_result": "未测",
@@ -174,9 +245,11 @@ def coerce_item(entry: Any) -> dict:
 
 def item_to_dict(item: dict) -> dict:
     """测试项 → 落盘/导出字典（运行态字段不写盘）。"""
-    data = {key: item.get(key, _ITEM_DEFAULTS[key]) for key in _EXPORT_KEYS}
+    coerced = coerce_item(item)
+    data = {key: coerced.get(key, _ITEM_DEFAULTS[key]) for key in _EXPORT_KEYS}
     data["repeat_count"] = coerce_repeat_count(data.get("repeat_count"))
     data["verdict"] = vengine.normalize_verdict(data.get("verdict"))
+    data["condition"] = vengine.normalize_verdict(data.get("condition"))
     return data
 
 
@@ -222,6 +295,107 @@ def plan_from_payload(data: Any) -> tuple[list[dict], dict]:
         return items, settings
     return [], settings
 
+
+# ------------------------------------------------------------------------------
+# 用例级数据模型（一个测试方案 = 多个测试用例，每个用例 = 一组有序步骤）
+# ------------------------------------------------------------------------------
+def new_case_id() -> str:
+    """生成用例唯一 ID。"""
+    return uuid.uuid4().hex[:12]
+
+
+def coerce_case(entry: Any) -> dict:
+    """旧/新用例 → 完整用例字典（步骤沿用 coerce_item，保证字段一致）。"""
+    entry = entry if isinstance(entry, dict) else {}
+    raw_steps = entry.get("steps")
+    if not isinstance(raw_steps, list):
+        raw_steps = entry.get("items") if isinstance(entry.get("items"), list) else []
+    return {
+        "id": str(entry.get("id") or new_case_id()),
+        "name": str(entry.get("name") or "未命名用例"),
+        "description": str(entry.get("description") or ""),
+        "steps": [coerce_item(x) for x in raw_steps if isinstance(x, dict)],
+        "round_count": _clamp_int(
+            entry.get("round_count"), ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1],
+            ROUND_COUNT_DEFAULT,
+        ),
+        "round_gap_ms": _clamp_int(
+            entry.get("round_gap_ms"), ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1],
+            ROUND_GAP_MS_DEFAULT,
+        ),
+        "enabled": bool(entry.get("enabled", True)),
+        "updated_at": str(entry.get("updated_at") or ""),
+    }
+
+
+def case_to_dict(case: dict) -> dict:
+    """用例 → 落盘字典。"""
+    return {
+        "id": str(case.get("id") or new_case_id()),
+        "name": str(case.get("name") or "未命名用例"),
+        "description": str(case.get("description") or ""),
+        "steps": [item_to_dict(step) for step in case.get("steps", [])],
+        "round_count": _clamp_int(
+            case.get("round_count"), ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1],
+            ROUND_COUNT_DEFAULT,
+        ),
+        "round_gap_ms": _clamp_int(
+            case.get("round_gap_ms"), ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1],
+            ROUND_GAP_MS_DEFAULT,
+        ),
+        "enabled": bool(case.get("enabled", True)),
+        "updated_at": str(case.get("updated_at") or ""),
+    }
+
+
+def cases_to_payload(cases: Any, active_case_id: Any) -> dict:
+    """多用例方案 → 落盘结构。
+
+    顶层继续保留 v2 的 `version/round_count/round_gap_ms/items`（= 当前用例），
+    兼容 templates/test_templates.py 与旧版读取；新增 `cases` 与 `active_case`。
+    """
+    case_list = [c for c in (cases or []) if isinstance(c, dict)]
+    active = None
+    for c in case_list:
+        if str(c.get("id")) == str(active_case_id):
+            active = c
+            break
+    if active is None and case_list:
+        active = case_list[0]
+    if active is None:
+        active = coerce_case({"name": "默认测试用例"})
+        case_list = [active]
+    payload = plan_to_payload(
+        active.get("steps", []),
+        active.get("round_count", ROUND_COUNT_DEFAULT),
+        active.get("round_gap_ms", ROUND_GAP_MS_DEFAULT),
+    )
+    payload["cases"] = [case_to_dict(c) for c in case_list]
+    payload["active_case"] = str(active.get("id") or "")
+    return payload
+
+
+def cases_from_payload(data: Any) -> tuple[list[dict], str]:
+    """落盘数据 → (cases, active_case_id)。
+
+    - 新格式（含 `cases` 列表）：按用例加载；
+    - 旧格式（v2 dict / 旧数组）：包装为单个「默认测试用例」。
+    """
+    if isinstance(data, dict) and isinstance(data.get("cases"), list) and data["cases"]:
+        cases = [coerce_case(c) for c in data["cases"] if isinstance(c, dict)]
+        if cases:
+            active = str(data.get("active_case") or "")
+            if not any(c["id"] == active for c in cases):
+                active = cases[0]["id"]
+            return cases, active
+    items, settings = plan_from_payload(data)
+    case = coerce_case({
+        "name": "默认测试用例",
+        "steps": items,
+        "round_count": settings["round_count"],
+        "round_gap_ms": settings["round_gap_ms"],
+    })
+    return [case], case["id"]
 
 
 # ------------------------------------------------------------------------------
@@ -2717,7 +2891,13 @@ class TestPlanWidget(QWidget):
         # 日志窗口 UI 偏好（自动滚动 / 搜索区分大小写）；测试可注入临时路径
         self._log_ui_path = Path(log_ui_path) if log_ui_path else Path(
             data_path("test_plan_log_ui.json"))
-        self._items: list[dict[str, Any]] = []
+        self._cases: list[dict] = [coerce_case({"name": "默认测试用例"})]
+        self._current_case_id = self._cases[0]["id"]
+        self._items: list[dict[str, Any]] = self._cases[0]["steps"]
+        self._flow_dark = False
+        # 多用例批量执行队列（勾选的用例依次跑完各自轮次）
+        self._run_queue: list[str] = []
+        self._run_queue_index: int = -1
         self._serial_worker = None
         self._current_test_index: int = -1
         self._testing: bool = False
@@ -2747,6 +2927,10 @@ class TestPlanWidget(QWidget):
         self._attempt_total = 1
         self._round_started_at: datetime | None = None
         self._round_gap_timer: QTimer | None = None
+        # 流程图控制状态（每轮重置）：循环次数、跳转计数、上一步测试结果
+        self._flow_loop_state: dict[str, dict] = {}
+        self._flow_transitions: int = 0
+        self._last_step_result: str = "未测"
         self._run_history: list[dict] = []
         self._round_stats: list[dict] = []
         self._attempt_started_at: datetime | None = None
@@ -2769,9 +2953,57 @@ class TestPlanWidget(QWidget):
     # UI 构建
     # ------------------------------------------------------------------
     def setup_ui(self):
-        main_layout = QVBoxLayout(self)
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+        self.stack = QStackedWidget()
+        root_layout.addWidget(self.stack)
+
+        # ---- 用例列表页（只显示用例，不显示步骤）----
+        self.case_list_page = self._build_case_list_page()
+        self.stack.addWidget(self.case_list_page)
+
+        # ---- 用例编辑页（步骤表格 / 流程图）----
+        self.editor_page = QWidget()
+        main_layout = QVBoxLayout(self.editor_page)
         main_layout.setSpacing(6)
         main_layout.setContentsMargins(6, 6, 6, 6)
+
+        editor_bar = QHBoxLayout()
+        editor_bar.setSpacing(8)
+        self.btn_back_cases = QPushButton("← 返回用例列表")
+        self.btn_back_cases.setToolTip("返回测试用例列表（用例步骤会自动保存）")
+        set_btn_icon(self.btn_back_cases, "open_file")
+        self.btn_back_cases.clicked.connect(self._back_to_case_list)
+        editor_bar.addWidget(self.btn_back_cases)
+
+        self.lbl_case_title = QLabel("")
+        title_font = QFont()
+        title_font.setPointSize(11)
+        title_font.setBold(True)
+        self.lbl_case_title.setFont(title_font)
+        editor_bar.addWidget(self.lbl_case_title)
+        editor_bar.addStretch()
+
+        self.btn_view_table = QPushButton("表格视图")
+        self.btn_view_table.setCheckable(True)
+        self.btn_view_table.setChecked(True)
+        self.btn_view_table.setToolTip("以表格方式编辑步骤")
+        self.btn_view_table.clicked.connect(lambda: self._switch_view("table"))
+        editor_bar.addWidget(self.btn_view_table)
+
+        self.btn_view_flow = QPushButton("流程图视图")
+        self.btn_view_flow.setCheckable(True)
+        self.btn_view_flow.setToolTip(
+            "以流程图方式编辑步骤：\n"
+            "· 从左侧面板拖入步骤类型到画布即可添加\n"
+            "· 点击节点右上角 ▶ 按钮直接单步运行该步骤\n"
+            "· 上下拖动节点调整执行顺序\n"
+            "· 双击节点编辑，右键/Delete 删除，F5 单步运行"
+        )
+        self.btn_view_flow.clicked.connect(lambda: self._switch_view("flow"))
+        editor_bar.addWidget(self.btn_view_flow)
+        main_layout.addLayout(editor_bar)
 
         # ---- 顶部按钮工具栏 ----
         toolbar = QHBoxLayout()
@@ -2782,6 +3014,15 @@ class TestPlanWidget(QWidget):
         set_btn_icon(self.btn_add, "add")
         self.btn_add.clicked.connect(self._on_add_item)
         toolbar.addWidget(self.btn_add)
+
+        self.btn_insert_item = QPushButton("插入步骤")
+        self.btn_insert_item.setToolTip(
+            "在选中步骤之后插入新步骤（未选中则追加到末尾）；\n"
+            "流程图里也可把左侧步骤类型拖到某个节点上，插入到该节点之后"
+        )
+        set_btn_icon(self.btn_insert_item, "add")
+        self.btn_insert_item.clicked.connect(self._on_insert_item)
+        toolbar.addWidget(self.btn_insert_item)
 
         self.btn_del = QPushButton("删除")
         self.btn_del.setToolTip("删除选中的测试项")
@@ -2803,24 +3044,8 @@ class TestPlanWidget(QWidget):
 
         toolbar.addSpacing(8)
 
-        self.btn_clear_bg = QPushButton("清空后台")
-        self.btn_clear_bg.setToolTip("清除所有后台监听项的匹配计数和状态")
-        self.btn_clear_bg.clicked.connect(self._on_clear_background)
-        set_btn(self.btn_clear_bg, "warning")
-        set_btn_icon(self.btn_clear_bg, "clear")
-        toolbar.addWidget(self.btn_clear_bg)
-
-        toolbar.addSpacing(8)
-
-        self.lbl_bg_status = QLabel("后台: 0 项 | 匹配: 0 次")
-        self.lbl_bg_status.setStyleSheet(
-            "QLabel { background-color: #E8F5E9; border: 1px solid #A5D6A7; border-radius: 3px; "
-            "padding: 4px 10px; font-weight: bold; color: #2E7D32; font-size: 12px; }"
-        )
-        toolbar.addWidget(self.lbl_bg_status)
-
         self.btn_edit_item = QPushButton("编辑选中")
-        self.btn_edit_item.setToolTip("编辑当前选中行的测试项")
+        self.btn_edit_item.setToolTip("编辑当前选中行的测试项/流程节点")
         set_btn_icon(self.btn_edit_item, "edit")
         self.btn_edit_item.clicked.connect(self._on_edit_item)
         toolbar.addWidget(self.btn_edit_item)
@@ -2838,94 +3063,10 @@ class TestPlanWidget(QWidget):
         self.btn_parse_log.clicked.connect(self._on_parse_log)
         toolbar.addWidget(self.btn_parse_log)
 
-        toolbar.addSpacing(8)
-
-        # 自动解析：发送/接收报文都在「测试日志」里追加纯文字解析（默认关，避免刷屏）
-        self.chk_parse_traffic = QCheckBox("收发时解析")
-        self.chk_parse_traffic.setToolTip(
-            "勾选后每次发送和接收报文都在「测试日志」里输出纯文字解析"
-            "（含内嵌 645/698 报文，最多 20 帧）"
-        )
-        self.chk_parse_traffic.setChecked(False)
-        self._apply_parse_traffic_style()
-        toolbar.addWidget(self.chk_parse_traffic)
-
-        toolbar.addSpacing(12)
-
-        self.btn_start = QPushButton("开始测试")
-        set_btn(self.btn_start, "success")
-        set_btn_icon(self.btn_start, "play")
-        self.btn_start.clicked.connect(self._on_start_test)
-        toolbar.addWidget(self.btn_start)
-
-        self.btn_stop = QPushButton("停止测试")
-        set_btn(self.btn_stop, "danger")
-        set_btn_icon(self.btn_stop, "stop")
-        self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self._on_stop_test)
-        toolbar.addWidget(self.btn_stop)
-
-        self.chk_stop_on_fail = QCheckBox("失败时停止")
-        self.chk_stop_on_fail.setChecked(True)
-        self._apply_stop_on_fail_style()
-        toolbar.addWidget(self.chk_stop_on_fail)
-
-        toolbar.addSpacing(10)
-        toolbar.addWidget(QLabel("轮次:"))
-        self.spin_rounds = QSpinBox()
-        self.spin_rounds.setRange(ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1])
-        self.spin_rounds.setValue(self._round_count)
-        self.spin_rounds.setToolTip(
-            "整表连续执行轮次：每轮按表格顺序跑全部测试项（后台监听项每轮跳过）"
-        )
-        self.spin_rounds.valueChanged.connect(self._on_round_settings_changed)
-        toolbar.addWidget(self.spin_rounds)
-
-        toolbar.addWidget(QLabel("轮间间隔(ms):"))
-        self.spin_round_gap = QSpinBox()
-        self.spin_round_gap.setRange(ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1])
-        self.spin_round_gap.setSingleStep(500)
-        self.spin_round_gap.setValue(self._round_gap_ms)
-        self.spin_round_gap.setToolTip(
-            "一轮结束到下一轮开始之间等待的毫秒数（0 = 不等待，立刻开下一轮）"
-        )
-        self.spin_round_gap.valueChanged.connect(self._on_round_settings_changed)
-        toolbar.addWidget(self.spin_round_gap)
-
-        self.lbl_round_status = QLabel(f"轮次: {self._round_count}")
-        self.lbl_round_status.setStyleSheet(
-            "QLabel { background-color: #E3F2FD; border: 1px solid #90CAF9; border-radius: 3px; "
-            "padding: 4px 8px; color: #1565C0; font-size: 11px; }"
-        )
-        toolbar.addWidget(self.lbl_round_status)
-
         toolbar.addStretch()
-
-        self.btn_export = QPushButton("导出")
-        self.btn_export.setToolTip("导出帧列表到 JSON")
-        set_btn_icon(self.btn_export, "export")
-        self.btn_export.clicked.connect(self._on_export)
-        toolbar.addWidget(self.btn_export)
-
-        self.btn_import = QPushButton("导入")
-        self.btn_import.setToolTip("从 JSON 导入帧列表")
-        set_btn_icon(self.btn_import, "open_file")
-        self.btn_import.clicked.connect(self._on_import)
-        toolbar.addWidget(self.btn_import)
-
-        self.btn_clear_results = QPushButton("清空结果")
-        self.btn_clear_results.setToolTip("清空所有测试结果和状态")
-        set_btn_icon(self.btn_clear_results, "clear")
-        self.btn_clear_results.clicked.connect(self._on_clear_results)
-        toolbar.addWidget(self.btn_clear_results)
-
-        self.btn_export_report = QPushButton("导出报告")
-        self.btn_export_report.setToolTip("导出 Excel 测试报告")
-        self.btn_export_report.clicked.connect(self._on_export_report)
-        set_btn(self.btn_export_report, "primary")
-        set_btn_icon(self.btn_export_report, "export")
-        toolbar.addWidget(self.btn_export_report)
-
+        toolbar_hint = QLabel("步骤编辑：添加/删除/排序/双击编辑；启动测试等运行控制请返回用例列表")
+        toolbar_hint.setStyleSheet("color: #888888; font-size: 11px;")
+        toolbar.addWidget(toolbar_hint)
         main_layout.addLayout(toolbar)
 
         # ---- 提示说明 ----
@@ -2978,7 +3119,71 @@ class TestPlanWidget(QWidget):
         self.table.customContextMenuRequested.connect(self._on_table_context_menu)
         # 空表时也先把列宽按表头文字适配（新行进表后再按控件校正）
         self._fit_table_layout()
-        main_layout.addWidget(self.table, 1)
+
+        # ---- 表格视图 / 流程图视图（共用同一份 _items 数据）----
+        self.flow_palette = StepPalette()
+        self.flow_palette.add_requested.connect(self._on_flow_add)
+        self.flow_view = StepFlowView(dark=self._flow_dark)
+        self.flow_view.order_changed.connect(self._on_flow_reorder)
+        self.flow_view.edit_requested.connect(self._on_flow_edit)
+        self.flow_view.delete_requested.connect(self._on_flow_delete)
+        self.flow_view.add_requested.connect(self._on_flow_add)
+        self.flow_view.run_requested.connect(self._on_flow_run)
+        self.flow_view.layout_changed.connect(self._on_flow_layout_changed)
+        self.flow_view.insert_requested.connect(self._on_flow_insert)
+        self.flow_view.insert_step_requested.connect(self._on_flow_insert_after)
+
+        flow_page = QWidget()
+        flow_layout = QHBoxLayout(flow_page)
+        flow_layout.setContentsMargins(0, 0, 0, 0)
+        flow_layout.setSpacing(6)
+        flow_side = QVBoxLayout()
+        flow_side.setSpacing(4)
+        flow_hint = QLabel(
+            "步骤类型\n拖到空白=追加末尾\n拖到节点=插入其后\n\n"
+            "节点右上角 ▶ \n点击直接单步运行"
+        )
+        flow_hint.setStyleSheet("color: #666666; font-size: 11px;")
+        flow_side.addWidget(flow_hint)
+        self.btn_run_flow_step = QPushButton("▶ 运行选中步骤")
+        self.btn_run_flow_step.setToolTip(
+            "单步运行当前选中的流程节点（F5）：\n"
+            "· 普通步骤：发送/等待并判定该步结果，不影响后续步骤\n"
+            "· 条件/循环节点：单独求值一次并显示判定结果与跳转目标"
+        )
+        set_btn(self.btn_run_flow_step, "success")
+        self.btn_run_flow_step.clicked.connect(self._on_flow_run_selected)
+        flow_side.addWidget(self.btn_run_flow_step)
+
+        layout_row = QHBoxLayout()
+        layout_row.setSpacing(4)
+        layout_row.addWidget(QLabel("布局:"))
+        self.flow_layout_combo = QComboBox()
+        for _label, _cols in (("自动", 0), ("1 列", 1), ("2 列", 2), ("3 列", 3), ("4 列", 4)):
+            self.flow_layout_combo.addItem(_label, _cols)
+        self.flow_layout_combo.setToolTip(
+            "默认规律排列（自动：步骤少单列、中等两列、多步骤三列）；\n"
+            "选中固定列数会立即均匀重排；拖拽节点后可自由摆放"
+        )
+        self.flow_layout_combo.currentIndexChanged.connect(
+            self._on_flow_layout_mode_changed
+        )
+        layout_row.addWidget(self.flow_layout_combo, 1)
+        flow_side.addLayout(layout_row)
+
+        self.btn_flow_tidy = QPushButton("整齐排列")
+        self.btn_flow_tidy.setToolTip("按当前列数设置重新均匀排列全部节点（之后仍可自由拖动）")
+        self.btn_flow_tidy.clicked.connect(self._on_flow_tidy)
+        flow_side.addWidget(self.btn_flow_tidy)
+
+        flow_side.addWidget(self.flow_palette, 1)
+        flow_layout.addLayout(flow_side)
+        flow_layout.addWidget(self.flow_view, 1)
+
+        self.view_stack = QStackedWidget()
+        self.view_stack.addWidget(self.table)
+        self.view_stack.addWidget(flow_page)
+        main_layout.addWidget(self.view_stack, 1)
 
         # ---- 轮次统计（默认折叠：长跑时逐轮留证，用于定位「第几轮开始坏」）----
         self.round_section = CollapsibleSection(
@@ -3013,6 +3218,7 @@ class TestPlanWidget(QWidget):
 
         # ---- 日志输出区 ----
         log_group = QGroupBox("测试日志")
+        self.log_group = log_group
         log_layout = QVBoxLayout(log_group)
         log_layout.setContentsMargins(4, 4, 4, 4)
         self._log_layout = log_layout          # 浮动/停靠时把 log_panel 搬来搬去
@@ -3131,9 +3337,12 @@ class TestPlanWidget(QWidget):
         self.log_edit.setFont(log_font)
         panel.addWidget(self.log_edit, 1)
         log_layout.addWidget(self.log_panel, 1)
-        main_layout.addWidget(log_group, 0)
-        main_layout.setStretchFactor(log_group, 0)
-        main_layout.setStretchFactor(self.table, 1)
+        # 日志面板放在最外层底部：用例列表页（运行测试）与步骤编辑页都可见
+        log_group.setMinimumHeight(150)
+        root_layout.addWidget(log_group, 0)
+        root_layout.setStretchFactor(self.stack, 1)
+        root_layout.setStretchFactor(log_group, 0)
+        main_layout.setStretchFactor(self.view_stack, 1)
         for _host in (self.log_panel, self.log_edit):
             _sc = QShortcut(QKeySequence.StandardKey.Find, _host)
             _sc.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -3155,8 +3364,881 @@ class TestPlanWidget(QWidget):
         # 日志窗口偏好（自动滚动 / 区分大小写）
         self._load_log_ui_state()
 
-        # 自动加载上次方案
+        self.stack.addWidget(self.editor_page)
+        self.stack.setCurrentWidget(self.case_list_page)
+
+        # 自动加载上次方案（含多用例）
         self._auto_load()
+        self._refresh_case_list()
+        self._update_case_title()
+        self._unify_page_button_heights()
+
+    # ------------------------------------------------------------------
+    # 用例列表页 / 用例切换
+    # ------------------------------------------------------------------
+    _PAGE_BUTTON_ATTRS = (
+        "btn_new_case", "btn_open_case", "btn_rename_case", "btn_dup_case",
+        "btn_del_case", "btn_import_case", "btn_export_case",
+        "btn_start", "btn_stop", "btn_case_all", "btn_case_none",
+        "btn_clear_bg", "btn_clear_results", "btn_export_report",
+        "btn_run_flow_step", "btn_flow_tidy",
+    )
+
+    def _unify_page_button_heights(self) -> None:
+        """统一样例页/运行控制条/流程侧栏按钮高度，避免混用 sm 造成高低不齐。"""
+        buttons = [
+            getattr(self, name) for name in self._PAGE_BUTTON_ATTRS
+            if getattr(self, name, None) is not None
+        ]
+        if not buttons:
+            return
+        font_h = max(b.fontMetrics().height() for b in buttons)
+        target = max(28, int(font_h) + 12)
+        for btn in buttons:
+            btn.setMinimumHeight(target)
+            btn.setMaximumHeight(target)
+        for name in ("lbl_bg_status", "lbl_round_status"):
+            lbl = getattr(self, name, None)
+            if lbl is not None:
+                lbl.setMinimumHeight(target)
+                lbl.setMaximumHeight(target)
+
+    def _build_case_list_page(self) -> QWidget:
+        """构建测试用例列表页：只列用例，不直接列步骤。"""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        title = QLabel("测试用例列表")
+        title_font = QFont()
+        title_font.setPointSize(12)
+        title_font.setBold(True)
+        title.setFont(title_font)
+        bar.addWidget(title)
+        self.lbl_case_summary = QLabel("共 0 个用例")
+        self.lbl_case_summary.setStyleSheet("color: #666666; font-size: 11px;")
+        bar.addWidget(self.lbl_case_summary)
+        bar.addStretch()
+
+        self.btn_new_case = QPushButton("新建用例")
+        self.btn_new_case.setToolTip("新建一个测试用例并进入步骤编辑")
+        set_btn(self.btn_new_case, "primary")
+        set_btn_icon(self.btn_new_case, "add")
+        self.btn_new_case.clicked.connect(self._on_new_case)
+        bar.addWidget(self.btn_new_case)
+
+        self.btn_open_case = QPushButton("打开编辑")
+        self.btn_open_case.setToolTip("打开选中的测试用例（也可双击用例行）")
+        set_btn_icon(self.btn_open_case, "edit")
+        self.btn_open_case.clicked.connect(self._on_open_selected_case)
+        bar.addWidget(self.btn_open_case)
+
+        self.btn_rename_case = QPushButton("重命名")
+        self.btn_rename_case.setToolTip("修改选中的测试用例名称")
+        self.btn_rename_case.clicked.connect(self._on_rename_case)
+        bar.addWidget(self.btn_rename_case)
+
+        self.btn_dup_case = QPushButton("复制用例")
+        self.btn_dup_case.setToolTip("复制选中的测试用例（含全部步骤）")
+        self.btn_dup_case.clicked.connect(self._on_duplicate_case)
+        bar.addWidget(self.btn_dup_case)
+
+        self.btn_del_case = QPushButton("删除用例")
+        self.btn_del_case.setToolTip("删除选中的测试用例")
+        set_btn(self.btn_del_case, "danger")
+        set_btn_icon(self.btn_del_case, "delete")
+        self.btn_del_case.clicked.connect(self._on_delete_case)
+        bar.addWidget(self.btn_del_case)
+
+        bar.addSpacing(8)
+        self.btn_import_case = QPushButton("导入方案")
+        self.btn_import_case.setToolTip("从 JSON 导入：新格式可包含多个用例，旧格式作为新用例追加")
+        set_btn_icon(self.btn_import_case, "open_file")
+        self.btn_import_case.clicked.connect(self._on_import)
+        bar.addWidget(self.btn_import_case)
+
+        self.btn_export_case = QPushButton("导出方案")
+        self.btn_export_case.setToolTip("导出选中的测试用例到 JSON")
+        set_btn_icon(self.btn_export_case, "export")
+        self.btn_export_case.clicked.connect(self._on_export)
+        bar.addWidget(self.btn_export_case)
+        layout.addLayout(bar)
+        # 兼容旧属性名（导出/导入当前用例）
+        self.btn_export = self.btn_export_case
+        self.btn_import = self.btn_import_case
+
+        # ---- 运行控制条（从步骤编辑页迁移到用例页）----
+        run_bar = QHBoxLayout()
+        run_bar.setSpacing(6)
+        run_bar.addWidget(QLabel("执行控制:"))
+        self.btn_start = QPushButton("启动测试")
+        set_btn(self.btn_start, "success")
+        set_btn_icon(self.btn_start, "play")
+        self.btn_start.setToolTip("按列表顺序依次执行「执行」列勾选的用例（各自使用自身测试次数）")
+        self.btn_start.clicked.connect(self._on_start_test)
+        run_bar.addWidget(self.btn_start)
+
+        self.btn_stop = QPushButton("停止测试")
+        set_btn(self.btn_stop, "danger")
+        set_btn_icon(self.btn_stop, "stop")
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self._on_stop_test)
+        run_bar.addWidget(self.btn_stop)
+
+        self.chk_stop_on_fail = QCheckBox("失败时停止")
+        self.chk_stop_on_fail.setChecked(True)
+        self._apply_stop_on_fail_style()
+        run_bar.addWidget(self.chk_stop_on_fail)
+
+        self.chk_parse_traffic = QCheckBox("收发时解析")
+        self.chk_parse_traffic.setToolTip(
+            "勾选后每次发送和接收报文都在「测试日志」里输出纯文字解析"
+            "（含内嵌 645/698 报文，最多 20 帧）"
+        )
+        self.chk_parse_traffic.setChecked(False)
+        self._apply_parse_traffic_style()
+        run_bar.addWidget(self.chk_parse_traffic)
+
+        run_bar.addSpacing(8)
+        self.btn_case_all = QPushButton("全选")
+        self.btn_case_all.setToolTip("勾选全部用例的「执行」列")
+        self.btn_case_all.clicked.connect(lambda: self._set_all_cases_enabled(True))
+        run_bar.addWidget(self.btn_case_all)
+        self.btn_case_none = QPushButton("全不选")
+        self.btn_case_none.setToolTip("取消勾选全部用例的「执行」列")
+        self.btn_case_none.clicked.connect(lambda: self._set_all_cases_enabled(False))
+        run_bar.addWidget(self.btn_case_none)
+
+        run_bar.addStretch()
+        self.btn_clear_bg = QPushButton("清空后台")
+        self.btn_clear_bg.setToolTip("清除所有后台监听项的匹配计数和状态")
+        self.btn_clear_bg.clicked.connect(self._on_clear_background)
+        set_btn(self.btn_clear_bg, "warning")
+        set_btn_icon(self.btn_clear_bg, "clear")
+        run_bar.addWidget(self.btn_clear_bg)
+
+        self.lbl_bg_status = QLabel("后台: 0 项 | 匹配: 0 次")
+        self.lbl_bg_status.setStyleSheet(
+            "QLabel { background-color: #E8F5E9; border: 1px solid #A5D6A7; border-radius: 3px; "
+            "padding: 4px 10px; font-weight: bold; color: #2E7D32; font-size: 12px; }"
+        )
+        run_bar.addWidget(self.lbl_bg_status)
+
+        self.btn_clear_results = QPushButton("清空结果")
+        self.btn_clear_results.setToolTip("清空所有测试结果和状态")
+        set_btn_icon(self.btn_clear_results, "clear")
+        self.btn_clear_results.clicked.connect(self._on_clear_results)
+        run_bar.addWidget(self.btn_clear_results)
+
+        self.btn_export_report = QPushButton("导出报告")
+        self.btn_export_report.setToolTip("导出 Excel 测试报告")
+        self.btn_export_report.clicked.connect(self._on_export_report)
+        set_btn(self.btn_export_report, "primary")
+        set_btn_icon(self.btn_export_report, "export")
+        run_bar.addWidget(self.btn_export_report)
+        layout.addLayout(run_bar)
+
+        round_bar = QHBoxLayout()
+        round_bar.setSpacing(6)
+        round_bar.addWidget(QLabel("测试次数:"))
+        self.spin_rounds = QSpinBox()
+        self.spin_rounds.setRange(ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1])
+        self.spin_rounds.setValue(self._round_count)
+        self.spin_rounds.setToolTip(
+            "当前用例连续执行次数：每轮按步骤顺序跑全部测试项（后台监听项每轮跳过）；"
+            "切换用例时自动显示该用例自己的测试次数"
+        )
+        self.spin_rounds.valueChanged.connect(self._on_round_settings_changed)
+        round_bar.addWidget(self.spin_rounds)
+
+        round_bar.addWidget(QLabel("轮间间隔(ms):"))
+        self.spin_round_gap = QSpinBox()
+        self.spin_round_gap.setRange(ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1])
+        self.spin_round_gap.setSingleStep(500)
+        self.spin_round_gap.setValue(self._round_gap_ms)
+        self.spin_round_gap.setToolTip(
+            "一轮结束到下一轮开始之间等待的毫秒数（0 = 不等待，立刻开下一轮）"
+        )
+        self.spin_round_gap.valueChanged.connect(self._on_round_settings_changed)
+        round_bar.addWidget(self.spin_round_gap)
+
+        self.lbl_round_status = QLabel(f"轮次: {self._round_count}")
+        self.lbl_round_status.setStyleSheet(
+            "QLabel { background-color: #E3F2FD; border: 1px solid #90CAF9; border-radius: 3px; "
+            "padding: 4px 8px; color: #1565C0; font-size: 11px; }"
+        )
+        round_bar.addWidget(self.lbl_round_status)
+        round_bar.addStretch()
+        layout.addLayout(round_bar)
+
+        hint = QLabel(
+            "勾选「执行」列的用例后点<b>启动测试</b>（按列表顺序依次执行所选用例）；"
+            "单击用例行可编辑其测试次数，双击用例进入步骤编辑："
+            "支持<b>表格视图</b>与<b>流程图视图</b>（拖拽步骤、拖拽排序、双击编辑、右键/F5 单步运行）。"
+        )
+        hint.setStyleSheet("color: #666666; font-size: 12px; padding: 2px 4px;")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self.case_table = QTableWidget(0, 6)
+        self.case_table.setHorizontalHeaderLabels(
+            ["执行", "序号", "用例名称", "步骤数", "测试次数", "最近修改"]
+        )
+        self.case_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.case_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        self.case_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.case_table.setAlternatingRowColors(True)
+        self.case_table.verticalHeader().setVisible(False)
+        header = self.case_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setStretchLastSection(True)
+        for col, width in enumerate((50, 50, 280, 70, 80, 160)):
+            self.case_table.setColumnWidth(col, width)
+        self.case_table.itemChanged.connect(self._on_case_table_item_changed)
+        self.case_table.itemSelectionChanged.connect(self._on_case_selection_changed)
+        self.case_table.doubleClicked.connect(self._on_case_double_clicked)
+        layout.addWidget(self.case_table, 1)
+        return page
+
+    def _active_case(self) -> dict:
+        """返回当前用例；若 id 失效则回落到第一个用例。"""
+        for case in self._cases:
+            if str(case.get("id")) == str(self._current_case_id):
+                return case
+        if not self._cases:
+            self._cases = [coerce_case({"name": "默认测试用例"})]
+        case = self._cases[0]
+        self._current_case_id = case["id"]
+        self._items = case["steps"]
+        return case
+
+    def _sync_active_case_meta(self) -> None:
+        """把工具栏轮次设置写回当前用例。"""
+        case = self._active_case()
+        case["round_count"] = _clamp_int(
+            self._round_count, ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1],
+            ROUND_COUNT_DEFAULT,
+        )
+        case["round_gap_ms"] = _clamp_int(
+            self._round_gap_ms, ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1],
+            ROUND_GAP_MS_DEFAULT,
+        )
+
+    def _update_case_title(self) -> None:
+        lbl = getattr(self, "lbl_case_title", None)
+        if lbl is None:
+            return
+        case = self._active_case()
+        lbl.setText(f"用例：{case.get('name', '未命名用例')}  ·  {len(self._items)} 步")
+
+    def _refresh_case_list(self) -> None:
+        """刷新用例列表页表格与统计。"""
+        table = getattr(self, "case_table", None)
+        if table is None:
+            return
+        table.blockSignals(True)
+        table.setRowCount(len(self._cases))
+        active_row = -1
+        for row, case in enumerate(self._cases):
+            is_active = str(case.get("id")) == str(self._current_case_id)
+            if is_active:
+                active_row = row
+            # 0 执行勾选
+            chk_item = QTableWidgetItem()
+            chk_item.setFlags(
+                chk_item.flags() | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            chk_item.setCheckState(
+                Qt.CheckState.Checked if case.get("enabled", True)
+                else Qt.CheckState.Unchecked
+            )
+            chk_item.setToolTip("勾选后点「启动测试」将执行该用例")
+            table.setItem(row, 0, chk_item)
+            # 1 序号
+            no_item = QTableWidgetItem(str(row + 1))
+            no_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            table.setItem(row, 1, no_item)
+            # 2 名称
+            name = str(case.get("name") or "未命名用例")
+            if is_active:
+                name = "▶ " + name
+            name_item = QTableWidgetItem(name)
+            desc = str(case.get("description") or "").strip()
+            name_item.setToolTip(desc or name)
+            table.setItem(row, 2, name_item)
+            # 3 步骤数
+            steps_item = QTableWidgetItem(str(len(case.get("steps", []))))
+            steps_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            table.setItem(row, 3, steps_item)
+            # 4 测试次数
+            round_item = QTableWidgetItem(str(case.get("round_count", 1)))
+            round_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            round_item.setToolTip("在用例页「测试次数」控件中修改当前用例的执行次数")
+            table.setItem(row, 4, round_item)
+            # 5 最近修改
+            table.setItem(row, 5, QTableWidgetItem(str(case.get("updated_at") or "")))
+        table.blockSignals(False)
+        if 0 <= active_row < table.rowCount():
+            table.blockSignals(True)
+            table.selectRow(active_row)
+            table.blockSignals(False)
+        lbl = getattr(self, "lbl_case_summary", None)
+        if lbl is not None:
+            total_steps = sum(len(c.get("steps", [])) for c in self._cases)
+            checked = sum(1 for c in self._cases if c.get("enabled", True))
+            lbl.setText(
+                f"共 {len(self._cases)} 个用例 · 已勾选 {checked} 个 · {total_steps} 个步骤"
+            )
+
+    def _on_case_table_item_changed(self, item: QTableWidgetItem) -> None:
+        """用例「执行」勾选变化 → 写回用例 enabled 并落盘。"""
+        if item is None or item.column() != 0:
+            return
+        row = item.row()
+        if not (0 <= row < len(self._cases)):
+            return
+        self._cases[row]["enabled"] = (
+            item.checkState() == Qt.CheckState.Checked
+        )
+        lbl = getattr(self, "lbl_case_summary", None)
+        if lbl is not None:
+            total_steps = sum(len(c.get("steps", [])) for c in self._cases)
+            checked = sum(1 for c in self._cases if c.get("enabled", True))
+            lbl.setText(
+                f"共 {len(self._cases)} 个用例 · 已勾选 {checked} 个 · {total_steps} 个步骤"
+            )
+        self._auto_save()
+
+    def _on_case_selection_changed(self) -> None:
+        """单击用例行即切换当前用例（用于编辑测试次数/勾选批量执行）。"""
+        if self._testing:
+            return
+        row = self._selected_case_row()
+        if not (0 <= row < len(self._cases)):
+            return
+        case = self._cases[row]
+        if str(case.get("id")) == str(self._current_case_id):
+            return
+        self._sync_active_case_meta()
+        self._current_case_id = case["id"]
+        self._apply_active_case_to_editor()
+        self._refresh_case_list()
+
+    def _on_case_double_clicked(self, index) -> None:
+        if index is None or index.column() == 0:
+            return
+        self._open_case(index.row())
+
+    def _set_all_cases_enabled(self, enabled: bool) -> None:
+        for case in self._cases:
+            case["enabled"] = bool(enabled)
+        self._refresh_case_list()
+        self._auto_save()
+
+    def _checked_case_ids(self) -> list[str]:
+        """返回用例列表里勾选「执行」的用例 ID（按列表顺序）。"""
+        table = getattr(self, "case_table", None)
+        ids: list[str] = []
+        if table is None:
+            case = self._active_case()
+            return [str(case.get("id"))]
+        for row in range(min(table.rowCount(), len(self._cases))):
+            item = table.item(row, 0)
+            checked = (
+                item.checkState() == Qt.CheckState.Checked
+                if item is not None else self._cases[row].get("enabled", True)
+            )
+            if checked:
+                ids.append(str(self._cases[row].get("id")))
+        return ids
+
+    def _activate_case_by_id(self, case_id: Any) -> dict | None:
+        """切换到指定用例并刷新编辑区（不切页面）。"""
+        for case in self._cases:
+            if str(case.get("id")) == str(case_id):
+                self._current_case_id = case["id"]
+                self._apply_active_case_to_editor()
+                self._refresh_case_list()
+                return case
+        return None
+
+    def _selected_case_row(self) -> int:
+        table = getattr(self, "case_table", None)
+        if table is None:
+            return -1
+        rows = sorted({idx.row() for idx in table.selectedIndexes()})
+        if rows:
+            return rows[0]
+        return table.currentRow()
+
+    def _apply_active_case_to_editor(self) -> None:
+        """把当前用例加载到编辑区（表格 + 流程图 + 轮次控件）。"""
+        case = self._active_case()
+        self._items = case["steps"]
+        self._round_count = _clamp_int(
+            case.get("round_count"), ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1],
+            ROUND_COUNT_DEFAULT,
+        )
+        self._round_gap_ms = _clamp_int(
+            case.get("round_gap_ms"), ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1],
+            ROUND_GAP_MS_DEFAULT,
+        )
+        self._apply_round_settings()
+        self._refresh_table()
+        self._update_case_title()
+        self._update_bg_status()
+
+    def _open_case(self, row: int) -> None:
+        if not (0 <= row < len(self._cases)):
+            return
+        if self._testing:
+            QMessageBox.information(self, "提示", "测试正在进行中，请先停止测试再切换用例")
+            return
+        self._sync_active_case_meta()
+        self._current_case_id = self._cases[row]["id"]
+        self._apply_active_case_to_editor()
+        self._refresh_case_list()
+        self.stack.setCurrentWidget(self.editor_page)
+        self._auto_save()
+
+    def _on_open_selected_case(self) -> None:
+        row = self._selected_case_row()
+        if row < 0:
+            QMessageBox.information(self, "提示", "请先选中要打开的用例")
+            return
+        self._open_case(row)
+
+    def _back_to_case_list(self) -> None:
+        if self._testing:
+            QMessageBox.information(self, "提示", "测试正在进行中，请先停止测试再返回用例列表")
+            return
+        self._sync_active_case_meta()
+        self._auto_save()
+        self._refresh_case_list()
+        self.stack.setCurrentWidget(self.case_list_page)
+
+    def _on_new_case(self) -> None:
+        if self._testing:
+            QMessageBox.information(self, "提示", "测试正在进行中，请先停止测试再新建用例")
+            return
+        self._sync_active_case_meta()
+        existing = {str(c.get("name") or "") for c in self._cases}
+        n = len(self._cases) + 1
+        name = f"测试用例 {n}"
+        while name in existing:
+            n += 1
+            name = f"测试用例 {n}"
+        case = coerce_case({"name": name, "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
+        self._cases.append(case)
+        self._open_case(len(self._cases) - 1)
+        self._log(f"[新建用例] {name}")
+
+    def _on_rename_case(self) -> None:
+        row = self._selected_case_row()
+        if not (0 <= row < len(self._cases)):
+            QMessageBox.information(self, "提示", "请先选中要重命名的用例")
+            return
+        old_name = str(self._cases[row].get("name") or "未命名用例")
+        name, ok = QInputDialog.getText(self, "重命名测试用例", "用例名称:", text=old_name)
+        if not ok:
+            return
+        name = name.strip()
+        if not name:
+            QMessageBox.information(self, "提示", "用例名称不能为空")
+            return
+        self._cases[row]["name"] = name
+        self._cases[row]["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        self._refresh_case_list()
+        self._update_case_title()
+        self._auto_save()
+
+    def _on_duplicate_case(self) -> None:
+        row = self._selected_case_row()
+        if not (0 <= row < len(self._cases)):
+            QMessageBox.information(self, "提示", "请先选中要复制的用例")
+            return
+        src = self._cases[row]
+        base_name = str(src.get("name") or "未命名用例") + " 副本"
+        names = {str(c.get("name") or "") for c in self._cases}
+        name = base_name
+        n = 2
+        while name in names:
+            name = f"{base_name} {n}"
+            n += 1
+        copy_case = coerce_case({
+            "name": name,
+            "description": src.get("description", ""),
+            "steps": [item_to_dict(step) for step in src.get("steps", [])],
+            "round_count": src.get("round_count", 1),
+            "round_gap_ms": src.get("round_gap_ms", 0),
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        self._cases.insert(row + 1, copy_case)
+        self._refresh_case_list()
+        self._auto_save()
+
+    def _on_delete_case(self) -> None:
+        if self._testing:
+            QMessageBox.information(self, "提示", "测试正在进行中，请先停止测试再删除用例")
+            return
+        row = self._selected_case_row()
+        if not (0 <= row < len(self._cases)):
+            QMessageBox.information(self, "提示", "请先选中要删除的用例")
+            return
+        name = str(self._cases[row].get("name") or "未命名用例")
+        reply = QMessageBox.question(
+            self, "删除用例", f"确定删除测试用例「{name}」及其全部步骤？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        removed = self._cases.pop(row)
+        if not self._cases:
+            fresh = coerce_case({"name": "默认测试用例"})
+            self._cases.append(fresh)
+            self._current_case_id = fresh["id"]
+        elif str(removed.get("id")) == str(self._current_case_id):
+            new_row = min(row, len(self._cases) - 1)
+            self._current_case_id = self._cases[new_row]["id"]
+        self._items = self._active_case()["steps"]
+        self._round_count = self._active_case()["round_count"]
+        self._round_gap_ms = self._active_case()["round_gap_ms"]
+        self._apply_round_settings()
+        self._refresh_table()
+        self._update_case_title()
+        self._refresh_case_list()
+        self._auto_save()
+        self._log(f"[删除用例] {name}")
+        if self.stack.currentWidget() is self.editor_page and row == 0 and not self._cases:
+            self.stack.setCurrentWidget(self.case_list_page)
+
+    # ------------------------------------------------------------------
+    # 表格 / 流程图视图切换与流程图事件
+    # ------------------------------------------------------------------
+    def _switch_view(self, which: str) -> None:
+        is_flow = which == "flow"
+        btn_table = getattr(self, "btn_view_table", None)
+        btn_flow = getattr(self, "btn_view_flow", None)
+        if btn_table is not None:
+            btn_table.blockSignals(True)
+            btn_table.setChecked(not is_flow)
+            btn_table.blockSignals(False)
+        if btn_flow is not None:
+            btn_flow.blockSignals(True)
+            btn_flow.setChecked(is_flow)
+            btn_flow.blockSignals(False)
+        stack = getattr(self, "view_stack", None)
+        if stack is not None:
+            stack.setCurrentIndex(1 if is_flow else 0)
+        if is_flow:
+            self._refresh_flow_view()
+
+    def _refresh_flow_view(self) -> None:
+        flow = getattr(self, "flow_view", None)
+        if flow is None:
+            return
+        try:
+            selected = self.table.currentRow()
+        except RuntimeError:
+            selected = -1
+        flow.set_steps(self._items, selected)
+
+    def _on_flow_reorder(self, order: list) -> None:
+        """流程图拖拽节点后应用新顺序（保持 _items 列表对象不变）。"""
+        try:
+            order = [int(i) for i in order]
+        except (TypeError, ValueError):
+            self._refresh_flow_view()
+            return
+        if sorted(order) != list(range(len(self._items))):
+            self._refresh_flow_view()
+            return
+        old_selected = self.table.currentRow()
+        new_selected = -1
+        if 0 <= old_selected < len(order):
+            new_selected = order.index(old_selected)
+        reordered = [self._items[i] for i in order]
+        self._items[:] = reordered
+        self._refresh_table()
+        if 0 <= new_selected < self.table.rowCount():
+            self.table.selectRow(new_selected)
+            self._refresh_flow_view()
+        self._auto_save()
+        self._log("[流程图] 已调整步骤顺序")
+        self._update_case_title()
+
+    def _on_flow_edit(self, index: int) -> None:
+        if not (0 <= index < len(self._items)):
+            return
+        self.table.selectRow(index)
+        if self._items[index].get("flow_type") in FLOW_TYPES:
+            self._open_flow_control_dialog(index)
+            return
+        self._open_item_dialog(self._items[index], row=index)
+
+    # ------------------------------------------------------------------
+    # 条件分支 / 循环跳转节点编辑
+    # ------------------------------------------------------------------
+    def _flow_target_label(self, target_id: Any) -> str:
+        target = str(target_id or "")
+        if target == FLOW_TARGET_END:
+            return "结束本轮"
+        if not target:
+            return "下一步"
+        for i, it in enumerate(self._items):
+            if str(it.get("step_id") or "") == target:
+                return f"第 {i + 1} 步「{it.get('name', '')}」"
+        return "（目标步骤缺失）"
+
+    def _flow_summary_text(self, item: dict) -> str:
+        if item.get("flow_type") == "condition":
+            cond = "上一步结果=" + str(item.get("cond_result") or "pass")
+            if str(item.get("cond_mode") or "result") == "parse":
+                cond = "应答条件：" + vengine.summarize(item.get("condition"))
+            return (
+                f"[条件分支] {cond} | 满足→{self._flow_target_label(item.get('true_target'))}"
+                f" | 不满足→{self._flow_target_label(item.get('false_target'))}"
+            )
+        mode = str(item.get("loop_mode") or "count")
+        if mode == "count":
+            what = f"固定 {int(item.get('loop_count', 2) or 2)} 次"
+        else:
+            cond = "上一步结果=" + str(item.get("cond_result") or "pass")
+            if str(item.get("cond_mode") or "result") == "parse":
+                cond = "应答条件：" + vengine.summarize(item.get("condition"))
+            what = f"条件满足继续（{cond}，上限 {int(item.get('loop_max', 10) or 10)} 次）"
+        return f"[循环跳转] {what} | 跳回 {self._flow_target_label(item.get('loop_start'))}"
+
+    def _open_flow_control_dialog(self, row: int | None = None,
+                                  flow_type: str | None = None,
+                                  insert_at: int | None = None) -> None:
+        """打开条件分支/循环跳转节点编辑对话框（非模态）。"""
+        existing = getattr(self, "_flow_dialog", None)
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    return
+            except RuntimeError:
+                setattr(self, "_flow_dialog", None)
+        base: dict[str, Any] = {}
+        if row is not None and 0 <= row < len(self._items):
+            base = self._items[row]
+            ft = str(base.get("flow_type") or flow_type or "condition")
+        else:
+            ft = str(flow_type or "condition")
+            base = {"flow_type": ft}
+        dlg = FlowControlDialog(
+            item=base, steps=self._items, flow_type=ft, parent=self
+        )
+        _show_modeless_dialog(
+            self,
+            "_flow_dialog",
+            dlg,
+            lambda d, _row=row, _at=insert_at: self._apply_flow_dialog_result(d, _row, _at),
+        )
+
+    def _apply_flow_dialog_result(self, dlg: "FlowControlDialog", row: int | None,
+                                  insert_at: int | None = None) -> None:
+        result = dlg.get_result()
+        if not result:
+            return
+        if row is None:
+            item = coerce_item(result)
+            if insert_at is not None:
+                idx = max(0, min(int(insert_at), len(self._items)))
+                self._items.insert(idx, item)
+                self._log(
+                    f"[插入流程节点] 第 {idx + 1} 行 {item['name']}: "
+                    f"{self._flow_summary_text(item)}"
+                )
+            else:
+                self._items.append(item)
+                self._log(f"[添加流程节点] {item['name']}: {self._flow_summary_text(item)}")
+        else:
+            if not (0 <= row < len(self._items)):
+                self._log("[流程节点] 目标行已不存在，放弃应用")
+                return
+            self._items[row].update(result)
+            self._log(
+                f"[编辑流程节点] 第 {row + 1} 行 {result.get('name', '')}: "
+                f"{self._flow_summary_text(self._items[row])}"
+            )
+        self._refresh_table()
+        self._update_case_title()
+        self._auto_save()
+        self._update_bg_status()
+
+    def _on_flow_delete(self, index: int) -> None:
+        if not (0 <= index < len(self._items)):
+            return
+        name = self._items[index].get("name", "未命名")
+        del self._items[index]
+        self._refresh_table()
+        self._auto_save()
+        self._update_bg_status()
+        self._log(f"[流程图] 删除步骤: {name}")
+        self._update_case_title()
+
+    @staticmethod
+    def _step_preset_for_kind(kind: str) -> dict:
+        presets = {
+            "send": {"name": "发送帧步骤", "send_enabled": True, "match_enabled": True},
+            "wait": {
+                "name": "等待步骤", "send_enabled": False, "match_enabled": False,
+                "timeout_ms": 2000,
+            },
+            "listen": {
+                "name": "后台监听步骤", "persistent": True,
+                "send_enabled": False, "match_enabled": True,
+            },
+            "lua": {
+                "name": "Lua脚本步骤", "script_kind": "lua",
+                "is_lua_script": True, "script": "",
+            },
+            "python": {
+                "name": "Python脚本步骤", "script_kind": "python", "script": "",
+            },
+        }
+        return dict(presets.get(str(kind), {"name": "新步骤"}))
+
+    def _on_flow_add(self, kind: str, insert_at: int | None = None) -> None:
+        """从步骤面板拖入空白/双击：默认追加到最后一个步骤。"""
+        kind = str(kind)
+        if kind in FLOW_TYPES:
+            self._open_flow_control_dialog(None, flow_type=kind, insert_at=insert_at)
+            return
+        preset = self._step_preset_for_kind(kind)
+        self._open_item_dialog(preset, row=None, insert_at=insert_at)
+
+    def _on_flow_insert(self, kind: str, insert_at: int) -> None:
+        """把步骤类型拖到某个节点上：插入到该节点之后。"""
+        idx = max(0, min(int(insert_at), len(self._items)))
+        where = f"在 {self._step_label_of(idx - 1)} 之后" if idx > 0 else "在开头"
+        self._log(f"[插入] {where}插入 {kind}")
+        self._on_flow_add(kind, insert_at=idx)
+
+    def _on_flow_insert_after(self, index: int) -> None:
+        """流程节点右键：在此步骤之后插入普通测试项。"""
+        insert_at = max(0, min(int(index) + 1, len(self._items)))
+        self._open_item_dialog(None, insert_at=insert_at)
+
+    def _on_flow_layout_changed(self, layout: dict) -> None:
+        """画面拖拽/整齐排列后，把每个步骤的显示坐标写回并落盘。"""
+        if not isinstance(layout, dict):
+            return
+        by_id = {str(it.get("step_id") or ""): it for it in self._items}
+        changed = False
+        for sid, pos in layout.items():
+            item = by_id.get(str(sid))
+            if item is None or not isinstance(pos, (list, tuple)) or len(pos) < 2:
+                continue
+            try:
+                item["flow_x"] = float(pos[0])
+                item["flow_y"] = float(pos[1])
+                changed = True
+            except (TypeError, ValueError):
+                continue
+        if changed:
+            self._auto_save()
+
+    def _on_flow_layout_mode_changed(self, *_args) -> None:
+        combo = getattr(self, "flow_layout_combo", None)
+        if combo is None:
+            return
+        try:
+            cols = int(combo.currentData() or 0)
+        except (TypeError, ValueError):
+            cols = 0
+        self.flow_view.set_layout_columns(cols)
+        self._log(f"[流程图] 布局切换为：{'自动' if cols == 0 else f'{cols} 列'}")
+
+    def _on_flow_tidy(self) -> None:
+        self.flow_view.apply_auto_layout()
+        cols = self.flow_view.layout_columns()
+        self._log(f"[流程图] 已按{'自动' if cols == 0 else f' {cols} 列'}整齐排列")
+
+    # ------------------------------------------------------------------
+    # 流程图单步运行
+    # ------------------------------------------------------------------
+    def _on_flow_run_selected(self) -> None:
+        idx = self.flow_view.selected_step_index()
+        if idx < 0:
+            try:
+                row = self.table.currentRow()
+            except RuntimeError:
+                row = -1
+            idx = row if 0 <= row < len(self._items) else -1
+        if idx < 0:
+            QMessageBox.information(self, "提示", "请先在流程图中选中要运行的步骤")
+            return
+        self._on_flow_run(idx)
+
+    def _on_flow_run(self, index: int) -> None:
+        """流程图节点单步运行：普通步骤发帧/匹配；控制节点仅求值并显示判定。"""
+        if not (0 <= index < len(self._items)):
+            return
+        if self._testing:
+            QMessageBox.warning(self, "警告", "当前正在顺序测试中，请先停止测试")
+            return
+        item = self._items[index]
+        self.table.selectRow(index)
+        self.flow_view.select_step(index)
+        if item.get("flow_type") in FLOW_TYPES:
+            self._run_single_flow_control(index, item)
+        else:
+            self._on_send_single(index)
+
+    def _run_single_flow_control(self, row: int, item: dict) -> None:
+        """单步运行条件/循环节点：只做一次判定并写日志，不真正跳转/循环。"""
+        tag = f"[项 {row + 1}/{max(1, len(self._items))}]"
+        item["status"] = "测试中"
+        item["test_result"] = "未测"
+        self._refresh_table_row(row)
+        flow_type = item.get("flow_type")
+        if flow_type == "condition":
+            ok, detail = self._eval_flow_condition(item)
+            target_id = item.get("true_target") if ok else item.get("false_target")
+            target_idx = self._resolve_flow_target(target_id, row)
+            self._log(
+                f"{tag} [单步][条件分支] {item.get('name', '')}: {detail}；"
+                f"{'满足' if ok else '不满足'} → {self._step_label_of(target_idx)}"
+                "（单步仅判定，不跳转）"
+            )
+        else:
+            mode = str(item.get("loop_mode") or "count")
+            target_idx = self._resolve_flow_target(item.get("loop_start"), row)
+            if mode == "count":
+                limit = _clamp_int(
+                    item.get("loop_count"), LOOP_COUNT_RANGE[0], LOOP_COUNT_RANGE[1], 2
+                )
+                self._log(
+                    f"{tag} [单步][循环] {item.get('name', '')}: 固定次数 {limit} 次，"
+                    f"整轮运行时将跳回 {self._step_label_of(target_idx)} 并共执行 {limit} 次"
+                    "（单步仅判定，不跳转）"
+                )
+            else:
+                limit = _clamp_int(
+                    item.get("loop_max"), LOOP_MAX_RANGE[0], LOOP_MAX_RANGE[1], 10
+                )
+                ok, cdetail = self._eval_flow_condition(item)
+                action = (
+                    f"将跳回 {self._step_label_of(target_idx)}"
+                    if ok else "将退出循环，继续下一步"
+                )
+                self._log(
+                    f"{tag} [单步][循环] {item.get('name', '')}: {cdetail}；"
+                    f"上限 {limit} 次，{action}（单步仅判定，不跳转）"
+                )
+        item["status"] = "已测试"
+        item["test_result"] = "通过"
+        self._refresh_table_row(row)
+        self._update_round_status()
 
     # ------------------------------------------------------------------
     # 公共接口
@@ -3195,6 +4277,8 @@ class TestPlanWidget(QWidget):
         )
         self._items.append(item)
         self._refresh_table()
+        self._update_case_title()
+        self._refresh_case_list()
         self._log(f"[添加] {item['name']}: {self._fmt_hex(item['frame_hex'])}")
         self.item_added.emit(item["name"], item["frame_hex"])
         self._auto_save()
@@ -3205,6 +4289,8 @@ class TestPlanWidget(QWidget):
         self._stop_test()
         self._items.clear()
         self._refresh_table()
+        self._update_case_title()
+        self._refresh_case_list()
         self.log_edit.clear()
 
     # ------------------------------------------------------------------
@@ -3264,26 +4350,36 @@ class TestPlanWidget(QWidget):
         for row, item in enumerate(self._items):
             is_lua = item.get("is_lua_script", False)
             persistent = item.get("persistent", False)
+            flow_type = str(item.get("flow_type") or "")
+            is_flow = flow_type in FLOW_TYPES
             # 序号（不可编辑）
             no_item = QTableWidgetItem(str(row + 1))
             no_item.setFlags(no_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.table.setItem(row, 0, no_item)
             # 名称
             name_item = QTableWidgetItem(item["name"])
-            hints = [f"重复 {coerce_repeat_count(item.get('repeat_count'))} 次"]
-            if item.get("verdict"):
-                hints.append(f"判决 {vengine.summarize(item['verdict'])}")
+            if is_flow:
+                hints = [self._flow_summary_text(item)]
+            else:
+                hints = [f"重复 {coerce_repeat_count(item.get('repeat_count'))} 次"]
+                if item.get("verdict"):
+                    hints.append(f"判决 {vengine.summarize(item['verdict'])}")
             name_item.setToolTip(" · ".join(hints))
             self.table.setItem(row, 1, name_item)
-            # 帧内容
-            if is_lua:
+            # 帧内容 / 流程说明
+            if is_flow:
+                frame_text = self._flow_summary_text(item)
+            elif is_lua:
                 script_preview = item.get("script", "")[:60].replace("\n", " ")
                 frame_text = f"[Lua] {script_preview}..."
             else:
                 frame_text = self._fmt_hex(item["frame_hex"])
             self.table.setItem(row, 2, QTableWidgetItem(frame_text))
             # 操作按钮
-            if is_lua:
+            if is_flow:
+                send_btn = QPushButton("条件" if flow_type == "condition" else "循环")
+                set_btn(send_btn, "accent", "sm")
+            elif is_lua:
                 send_btn = QPushButton("Lua")
                 set_btn(send_btn, "accent", "sm")
             elif persistent:
@@ -3300,7 +4396,7 @@ class TestPlanWidget(QWidget):
             self.table.setCellWidget(row, 3, send_btn)
             # 发送（使用复选框项）
             send_chk = QTableWidgetItem()
-            if persistent or is_lua:
+            if persistent or is_lua or is_flow:
                 send_chk.setFlags(send_chk.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                 send_chk.setCheckState(Qt.CheckState.Unchecked)
             else:
@@ -3323,7 +4419,7 @@ class TestPlanWidget(QWidget):
             self.table.setItem(row, 5, status_item)
             # 启用匹配（使用复选框项）
             chk_item = QTableWidgetItem()
-            if persistent:
+            if persistent or is_flow:
                 chk_item.setFlags(chk_item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                 chk_item.setCheckState(Qt.CheckState.Checked)
             else:
@@ -3335,22 +4431,34 @@ class TestPlanWidget(QWidget):
                 )
             self.table.setItem(row, 6, chk_item)
             # 匹配规则（可编辑，显示带空格的 hex）
-            rule_item = QTableWidgetItem(self._fmt_hex(item.get("match_rule", "")))
-            rule_item.setFlags(rule_item.flags() | Qt.ItemFlag.ItemIsEditable)
-            self.table.setItem(row, 7, rule_item)
-            # 匹配模式
-            mode_combo = QComboBox()
-            mode_combo.addItems(MATCH_MODES)
-            mode_combo.setCurrentText(item.get("match_mode", "HEX"))
-            mode_combo.setToolTip(
-                "HEX：整帧等长比对（XX 通配）\n"
-                "HEX包含：响应报文包含该规则子串即通过（XX 仍可通配）\n"
-                "ASCII：按可见字符等长比对"
-            )
-            mode_combo.currentTextChanged.connect(
-                lambda text, r=row: self._on_match_mode_changed(r, text)
-            )
-            self.table.setCellWidget(row, 8, mode_combo)
+            if is_flow:
+                rule_item = QTableWidgetItem(
+                    "分支" if flow_type == "condition" else "循环"
+                )
+                rule_item.setFlags(rule_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self.table.setItem(row, 7, rule_item)
+                self.table.removeCellWidget(row, 8)
+                self.table.setItem(row, 8, QTableWidgetItem("—"))
+                self.table.item(row, 8).setFlags(
+                    self.table.item(row, 8).flags() & ~Qt.ItemFlag.ItemIsEditable
+                )
+            else:
+                rule_item = QTableWidgetItem(self._fmt_hex(item.get("match_rule", "")))
+                rule_item.setFlags(rule_item.flags() | Qt.ItemFlag.ItemIsEditable)
+                self.table.setItem(row, 7, rule_item)
+                # 匹配模式
+                mode_combo = QComboBox()
+                mode_combo.addItems(MATCH_MODES)
+                mode_combo.setCurrentText(item.get("match_mode", "HEX"))
+                mode_combo.setToolTip(
+                    "HEX：整帧等长比对（XX 通配）\n"
+                    "HEX包含：响应报文包含该规则子串即通过（XX 仍可通配）\n"
+                    "ASCII：按可见字符等长比对"
+                )
+                mode_combo.currentTextChanged.connect(
+                    lambda text, r=row: self._on_match_mode_changed(r, text)
+                )
+                self.table.setCellWidget(row, 8, mode_combo)
             # 测试结果（不可编辑，只设置文字颜色）
             if persistent:
                 mc = item.get("match_count", 0)
@@ -3362,8 +4470,10 @@ class TestPlanWidget(QWidget):
             self._set_result_style(result_item, result_text)
             self.table.setItem(row, 9, result_item)
             # 超时(ms)：纯文本直接填写，避免 SpinBox 上下箭头遮挡数字
-            timeout_item = QTableWidgetItem(str(item.get("timeout_ms", 2000)))
-            if persistent:
+            timeout_item = QTableWidgetItem(
+                "—" if is_flow else str(item.get("timeout_ms", 2000))
+            )
+            if persistent or is_flow:
                 timeout_item.setFlags(
                     timeout_item.flags() & ~Qt.ItemFlag.ItemIsEditable
                 )
@@ -3371,11 +4481,19 @@ class TestPlanWidget(QWidget):
                 timeout_item.setFlags(timeout_item.flags() | Qt.ItemFlag.ItemIsEditable)
             self.table.setItem(row, 10, timeout_item)
             # 响应帧（保留原始内容，方便查看标记）
-            resp_item = QTableWidgetItem(item.get("response_frame", ""))
-            resp_item.setFlags(resp_item.flags() | Qt.ItemFlag.ItemIsEditable)
+            resp_item = QTableWidgetItem(
+                self._flow_summary_text(item) if is_flow
+                else item.get("response_frame", "")
+            )
+            if is_flow:
+                resp_item.setFlags(resp_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            else:
+                resp_item.setFlags(resp_item.flags() | Qt.ItemFlag.ItemIsEditable)
+            resp_item.setToolTip(resp_item.text())
             self.table.setItem(row, 11, resp_item)
         self.table.blockSignals(False)
         self._fit_table_layout()
+        self._refresh_flow_view()
 
     def _set_status_style(self, item: QTableWidgetItem, status: str):
         if status == "测试中":
@@ -3413,6 +4531,12 @@ class TestPlanWidget(QWidget):
         col = item.column()
         if row < 0 or row >= len(self._items):
             return
+        if self._items[row].get("flow_type") in FLOW_TYPES:
+            if col == 1:
+                self._items[row]["name"] = item.text()
+                self._refresh_flow_view()
+                self._auto_save()
+            return
         if col == 1:
             self._items[row]["name"] = item.text()
         elif col == 2:
@@ -3444,6 +4568,7 @@ class TestPlanWidget(QWidget):
                 return
         elif col == 11:
             self._items[row]["response_frame"] = item.text().replace(" ", "")
+        self._refresh_flow_view()
         self._auto_save()
 
     def _on_match_mode_changed(self, row: int, text: str):
@@ -3456,7 +4581,8 @@ class TestPlanWidget(QWidget):
     # ------------------------------------------------------------------
     # 工具栏按钮
     # ------------------------------------------------------------------
-    def _open_item_dialog(self, item: dict | None = None, row=None):
+    def _open_item_dialog(self, item: dict | None = None, row=None,
+                          insert_at: int | None = None):
         """打开测试项编辑对话框（非模态；已有实例可见时只置前，不重复构造）。"""
         existing = getattr(self, "_item_dialog", None)
         if existing is not None:
@@ -3472,7 +4598,7 @@ class TestPlanWidget(QWidget):
             self,
             "_item_dialog",
             dlg,
-            lambda d, _row=row: self._apply_item_dialog_result(d, _row),
+            lambda d, _row=row, _at=insert_at: self._apply_item_dialog_result(d, _row, _at),
         )
 
     def _open_verdict_dialog(self, verdict, on_accepted):
@@ -3493,6 +4619,12 @@ class TestPlanWidget(QWidget):
         """新增测试项（**非模态**：对话框开着也能操作主窗口/复制文本）。"""
         self._open_item_dialog()
 
+    def _on_insert_item(self):
+        """在选中步骤之后插入新步骤（未选中则追加到末尾）。"""
+        row = self.table.currentRow()
+        insert_at = row + 1 if 0 <= row < len(self._items) else None
+        self._open_item_dialog(insert_at=insert_at)
+
     def _on_edit_item(self):
         row = self.table.currentRow()
         if row < 0 or row >= len(self._items):
@@ -3500,25 +4632,28 @@ class TestPlanWidget(QWidget):
             return
         self._open_item_dialog(self._items[row], row=row)
 
-    def _apply_item_dialog_result(self, dlg: "AddTestItemDialog", row):
-        """测试项编辑对话框「确定」后应用（row=None 为新增；行已不在则放弃）。"""
+    def _apply_item_dialog_result(self, dlg: "AddTestItemDialog", row,
+                                   insert_at: int | None = None):
+        """测试项编辑对话框「确定」后应用（row=None 为新增/插入；行已不在则放弃）。"""
         result = dlg.get_result()
         if not result:
             return
         if row is None:
-            item = {
-                **result,
-                "match_count": 0,
-                "test_result": "未测",
-                "status": "待测",
-            }
-            self._items.append(item)
-            if item.get("script_kind") == "lua" or item.get("is_lua_script"):
-                self._log(f"[添加] {item['name']}: [Lua脚本]")
-            elif item.get("script_kind") == "python":
-                self._log(f"[添加] {item['name']}: [Python脚本]")
+            item = coerce_item(result)
+            item["test_result"] = "未测"
+            item["status"] = "待测"
+            if insert_at is not None:
+                idx = max(0, min(int(insert_at), len(self._items)))
+                self._items.insert(idx, item)
+                self._log(f"[插入] 第 {idx + 1} 行: {item['name']}")
             else:
-                self._log(f"[添加] {item['name']}: {self._fmt_hex(item['frame_hex'])}")
+                self._items.append(item)
+                if item.get("script_kind") == "lua" or item.get("is_lua_script"):
+                    self._log(f"[添加] {item['name']}: [Lua脚本]")
+                elif item.get("script_kind") == "python":
+                    self._log(f"[添加] {item['name']}: [Python脚本]")
+                else:
+                    self._log(f"[添加] {item['name']}: {self._fmt_hex(item['frame_hex'])}")
         else:
             if not (0 <= row < len(self._items)):
                 self._log("[编辑] 目标行已不存在，放弃应用")
@@ -3526,6 +4661,7 @@ class TestPlanWidget(QWidget):
             self._items[row].update(result)
             self._log(f"[编辑] 第 {row + 1} 行: {result['name']}")
         self._refresh_table()
+        self._update_case_title()
         self._auto_save()
         self._update_bg_status()
 
@@ -3558,7 +4694,9 @@ class TestPlanWidget(QWidget):
         if not self._testing:
             self._round_total = max(1, int(self._round_count))
             self._update_round_status()
+        self._sync_active_case_meta()
         self._auto_save()
+        self._refresh_case_list()
 
     # ------------------------------------------------------------------
     # 轮次统计表
@@ -3608,14 +4746,39 @@ class TestPlanWidget(QWidget):
             return
         row = index.row()
         menu = QMenu(self)
-        act_verdict = menu.addAction("判决条件…")
-        act_edit = menu.addAction("编辑测试项…")
+        is_flow = (
+            0 <= row < len(self._items)
+            and self._items[row].get("flow_type") in FLOW_TYPES
+        )
+        act_run = None
+        if is_flow:
+            act_run = menu.addAction("▶ 运行此步骤")
+            act_edit = menu.addAction("编辑流程节点…")
+            act_verdict = None
+        else:
+            act_run = menu.addAction("▶ 单步运行此步骤")
+            act_verdict = menu.addAction("判决条件…")
+            act_edit = menu.addAction("编辑测试项…")
+        act_insert_before = menu.addAction("在此步骤之前插入测试项…")
+        act_insert_after = menu.addAction("在此步骤之后插入测试项…")
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
-        if chosen is act_verdict:
+        if chosen is None:
+            return
+        if chosen is act_insert_before:
+            self._open_item_dialog(None, insert_at=row)
+        elif chosen is act_insert_after:
+            self._open_item_dialog(None, insert_at=row + 1)
+        elif act_run is not None and chosen is act_run:
+            self.table.selectRow(row)
+            self._on_flow_run(row)
+        elif act_verdict is not None and chosen is act_verdict:
             self._on_edit_verdict_row(row)
         elif chosen is act_edit:
             self.table.selectRow(row)
-            self._on_edit_item()
+            if is_flow:
+                self._open_flow_control_dialog(row)
+            else:
+                self._on_edit_item()
 
     def _on_edit_verdict_row(self, row: int):
         """为指定行编辑判决条件（右键菜单入口；非模态，可边看主窗口边填）。"""
@@ -3668,6 +4831,7 @@ class TestPlanWidget(QWidget):
         self._refresh_table()
         self._auto_save()
         self._update_bg_status()
+        self._update_case_title()
 
     def _on_move_up(self):
         row = self.table.currentRow()
@@ -3678,6 +4842,7 @@ class TestPlanWidget(QWidget):
             )
             self._refresh_table()
             self.table.selectRow(row - 1)
+            self._refresh_flow_view()
             self._auto_save()
 
     def _on_move_down(self):
@@ -3689,6 +4854,7 @@ class TestPlanWidget(QWidget):
             )
             self._refresh_table()
             self.table.selectRow(row + 1)
+            self._refresh_flow_view()
             self._auto_save()
 
     def _on_clear_results(self):
@@ -3713,7 +4879,11 @@ class TestPlanWidget(QWidget):
         if not path:
             return
         try:
+            case = self._active_case()
+            self._sync_active_case_meta()
             payload = plan_to_payload(self._items, self._round_count, self._round_gap_ms)
+            payload["name"] = str(case.get("name") or "测试用例")
+            payload["description"] = str(case.get("description") or "")
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
             self._log(f"[导出] 已保存 {len(payload['items'])} 项到 {path}")
@@ -3729,20 +4899,34 @@ class TestPlanWidget(QWidget):
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            items, settings = plan_from_payload(data)
-            if not items and not isinstance(data, (list, dict)):
+            if not isinstance(data, (list, dict)):
                 QMessageBox.warning(
-                    self, "导入失败", "文件格式错误：应为 JSON 数组或含 items 的对象"
+                    self, "导入失败", "文件格式错误：应为 JSON 数组或含 items/cases 的对象"
                 )
                 return
-            self._items.extend(items)
-            self._round_count = settings["round_count"]
-            self._round_gap_ms = settings["round_gap_ms"]
-            self._apply_round_settings()
-            self._refresh_table()
-            self._log(f"[导入] 已从 {path} 导入 {len(items)} 项")
-            self._auto_save()
-            self._update_bg_status()
+            imported_cases, _active = cases_from_payload(data)
+            if not imported_cases:
+                QMessageBox.warning(self, "导入失败", "文件中没有可导入的测试用例")
+                return
+            # 导入为新用例追加（ID 重新分配，避免覆盖已有用例）
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            first_new_index = len(self._cases)
+            for idx, src in enumerate(imported_cases):
+                case = coerce_case({
+                    "name": src.get("name") or Path(path).stem,
+                    "description": src.get("description", ""),
+                    "steps": [item_to_dict(s) for s in src.get("steps", [])],
+                    "round_count": src.get("round_count", 1),
+                    "round_gap_ms": src.get("round_gap_ms", 0),
+                    "updated_at": stamp,
+                })
+                self._cases.append(case)
+            self._log(f"[导入] 已从 {path} 导入 {len(imported_cases)} 个用例")
+            if self.stack.currentWidget() is self.case_list_page:
+                self._refresh_case_list()
+                self._auto_save()
+            else:
+                self._open_case(first_new_index)
         except Exception as e:
             QMessageBox.critical(self, "导入失败", str(e))
 
@@ -3794,6 +4978,9 @@ class TestPlanWidget(QWidget):
         if self._testing:
             QMessageBox.warning(self, "警告", "当前正在顺序测试中，请先停止测试")
             return
+        if 0 <= row < len(self._items) and self._items[row].get("flow_type"):
+            self._open_flow_control_dialog(row)
+            return
         if not self._serial_worker:
             QMessageBox.warning(self, "错误", "串口未初始化")
             return
@@ -3810,55 +4997,32 @@ class TestPlanWidget(QWidget):
     # ------------------------------------------------------------------
     # 顺序测试控制
     # ------------------------------------------------------------------
-    def _on_start_test(self):
-        if not self._items:
-            QMessageBox.information(self, "提示", "测试列表为空")
-            return
-        if not self._serial_worker:
-            QMessageBox.warning(self, "错误", "串口未初始化")
-            return
-        if not self._serial_worker.is_open():
-            QMessageBox.warning(self, "错误", "串口未打开，请先打开串口")
-            return
-        # 读取工具栏设置（控件缺失时沿用属性值，便于 headless 测试）
-        spin = getattr(self, "spin_rounds", None)
-        if spin is not None:
-            self._round_count = _clamp_int(
-                spin.value(), ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1], ROUND_COUNT_DEFAULT
-            )
-        spin_gap = getattr(self, "spin_round_gap", None)
-        if spin_gap is not None:
-            self._round_gap_ms = _clamp_int(
-                spin_gap.value(), ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1],
-                ROUND_GAP_MS_DEFAULT,
-            )
-        self._round_total = max(1, int(self._round_count))
-        self._testing = True
-        self._stop_requested = False
-        self._test_start_time = datetime.now()  # 记录测试开始时间
-        self.btn_start.setEnabled(False)
-        self.btn_stop.setEnabled(True)
-        self._current_test_index = 0
-        self._attempt_index = 0
-        self._attempt_total = 1
-        self._run_history = []
-        self._round_stats = []
-        self._clear_round_table()
+    def _prepare_active_case_for_run(self) -> None:
+        """启动/切换到某个用例时：重置该用例后台监听计数并输出运行日志。"""
         # 重置后台监听计数，强制启用匹配
         for p in self._items:
             if p.get("persistent"):
                 p["match_count"] = 0
                 p["match_enabled"] = True
+        self._flow_loop_state = {}
+        self._flow_transitions = 0
+        self._last_step_result = "未测"
+        self._last_received_hex = ""
+        case = self._active_case()
+        queue_n = len(self._run_queue) if self._run_queue else 1
+        idx = (self._run_queue_index + 1) if self._run_queue_index >= 0 else 1
         self._log("=" * 40)
         self._log(
             f"[测试开始] 整表 {self._round_total} 轮"
             + (f"，轮间间隔 {self._round_gap_ms}ms" if self._round_gap_ms else "")
             + "，顺序执行测试项..."
         )
+        if queue_n > 1:
+            self._log(
+                f"[用例 {idx}/{queue_n}] {case.get('name', '未命名用例')}"
+                f" · 测试次数 {self._round_total} 轮"
+            )
         self._update_bg_status()
-        # 重置 Lua 测试变量
-        self._test_vars = {}
-        # 列出后台监听项
         bg_items = [
             f"#{i + 1} {p['name']}"
             for i, p in enumerate(self._items)
@@ -3873,6 +5037,85 @@ class TestPlanWidget(QWidget):
         ]
         if bg_no_match:
             self._log(f"[后台监听] 警告: 已强制启用匹配: {', '.join(bg_no_match)}")
+
+    def _advance_run_queue(self) -> None:
+        """当前用例全部轮次跑完后：切到下一个勾选用例，否则收尾。"""
+        if self._stop_requested or not self._testing:
+            return
+        if self._run_queue and self._run_queue_index + 1 < len(self._run_queue):
+            self._run_queue_index += 1
+            next_id = self._run_queue[self._run_queue_index]
+            case = self._activate_case_by_id(next_id)
+            if case is None:
+                self._advance_run_queue()
+                return
+            self._round_total = max(1, int(self._round_count))
+            self._prepare_active_case_for_run()
+            self._begin_round(0)
+            return
+        self._finish_test()
+
+    def _on_start_test(self):
+        if not self._serial_worker:
+            QMessageBox.warning(self, "错误", "串口未初始化")
+            return
+        if not self._serial_worker.is_open():
+            QMessageBox.warning(self, "错误", "串口未打开，请先打开串口")
+            return
+        # 读取用例页运行控制设置（控件缺失时沿用属性值，便于 headless 测试）
+        spin = getattr(self, "spin_rounds", None)
+        if spin is not None:
+            self._round_count = _clamp_int(
+                spin.value(), ROUND_COUNT_RANGE[0], ROUND_COUNT_RANGE[1], ROUND_COUNT_DEFAULT
+            )
+        spin_gap = getattr(self, "spin_round_gap", None)
+        if spin_gap is not None:
+            self._round_gap_ms = _clamp_int(
+                spin_gap.value(), ROUND_GAP_RANGE_MS[0], ROUND_GAP_RANGE_MS[1],
+                ROUND_GAP_MS_DEFAULT,
+            )
+        self._sync_active_case_meta()
+        # 收集用例列表里勾选「执行」的用例（按列表顺序）
+        table = getattr(self, "case_table", None)
+        checked_ids = self._checked_case_ids()
+        if table is not None and not checked_ids:
+            QMessageBox.information(self, "提示", "请先勾选「执行」列中要运行的用例")
+            return
+        if not checked_ids:
+            case = self._active_case()
+            checked_ids = [str(case.get("id"))]
+        run_cases: list[tuple[str, dict]] = []
+        for cid in checked_ids:
+            for case in self._cases:
+                if str(case.get("id")) == cid:
+                    if case.get("steps"):
+                        run_cases.append((cid, case))
+                    break
+        if not run_cases:
+            QMessageBox.information(self, "提示", "勾选的用例没有测试步骤")
+            return
+        self._run_queue = [cid for cid, _c in run_cases]
+        self._run_queue_index = 0
+        self._activate_case_by_id(self._run_queue[0])
+        self._round_total = max(1, int(self._round_count))
+        self._testing = True
+        self._stop_requested = False
+        self._test_start_time = datetime.now()  # 记录测试开始时间
+        self.btn_start.setEnabled(False)
+        self.btn_stop.setEnabled(True)
+        self._current_test_index = 0
+        self._attempt_index = 0
+        self._attempt_total = 1
+        self._run_history = []
+        self._round_stats = []
+        self._clear_round_table()
+        self._test_vars = {}
+        if len(self._run_queue) > 1:
+            names = "、".join(
+                str(c.get("name") or "未命名用例") for _cid, c in run_cases
+            )
+            self._log(f"[测试开始] 将依次执行 {len(self._run_queue)} 个勾选用例：{names}")
+        self._prepare_active_case_for_run()
         self._begin_round(0)
 
     def _on_stop_test(self):
@@ -3890,6 +5133,8 @@ class TestPlanWidget(QWidget):
         self._testing = False
         self._waiting_for_response = False
         self._any_frame_received = False
+        self._run_queue = []
+        self._run_queue_index = -1
         self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         if 0 <= self._current_test_index < len(self._items):
@@ -3916,6 +5161,9 @@ class TestPlanWidget(QWidget):
         self._attempt_index = 0
         self._attempt_total = 1
         self._round_started_at = datetime.now()
+        self._flow_loop_state = {}
+        self._flow_transitions = 0
+        self._last_step_result = "未测"
         for item in self._items:
             item["test_result"] = "未测"
             item["status"] = "待测"
@@ -3963,6 +5211,9 @@ class TestPlanWidget(QWidget):
             self._end_round()
             return
         item = self._items[self._current_test_index]
+        if item.get("flow_type") in FLOW_TYPES:
+            self._run_flow_control(self._current_test_index, item)
+            return
         self._attempt_index = 0
         # 重复次数：帧类与 Python 脚本按 repeat_count；Lua 项每轮一次（不回归）
         kind = item.get("script_kind") or ("lua" if item.get("is_lua_script") else "")
@@ -3986,6 +5237,7 @@ class TestPlanWidget(QWidget):
             item["status"] = "已测试"
             item["test_result"] = result
             self._refresh_table_row(row)
+        self._last_step_result = result
         self._run_history.append(
             {
                 "round": self._round_index + 1,
@@ -4032,13 +5284,157 @@ class TestPlanWidget(QWidget):
         self._attempt_index = 0
         self._execute_next()
 
+    # ------------------------------------------------------------------
+    # 流程控制节点执行（条件分支 / 循环跳转）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _cond_result_matches(expected: Any, actual: str) -> bool:
+        key = str(expected or "pass")
+        if key == "pass":
+            return actual in ("通过", "延时到")
+        if key == "fail":
+            return actual in ("失败", "超时")
+        return actual == key
+
+    def _eval_flow_condition(self, item: dict) -> tuple[bool, str]:
+        """求值控制节点的条件 → (是否满足, 中文说明)；无法判定按“不满足”处理并写明原因。"""
+        mode = str(item.get("cond_mode") or "result")
+        if mode == "result":
+            expected = item.get("cond_result", "pass")
+            actual = str(self._last_step_result or "未测")
+            ok = self._cond_result_matches(expected, actual)
+            expected_text = {
+                "pass": "通过/延时到", "fail": "失败/超时",
+            }.get(str(expected), str(expected))
+            return ok, (
+                f"上一步结果={actual}，期望={expected_text} → "
+                f"{'满足' if ok else '不满足'}"
+            )
+        verdict = vengine.normalize_verdict(item.get("condition"))
+        if not verdict:
+            return False, "应答字段条件未设置 → 按不满足处理"
+        frame_hex = str(getattr(self, "_last_received_hex", "") or "")
+        if not frame_hex:
+            return False, "尚无应答报文可解析 → 按不满足处理"
+        if self._parse_dict_provider is None:
+            return False, "未注入解析器，无法判定 → 按不满足处理"
+        try:
+            parse_result = self._parse_dict_provider(frame_hex)
+        except Exception as exc:  # noqa: BLE001
+            return False, f"解析异常（{type(exc).__name__}: {exc}）→ 按不满足处理"
+        res = vengine.evaluate(verdict["conditions"], verdict["logic"], parse_result)
+        summary = vengine.summarize(verdict)
+        detail = "；".join(res.lines or [])
+        ok = res.ok is True
+        return ok, (
+            f"应答条件[{summary}] → {'满足' if ok else '不满足'}"
+            + (f"（{detail}）" if detail else "")
+        )
+
+    def _resolve_flow_target(self, target_id: Any, current_row: int) -> int:
+        """解析跳转目标 → 步骤索引（len(_items) 表示结束本轮）。"""
+        target = str(target_id or "")
+        if target == FLOW_TARGET_END:
+            return len(self._items)
+        if not target:
+            return current_row + 1
+        for i, it in enumerate(self._items):
+            if str(it.get("step_id") or "") == target:
+                return i
+        self._log(f"[流程] 目标步骤已不存在（{target}），按继续下一步处理")
+        return current_row + 1
+
+    def _step_label_of(self, index: int) -> str:
+        if 0 <= index < len(self._items):
+            return f"第 {index + 1} 步「{self._items[index].get('name', '')}」"
+        return "结束本轮"
+
+    def _run_flow_control(self, row: int, item: dict) -> None:
+        """执行条件分支 / 循环跳转节点（同步完成，不占用超时）。"""
+        if self._stop_requested or not self._testing:
+            return
+        self._flow_transitions += 1
+        if self._flow_transitions > FLOW_MAX_TRANSITIONS:
+            item["status"] = "已测试"
+            item["test_result"] = "失败"
+            self._refresh_table_row(row)
+            self._log(
+                f"[流程] 控制节点跳转次数超过上限 {FLOW_MAX_TRANSITIONS}，"
+                "疑似分支/循环配置成死循环，已中止本轮"
+            )
+            self._end_round(aborted=True)
+            self._finish_test()
+            return
+        item["status"] = "测试中"
+        self._refresh_table_row(row)
+        tag = self._attempt_tag(row)
+        flow_type = item.get("flow_type")
+        next_row = row + 1
+        jump_row = next_row
+        jump_desc = "继续下一步"
+
+        if flow_type == "condition":
+            ok, detail = self._eval_flow_condition(item)
+            target_id = item.get("true_target") if ok else item.get("false_target")
+            jump_row = self._resolve_flow_target(target_id, row)
+            jump_desc = (
+                f"条件{'满足' if ok else '不满足'} → {self._step_label_of(jump_row)}"
+            )
+            self._log(f"{tag} [条件分支] {item.get('name', '')}: {detail}；{jump_desc}")
+        else:
+            key = str(item.get("step_id") or f"idx{row}")
+            state = self._flow_loop_state.setdefault(key, {"iters": 0})
+            mode = str(item.get("loop_mode") or "count")
+            if mode == "count":
+                limit = _clamp_int(
+                    item.get("loop_count"), LOOP_COUNT_RANGE[0], LOOP_COUNT_RANGE[1], 2
+                )
+                state["iters"] += 1
+                iters = state["iters"]
+                should_jump = iters < limit
+                detail = f"固定次数 {iters}/{limit}"
+                exit_text = f"已完成 {iters}/{limit} 次 → 继续下一步"
+            else:
+                limit = _clamp_int(
+                    item.get("loop_max"), LOOP_MAX_RANGE[0], LOOP_MAX_RANGE[1], 10
+                )
+                state["iters"] += 1
+                iters = state["iters"]
+                ok, cdetail = self._eval_flow_condition(item)
+                should_jump = ok and iters < limit
+                detail = f"条件循环 第 {iters}/{limit} 次：{cdetail}"
+                if ok and iters >= limit:
+                    exit_text = f"已达最大循环次数 {limit} → 继续下一步"
+                elif ok:
+                    exit_text = f"条件满足，第 {iters}/{limit} 次 → 跳回"
+                else:
+                    exit_text = f"条件不满足，第 {iters}/{limit} 次 → 退出循环"
+            if should_jump:
+                jump_row = self._resolve_flow_target(item.get("loop_start"), row)
+                jump_desc = f"跳回 {self._step_label_of(jump_row)}"
+                self._log(f"{tag} [循环] {item.get('name', '')}: {detail}；{jump_desc}")
+            else:
+                self._flow_loop_state.pop(key, None)
+                jump_row = row + 1
+                jump_desc = exit_text if mode == "condition" else f"{detail} → 继续下一步"
+                self._log(f"{tag} [循环] {item.get('name', '')}: {jump_desc}")
+
+        item["status"] = "已测试"
+        item["test_result"] = "通过"
+        self._refresh_table_row(row)
+        self._attempt_index = 0
+        self._current_test_index = jump_row
+        self._update_round_status()
+        self._execute_next()
+
     def _end_round(self, aborted: bool = False):
         """一轮跑完（或失败时停止而中止）：记统计、写日志、按需进入下一轮。"""
         round_no = self._round_index + 1
         started = self._round_started_at or datetime.now()
         elapsed = max(0.0, (datetime.now() - started).total_seconds())
         active = [
-            (idx, it) for idx, it in enumerate(self._items) if not it.get("persistent")
+            (idx, it) for idx, it in enumerate(self._items)
+            if not it.get("persistent") and not it.get("flow_type")
         ]
         counts = {"通过": 0, "失败": 0, "超时": 0, "延时到": 0, "未测": 0, "忽略": 0}
         first_fail = ""
@@ -4077,7 +5473,7 @@ class TestPlanWidget(QWidget):
             else:
                 self._begin_round(self._round_index + 1)
             return
-        self._finish_test()
+        self._advance_run_queue()
 
     def _ensure_round_gap_timer(self) -> QTimer:
         if self._round_gap_timer is None:
@@ -4093,6 +5489,8 @@ class TestPlanWidget(QWidget):
 
     def _finish_test(self):
         self._testing = False
+        self._run_queue = []
+        self._run_queue_index = -1
         self._test_end_time = datetime.now()  # 记录测试结束时间
         if self._round_gap_timer is not None and self._round_gap_timer.isActive():
             self._round_gap_timer.stop()
@@ -4711,7 +6109,7 @@ class TestPlanWidget(QWidget):
 
     def shutdown(self):
         """主窗口关闭时收尾：浮动窗口停靠 + 非模态对话框关闭 + 日志文件落尾关闭（幂等）。"""
-        for attr in ("_item_dialog", "_verdict_dialog"):
+        for attr in ("_item_dialog", "_verdict_dialog", "_flow_dialog"):
             dlg = getattr(self, attr, None)
             if dlg is not None:
                 try:
@@ -4957,6 +6355,25 @@ class TestPlanWidget(QWidget):
         if row < 0 or row >= len(self._items):
             return
         item = self._items[row]
+        if item.get("flow_type") in FLOW_TYPES:
+            self.table.blockSignals(True)
+            self.table.item(row, 0).setText(str(row + 1))
+            self.table.item(row, 1).setText(item["name"])
+            status_item = self.table.item(row, 5)
+            status_text = item.get("status", "待测")
+            status_item.setText(status_text)
+            self._set_status_style(status_item, status_text)
+            result_item = self.table.item(row, 9)
+            result_text = item.get("test_result", "未测")
+            result_item.setText(result_text)
+            self._set_result_style(result_item, result_text)
+            summary = self._flow_summary_text(item)
+            if self.table.item(row, 2) is not None:
+                self.table.item(row, 2).setText(summary)
+            if self.table.item(row, 11) is not None:
+                self.table.item(row, 11).setText(summary)
+            self.table.blockSignals(False)
+            return
         self.table.blockSignals(True)
         # 序号
         self.table.item(row, 0).setText(str(row + 1))
@@ -5056,12 +6473,17 @@ class TestPlanWidget(QWidget):
     def restyle_for_theme(self, dark: bool) -> None:
         """切深浅主题：勾选框胶囊/表格勾选框/后台状态徽章（其余交给 QSS）。"""
         self._dark = bool(dark)
+        self._flow_dark = bool(dark)
         try:
             self._apply_stop_on_fail_style()
             self._apply_parse_traffic_style()
             self._apply_table_check_style()
             self._update_bg_status()
             self._fit_table_layout()
+            flow = getattr(self, "flow_view", None)
+            if flow is not None:
+                flow.set_theme(self._flow_dark)
+            self._unify_page_button_heights()
         except RuntimeError:
             pass
 
@@ -5122,38 +6544,58 @@ class TestPlanWidget(QWidget):
     # 自动持久化
     # ------------------------------------------------------------------
     def set_file_path(self, file_path: Path | None = None):
-        """动态更新配置文件路径并重新加载"""
+        """动态更新配置文件路径并重新加载（重置为默认用例后加载新文件）"""
         self._file_path = file_path or TEST_PLAN_PATH
-        self._items.clear()
+        self._cases = [coerce_case({"name": "默认测试用例"})]
+        self._current_case_id = self._cases[0]["id"]
+        self._items = self._cases[0]["steps"]
+        self._round_count = ROUND_COUNT_DEFAULT
+        self._round_gap_ms = ROUND_GAP_MS_DEFAULT
+        self._apply_round_settings()
+        self._refresh_case_list()
         self._refresh_table()
+        self._update_case_title()
         self._auto_load()
 
     def _auto_save(self):
-        """自动保存当前方案到配置指定的文件"""
+        """自动保存全部用例到配置指定的文件（顶层保持 v2 兼容字段）"""
         try:
-            payload = plan_to_payload(self._items, self._round_count, self._round_gap_ms)
+            self._sync_active_case_meta()
+            case = self._active_case()
+            case["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            payload = cases_to_payload(self._cases, self._current_case_id)
             with open(self._file_path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
         except Exception as e:
             print(f"[测试方案自动保存失败] {e}")
 
     def _auto_load(self):
-        """自动加载配置指定路径的方案"""
+        """自动加载配置指定路径的方案（兼容旧 v2/数组，自动包装为默认用例）"""
         if not self._file_path.exists():
+            self._refresh_case_list()
+            self._update_case_title()
             return
         try:
             with open(self._file_path, encoding="utf-8") as f:
                 data = json.load(f)
-            items, settings = plan_from_payload(data)
-            if not items and not isinstance(data, (list, dict)):
+            if not isinstance(data, (list, dict)):
                 return
-            self._items = items
-            self._round_count = settings["round_count"]
-            self._round_gap_ms = settings["round_gap_ms"]
+            cases, active_id = cases_from_payload(data)
+            if not cases:
+                return
+            self._cases = cases
+            self._current_case_id = active_id
+            case = self._active_case()
+            self._items = case["steps"]
+            self._round_count = case["round_count"]
+            self._round_gap_ms = case["round_gap_ms"]
             self._apply_round_settings()
             self._refresh_table()
+            self._refresh_case_list()
+            self._update_case_title()
             self._log(
-                f"[自动加载] 已从 {self._file_path.name} 加载 {len(self._items)} 项"
+                f"[自动加载] 已从 {self._file_path.name} 加载 {len(self._cases)} 个用例"
+                f"（当前：{case.get('name', '未命名用例')}，{len(self._items)} 项）"
                 + (
                     f"（整表 {self._round_count} 轮 / 轮间 {self._round_gap_ms}ms）"
                     if self._round_count > 1 or self._round_gap_ms

@@ -60,7 +60,7 @@ class ProtocolSpec:
     # 单帧输入 hex 按 4 字节一组端序翻转后再解析
     has_reverse_4byte: bool = False
     # 批量提取策略
-    extract_strategy: str = "line"  # ft12_68 | dlt698_45 | generic | hdlc | line | wrapper | csg_line | gw_line_min4
+    extract_strategy: str = "line"  # ft12_68 | dlt645 | dlt698_45 | generic | hdlc | line | wrapper | csg_line | gw_line_min4
     # 校验器类路径（延迟 import）
     validator_class: Optional[str] = None
     # _get_current_parser 包装方式
@@ -166,7 +166,7 @@ _PROTOS: Tuple[ProtocolSpec, ...] = (
         preset_mode="dlt645",
         has_dlt645_sim=True,
         has_dlt645_test=True,
-        extract_strategy="line",
+        extract_strategy="dlt645",
         validator_class="validator.dlt645_validator:DLT645Validator",
         parser_wrapper="dlt645",
     ),

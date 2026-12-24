@@ -15,6 +15,10 @@ from dlt645_data_codec import (
 )
 from dlt645_pv_ext import merge_pv_di_map, is_pv_di, parse_pv_di
 from dlt645_net_info_ext import merge_net_info_di_map, is_net_info_di, parse_net_info
+from dlt645_sd_switch_ext import (
+    merge_switch_di_map, is_switch_di, parse_switch_di,
+)
+from dlt645_south_curve_ext import merge_south_curve_di_map
 from dlt645_csg21_di import merge_csg21_di_map, csg21_lookup
 from dlt645_csg21_decode import decode_body as decode_csg21_body
 from dlt645_pv_wireless import (
@@ -43,8 +47,9 @@ class DLT645Parser:
         try:
             with open(json_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-                merged = merge_net_info_di_map(
-                    merge_wireless_di_map(merge_pv_di_map(data.get('di_map', {}))))
+                merged = merge_south_curve_di_map(merge_switch_di_map(
+                    merge_net_info_di_map(merge_wireless_di_map(
+                        merge_pv_di_map(data.get('di_map', {}))))))
                 # 南网21 智能电能表通信协议数据项（dlt645_csg21_di，生成物）：
                 # 只补既有表没有的 DI，绝不覆盖标准条目（冲突数由 merge 返回，忽略但保留可查）
                 merged, _csg21_conflicts = merge_csg21_di_map(merged)
@@ -53,10 +58,12 @@ class DLT645Parser:
             print(f"加载 DLT645 DI 映射表失败: {e}")
             # 返回基本 DI 映射作为后备
             fallback, _csg21_conflicts = merge_csg21_di_map(
-                merge_net_info_di_map(merge_wireless_di_map(merge_pv_di_map({
-                    "00010000": {"name": "当前正向有功总电能", "unit": "kWh", "data_type": "XXXXXX.XX", "length": 4},
-                    "00020000": {"name": "当前反向有功总电能", "unit": "kWh", "data_type": "XXXXXX.XX", "length": 4},
-                }))))
+                merge_south_curve_di_map(merge_switch_di_map(
+                    merge_net_info_di_map(merge_wireless_di_map(
+                        merge_pv_di_map({
+                            "00010000": {"name": "当前正向有功总电能", "unit": "kWh", "data_type": "XXXXXX.XX", "length": 4},
+                            "00020000": {"name": "当前反向有功总电能", "unit": "kWh", "data_type": "XXXXXX.XX", "length": 4},
+                        }))))))
             return fallback
 
     @staticmethod
@@ -310,6 +317,17 @@ class DLT645Parser:
             except Exception as e:
                 net_info_rows = [('  └ ⚠ 入网信息解析异常', str(e), '已回退显示原始数据')]
 
+        # 山东量测开关载波模块（正泰 V1.0）：下挂电表地址列表 DI 02810000
+        switch_rows = None
+        if is_switch_di(result['di_code']):
+            try:
+                switch_rows, switch_name = parse_switch_di(
+                    result['di_code'], ctrl, result['data'])
+                if switch_name:
+                    result['di_desc'] = switch_name
+            except Exception as e:
+                switch_rows = [('  └ ⚠ 量测开关扩展解析异常', str(e), '已回退显示原始数据')]
+
         # 光伏协议转换单元 DL/T645-2007 扩展协议（附件1 §D.1 三张表）：按 DI 分派深度解析
         pv_rows = None
         if is_pv_di(result['di_code']) and not is_wireless_di(result['di_code']):
@@ -431,6 +449,12 @@ class DLT645Parser:
             elif net_info_rows is not None:
                 # 入网信息：逐字段深度解析（契约同 LME 行列表）
                 result['fields'].extend(net_info_rows)
+                if body:
+                    result['fields'].append(('数据内容(原始)', body.hex().upper(),
+                                             '减33H后原始数据（备查）'))
+            elif switch_rows is not None:
+                # 量测开关单元下挂电表地址列表：逐项展开地址 + 协议类型
+                result['fields'].extend(switch_rows)
                 if body:
                     result['fields'].append(('数据内容(原始)', body.hex().upper(),
                                              '减33H后原始数据（备查）'))

@@ -1,9 +1,9 @@
 """
 DLT645-2007 数据标识(DI)查询模块
 
-数据源：`dlt645_di.json`（生成物，勿手改） + 光伏协议转换单元扩展协议 DI
-（`dlt645_pv_ext.PV_DI_MAP`，经 `merge_pv_di_map` 合并 —— 与解析器同一函数，
-单一来源：桌面查询页与 Reflex Web 查询页均读本模块）。
+数据源：`dlt645_di.json`（生成物，勿手改） + 各扩展 DI（光伏协议转换单元、入网信息、
+量测开关、南网负荷曲线功率因数），均经对应 merge_* 函数与解析器同一来源合并；
+桌面查询页与 Reflex Web 查询页均读本模块。
 """
 
 from atomic_io import atomic_write_json
@@ -15,6 +15,8 @@ from typing import List, Tuple, Optional
 from app_paths import data_path
 from dlt645_pv_ext import merge_pv_di_map
 from dlt645_net_info_ext import merge_net_info_di_map
+from dlt645_sd_switch_ext import merge_switch_di_map
+from dlt645_south_curve_ext import merge_south_curve_di_map
 
 
 
@@ -43,9 +45,12 @@ class DLT645DILookup:
         else:
             print("DLT645 DI 映射表不存在，仅加载光伏扩展协议 DI")
 
-        # 并入光伏协议转换单元 DL/T645-2007 扩展协议 DI（dlt645_pv_ext.PV_DI_MAP）
-        # 与入网信息 DI（dlt645_net_info_ext.NET_INFO_DI_MAP）—— 与解析器同一份来源
-        standard_dis = merge_net_info_di_map(merge_pv_di_map(standard_dis))
+        # 并入光伏协议转换单元扩展协议 DI（dlt645_pv_ext.PV_DI_MAP）、入网信息
+        # （dlt645_net_info_ext.NET_INFO_DI_MAP）、量测开关扩展
+        # （dlt645_sd_switch_ext.SWITCH_DI_MAP）与南网负荷曲线功率因数
+        # （dlt645_south_curve_ext.SOUTH_CURVE_PF_DI_MAP）—— 与解析器同一份来源
+        standard_dis = merge_south_curve_di_map(merge_switch_di_map(
+            merge_net_info_di_map(merge_pv_di_map(standard_dis))))
 
         # 加载自定义DI
         custom_dis = self._load_custom_di()

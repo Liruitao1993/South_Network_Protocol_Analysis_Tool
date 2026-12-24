@@ -124,8 +124,8 @@ from theme_settings import ThemeManager, ThemeSettingsDialog
 #: 目前只有 698.45（协议8）实现了 parse_to_table(..., verify=False)。
 TOLERANT_PARSE_PROTOCOLS = {8}
 
-APP_VERSION = "1.26.46"
-BUILD_DATE = "2026-12-15"  # 编译日期，每次打包前更新
+APP_VERSION = "1.26.48"
+BUILD_DATE = "2026-12-24"  # 编译日期，每次打包前更新
 
 # 作者 GitHub 仓库地址 —— 「关于」对话框 Star 按钮的**唯一来源**。
 # 改地址只改这一处（按钮文案/提示/跳转都读它，不要在别处再写死一份）。
@@ -166,6 +166,90 @@ _WINDOW_STATE_TABLES = (
 )
 
 CHANGELOG = [
+    (
+        "1.26.48",
+        "2026-12-24",
+        [
+            "**协议6 新增山东量测开关扩展 DI `02810000`（下挂电表地址列表）**：依据 "
+            "`协议文档/6.645协议/山东量测开关载波模块开发技术要求-正泰-v20241104.docx`"
+            "（已同步转 `.md`）与 `协议文档/11.HDC协议/2024年2批HDC模块即装即采增补协议要求(山东).md`，"
+            "新增纯逻辑 `dlt645_sd_switch_ext.py`：读请求（11H，数据域仅 4B DI）明确显示「无（读请求）」；"
+            "应答（91H）按 `M(1B) + M×(6B 通信地址 + 1B 协议类型)` 逐台展开（地址为 BCD 低字节在前，M≤32）；"
+            "协议类型按即装即采增补口径 `00H 透明传输 / 02H DL/T645-2007 / 03H DL/T698.45`，其余标保留/未知。"
+            "长度不足、残记录、数量超限、非 BCD 地址与多余字节均输出 `⚠` 告警；DI 表经 `merge_switch_di_map()` "
+            "接入解析器与 `dlt645_di_lookup` 查询页（可按 02810000 或「量测开关」搜索）。"
+            "回归：新增 `test/test_dlt645_sd_switch_ext.py`（75 项：截图读请求、文档 14 台应答原帧、GUI 转表、"
+            "查询页与边界矩阵），登记 `release_check.CORE_TESTS`。",
+            "**协议6 批量解析支持从混杂日志中自证抽取 DLT645 帧**：协议6 `extract_strategy` 由 `line`（整行原样交解析、"
+            "带时间戳/`C2C[3] mrd:mr[13]:` 前缀即全部异常）改为 `dlt645`，新增唯一纯逻辑实现 "
+            "`frame_deframe.extract_dlt645_frames`（双 68H + 整帧 `L+12` + 末字节 `16H` 自证，数据域内 `0x16` 不误截；"
+            "按连续 hex 段各自偶数配对拼接，防前缀奇数个 hex 字母造成半字节错位；坏长度帧不吞后续好帧；一行多帧粘包/空格分隔/`0x` 前缀兼容）。"
+            "桌面批量输入在 hex 清洗前以原文抽帧（`raw_for_frames` 含已回填的预处理结果）、找不到 645 帧时回落原「一行一帧」；"
+            "共享 `batch_core` 与 Web `web_utils` / 批量执行同源接入；文件加载与剪贴板粘贴预览帧数改按当前协议提取器统计。"
+            "协议6 批量摘要统一为 `batch_core.dlt645_summary`（桌面/Web/共享同源：`表号 | 控制码简述 | DI 名称=值` 或 `异常:ERR`）。"
+            "回归：新增 `test/test_dlt645_batch_log_extract.py`（现场 25 行原样日志 25/25 提取且 CS 全过、端到端批量解析）并登记 `release_check.GUI_TESTS`。",
+            "**协议0 深度解析与批量业务摘要/过滤升级**（用户要求「摘要直接看清是抄读数据、曲线还是事件内容，能搜到/筛出停电事件，不只完善停电」）："
+            "① 解析深化：修正 `DI_COMBINATION_MAP` 把 `0502`/`0503` 同写成「上报从节点」为 `上报从节点事件`/`上报从节点信息`；"
+            "按 `1-1.md` 表45 把事件正文按 `[类型(1B)+地址(6B)]×N`（7B/组，多节点不再把下一组类型字节吃进取址）分组解析，"
+            "补 `类型` 的 `01采集器 / 02采集器下接电表`；`E8 05 05 12` 事件扩展与 `0502` 共用 `_parse_event_body` 深度展开；"
+            "`0502` 长度域兼容 PLUZ 2B 自证（1B 不吻合保持 1B 并在说明标注长度不符）；确认帧「等待时间」补 `十进制` 使解析值不再显示 `-`。"
+            "② 摘要与类型单源 `batch_core.south_summary` / `south_type_name`（桌面 `_summary_core`/`_get_frame_type_name`/`batch_core` 与 Web `_frame_summary_core` 共用，"
+            "内层 645/698 的 DI/OAD 后缀仍由 `summary_item_ids` 追加）：事件直接写 `事件:停电事件 | 电表:地址`（多节点逐组列出类型与地址）、"
+            "任务数据带 `任务ID + 内层长度 + 内层DI值`、负荷曲线带 `起点/点数/间隔/数据项名(DI)`、任务状态带 `成功/失败(原因)`、否认带错误原因，通用参数应答按语义优先级挑关键字段。"
+            "③ 批量过滤栏改**两行紧凑布局**并新增「业务过滤」下拉（默认「全部业务」不生效，解析后按当前 `协议/类型` 动态填充，如停电事件/上电事件/负荷曲线，选中即隐藏其它行，"
+            "可与关键词、状态筛选叠加）；第 1 行只放搜索框 + 状态 + 计数、第 2 行放业务过滤 + 按类型全选，避免窄屏或计数文字长时压没搜索框"
+            "（实测带计数文字下 1366 宽搜索框 326px / 1280 宽 287px，无重叠）。搜索框支持**空格分隔多关键词 AND**（单关键词行为与既有契约完全一致），"
+            "placeholder/tooltip 同步说明；「按类型全选」复用细分类型列。新增 `test/test_south_deep_summary_filter.py`（65 项）并登记 `release_check.GUI_TESTS`。",
+            "**修复协议0/协议6 南网645功率因数 DI 显示「未知数据项」**：协议0 负荷曲线 `curve_di_map` "
+            "补齐总项 `(0x03,0x00)` 总有功功率、`(0x04,0x00)` 总无功功率、`(0x05,0x00)` 总功率因数"
+            "（A/B/C 相与 `FF` 数据块原有映射）；协议6 新增纯逻辑 `dlt645_south_curve_ext.py`，"
+            "按 `1-1.md` / `低压电力线宽带载波深化应用技术手册v1.1.md` 表62 补入南网负荷曲线功率因数 "
+            "`06120500` 总功率因数、`06120501`~`03` A/B/C 功率因数、`061205FF` 功率因数曲线数据块"
+            "（格式 `X.XXX`、单项 2 字节），经 `merge_south_curve_di_map()` 接入解析器 `_load_di_map()` "
+            "与 `dlt645_di_lookup` 查询页（不覆盖既有条目、不改生成物 `dlt645_di.json`）。"
+            "回归：新增 `test/test_dlt645_south_curve_pf.py`（18 项），登记 `release_check.CORE_TESTS`。",
+            "**协议0 负荷曲线数据点按表62格式与单位解码**：`_parse_load_curve_data` 不再直接输出原始 HEX，"
+            "改为复用 `dlt645_data_codec.decode_value` 按 DI 的数据格式（`XXX.X`/`XXX.XXX`/`XX.XXXX`/"
+            "`X.XXX`/`XXXXXX.XX`）与单位（V/A/kW/kvar/kWh/kvarh）逐点展示，例如 A相电流 `030000` → "
+            "`0.003 A`、总功率因数 `0010` → `1.000`；`FF` 数据块按总/分相或各电能子项分别解码并带各自单位，"
+            "全 FF 点显示「无数据」、块内单个 FF 子项显示「无数据」、非法 BCD 回退原始 HEX；`数据` 行与"
+            "`数据点` 原始值列仍保留原始 HEX，`数据点` 解析值列展示带单位的解码值。"
+            "回归：`test/test_dlt645_south_curve_pf.py` 扩展至 34 项（含截图同款完整帧端到端）。",
+        ],
+    ),
+    (
+        "1.26.47",
+        "2026-12-23",
+        [
+            "**协议10（国网新一代双模）按 V6 讨论修订稿（20260723）全量对齐**：帧类型 1 改称「信道评估帧」；"
+            "数据帧（表7）按新位布局重排 —— FC符号数改到字节9 bit4-5（0标准FC/1长FC/2短FC），"
+            "载荷子载波加载模式标识改到字节10 bit0-1（0静态加载/1动态功率加载/2动态比特加载），"
+            "载荷调制参数按加载模式区分 TMI 编号与物理块规格编号，加密标志位移到字节10 bit7，"
+            "PB物理块个数/广播/重传/频段标识依次改到字节11 bit0-1/2/3/4-6，子载波配置表ID标识=字节11 bit7（1bit），"
+            "载荷增益=字节12 bit0-3（4bit）；其余帧类型同步 —— 信标帧（表5）分集拷贝模式→载荷传输模式、FC符号数改 1bit；"
+            "信道评估帧（表9）改名/FC符号数/扩展目的TEI→保留；OFDMA下行帧（表10）/TDA下行帧（表12）由「原始数据」改为逐字段解析；"
+            "选择确认帧（表14/表15）补齐 BRUSNR 反馈标志/接收状态/信道质量/扩展帧类型并按 bit0 区分 SNR 反馈版；"
+            "网间协调帧（表16）逐字段解析。"
+            "**MME 层**：表39 类型表更名（0x0011 信道评估请求、0x0012 信道评估拒绝、新增 0x0015 信道评估参数更新），"
+            "新增表97/表98/表99（含表100/表101 SAT 表）解析；表3 单跳消息类型 1 改为「载波发现列表消息」。"
+            "**规范版本台账**：新增 docs/协议规范版本记录.md（各协议当前权威规范 + 协议10 V6 逐项实现状态）。"
+            "回归：test_gw_new_gen 新增 test_fc_vf_v6_layout / test_fc_vf_v6_other_frames / test_mme_v6_types（102 项全过）。",
+            "**修复协议10 仅FC解析把 SOF FC 误判为 MMTYPE**：`parse_to_table` 的裸管理消息嗅探在 "
+            "fc_only/fc_pb/fc_mac 级别仍先于级别分派执行，且 `_looks_like_fc` 误用了南网新一代的 "
+            "「bit3=接入指示」位定义（协议10 表4 字节0 bit3~7 是网络类型，合法值 0 时 bit3=0），"
+            "导致 `01 00 00 00 6F F0 06 20 00 00 6C 21 10 CF F8 09` 这段 FCCS 合法的 SOF FC "
+            "被吞成 MMTYPE=0x0001（关联确认）。现 FC 显式级别直接按 FC 解析，`_looks_like_fc` "
+            "改按表4（DT≤3 且网络类型0）并加 FCCS CRC-24 自证；"
+            "回归：test_gw_new_gen 新增 test_sof_fc_not_misread_as_mme（122 项全过）。",
+            "**协议10 全量解析补齐（2026-12-23）**：补齐 eFC（表11/表13，含 CRC-24 与 PB 偏移 32）、"
+            "无线 VF（表17/表18/表19，按 `channel=hrf` 区分）、信标载荷（表21~表37，新增 "
+            "`gw_new_gen_beacon_parser.py`）、MME 分组请求/确认（表102~表105）与 SAT 表（表100/表101）逐 bit 展开；"
+            "应用层 28 个业务 ID 与 1.2 检测扩展命令（模式1~15/模式15子模式1~9）逐字段补齐并覆盖截断输入；"
+            "修复 4-3 表45/46 分钟采集冻结时刻（BCD，秒在低位）。"
+            "新增 test_gw10_full_coverage.py（489 项）并扩展 test_gw_new_gen.py（287 项）/test_gw_ext_cmd.py（205 项），"
+            "登记 release_check.CORE_TESTS；规范台账 §2.2 状态同步更新。",
+        ],
+    ),
     (
         "1.26.46",
         "2026-12-15",
@@ -5679,25 +5763,31 @@ class MainWindow(QMainWindow):
         summary_layout.setContentsMargins(8, 10, 8, 8)
         summary_layout.setSpacing(6)
 
-        # 搜索过滤栏
-        filter_bar = QHBoxLayout()
-        filter_bar.setSpacing(6)
+        # 搜索过滤栏（两行布局：避免窄屏或右侧计数文字较长时把搜索框压没）
+        # 第 1 行：搜索框（弹性拉伸） + 状态过滤 + 显示 N / 总数
+        filter_row1 = QHBoxLayout()
+        filter_row1.setSpacing(6)
 
         search_label = QLabel("搜索：")
         search_label.setFont(self._ui_font(-1))
-        filter_bar.addWidget(search_label)
+        filter_row1.addWidget(search_label)
 
         self.batch_search_edit = QLineEdit()
-        self.batch_search_edit.setPlaceholderText("输入关键词过滤（摘要/类型/TEI…）")
+        self.batch_search_edit.setMinimumWidth(120)
+        self.batch_search_edit.setPlaceholderText("关键词过滤（如：停电 电表、曲线、DI、HEX…）")
+        self.batch_search_edit.setToolTip(
+            "匹配「摘要 / 协议类型 / 原始HEX」（大小写不敏感）。\n"
+            "空格分隔多个关键词时为「且」关系，例如：停电 电表（同时含停电与电表的帧）。"
+        )
         self.batch_search_edit.setFont(self._ui_font(-1))
         self.batch_search_edit.setClearButtonEnabled(True)
         # 关键词去抖：250 ms 内连续输入只跑一次过滤（状态下拉仍即时生效）
         self.batch_search_edit.textChanged.connect(self._on_batch_search_text_changed)
-        filter_bar.addWidget(self.batch_search_edit, 1)
+        filter_row1.addWidget(self.batch_search_edit, 1)
 
         status_label = QLabel("状态：")
         status_label.setFont(self._ui_font(-1))
-        filter_bar.addWidget(status_label)
+        filter_row1.addWidget(status_label)
 
         self.batch_status_filter = QComboBox()
         self.batch_status_filter.addItem("全部", "all")
@@ -5708,7 +5798,39 @@ class MainWindow(QMainWindow):
         self.batch_status_filter.currentIndexChanged.connect(
             self._on_batch_filter_changed
         )
-        filter_bar.addWidget(self.batch_status_filter)
+        filter_row1.addWidget(self.batch_status_filter)
+
+        # 过滤结果计数（显示 N / 总）；_on_batch_filter_changed 依赖此控件
+        self.batch_filter_count = QLabel("")
+        self.batch_filter_count.setFont(self._ui_font(-1))
+        self.batch_filter_count.setStyleSheet("color: #757575;")
+        filter_row1.addWidget(self.batch_filter_count)
+
+        summary_layout.addLayout(filter_row1)
+
+        # 第 2 行：业务过滤 + 按类型全选 + 全选按钮 + 已选计数（左对齐，尾部弹簧）
+        filter_row2 = QHBoxLayout()
+        filter_row2.setSpacing(6)
+
+        biz_label = QLabel("业务过滤：")
+        biz_label.setFont(self._ui_font(-1))
+        filter_row2.addWidget(biz_label)
+
+        # 业务/类型下拉过滤（直接隐藏非目标类型行；与关键词、状态筛选叠加）
+        self.batch_biz_filter = QComboBox()
+        self.batch_biz_filter.setFont(self._ui_font(-1))
+        self.batch_biz_filter.setMinimumWidth(90)
+        self.batch_biz_filter.setMaximumWidth(200)
+        self.batch_biz_filter.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.batch_biz_filter.setToolTip(
+            "业务过滤：按「协议/类型」列筛选显示哪些帧（如全部停电事件/上电事件/负荷曲线），\n"
+            "只隐藏不匹配的行、不改变勾选状态；可与搜索关键词和状态下拉叠加。"
+        )
+        self.batch_biz_filter.addItem("全部业务", None)
+        self.batch_biz_filter.currentIndexChanged.connect(
+            self._on_batch_filter_changed
+        )
+        filter_row2.addWidget(self.batch_biz_filter)
 
         # 按类型一键勾选（解析完成后动态填充类型列表，用于快速挑出信标帧等）
         self.batch_type_combo = QComboBox()
@@ -5719,7 +5841,7 @@ class MainWindow(QMainWindow):
             "选择帧类型后点「全选」，自动勾选该类型的全部帧"
         )
         self.batch_type_combo.addItem("按类型全选…", None)
-        filter_bar.addWidget(self.batch_type_combo)
+        filter_row2.addWidget(self.batch_type_combo)
 
         self.batch_select_type_btn = self._make_toolbar_btn(
             "全选", min_width=60, height=24
@@ -5728,20 +5850,15 @@ class MainWindow(QMainWindow):
             "勾选当前所选类型的全部帧；未选类型时清空全部勾选"
         )
         self.batch_select_type_btn.clicked.connect(self._on_batch_select_by_type)
-        filter_bar.addWidget(self.batch_select_type_btn)
+        filter_row2.addWidget(self.batch_select_type_btn)
 
         self.batch_selected_count = QLabel("")
         self.batch_selected_count.setFont(self._ui_font(-1))
         self.batch_selected_count.setStyleSheet("color: #2196F3; font-weight: bold;")
-        filter_bar.addWidget(self.batch_selected_count)
+        filter_row2.addWidget(self.batch_selected_count)
+        filter_row2.addStretch(1)
 
-        # 过滤结果计数（显示 N / 总）；_on_batch_filter_changed 依赖此控件
-        self.batch_filter_count = QLabel("")
-        self.batch_filter_count.setFont(self._ui_font(-1))
-        self.batch_filter_count.setStyleSheet("color: #757575;")
-        filter_bar.addWidget(self.batch_filter_count)
-
-        summary_layout.addLayout(filter_bar)
+        summary_layout.addLayout(filter_row2)
 
         self.batch_summary_table = ZoomableTableWidget()
         self.batch_summary_table.setColumnCount(5)
@@ -12027,7 +12144,7 @@ class MainWindow(QMainWindow):
                 self.batch_input.setPlainText(content)
                 # 建立原始日志快照（此后 CLI/脚本回填只改输入框，不动快照）
                 self._set_batch_snapshot(content, os.path.basename(file_path))
-                frames = self._extract_frames(content)
+                frames = self._extract_frames_for_protocol(content, self.current_protocol)
                 self.update_stats(
                     f'已从文件加载，识别到 {len(frames)} 帧报文（点击"开始批量解析"执行）'
                 )
@@ -12115,7 +12232,7 @@ class MainWindow(QMainWindow):
             self.batch_input.setPlainText(text)
             # 粘贴即建立原始日志快照（内容来自剪贴板，无名）
             self._set_batch_snapshot(text, "剪贴板")
-            frames = self._extract_frames(text)
+            frames = self._extract_frames_for_protocol(text, self.current_protocol)
             self.update_stats(
                 f'已粘贴，识别到 {len(frames)} 帧报文（点击"开始批量解析"执行）'
             )
@@ -12299,9 +12416,10 @@ class MainWindow(QMainWindow):
             return
 
         # 根据当前协议选择帧提取方式
-        # Modbus 用未清洗的原始文本（见上方 raw_for_frames 说明），其余协议用清洗后文本
+        # Modbus（15）与 DLT645（6）用未清洗的原始文本：645 日志前缀（时间戳 + C2C/mrd 等字母）
+        # 在 hex 清洗后会直接与 68 帧体粘连；其余协议用清洗后文本
         extract_source = (
-            raw_for_frames if self.current_protocol == 15 else input_text
+            raw_for_frames if self.current_protocol in (6, 15) else input_text
         )
         frames = self._extract_frames_for_protocol(extract_source, self.current_protocol)
         strip_map = getattr(self, "_last_strip_line_map", None)
@@ -12774,30 +12892,9 @@ class MainWindow(QMainWindow):
         summary_parts = []
 
         if proto == 0:
-            # 南网协议：提取 AFN 名称（comment）、SEQ 值、DI 业务说明（comment）
-            afn_val = None
-            seq_val = None
-            di_desc = None
-            for item in table_data:
-                field_name = item[0]
-                parsed_val = item[2]
-                comment = item[3]
-                if field_name == "应用功能码 (AFN)":
-                    # AFN 的 parsed_val 为空，说明在 comment 中
-                    afn_val = comment if comment else parsed_val
-                elif field_name == "帧序列号 (SEQ)":
-                    seq_val = parsed_val
-                elif field_name == "数据标识 (DI)":
-                    # DI 的业务说明在 comment 中
-                    if comment and not di_desc:
-                        di_desc = comment
-            if di_desc:
-                summary_parts.insert(0, f"DI:{di_desc}")
-            if afn_val is not None:
-                summary_parts.append(f"AFN:{afn_val}")
-            if seq_val is not None:
-                summary_parts.append(f"SEQ:{seq_val}")
-            return " | ".join(summary_parts) if summary_parts else "-"
+            # 南网协议：业务深度摘要（事件类型/节点、负荷曲线、任务状态、参数等，
+            # 单一实现 batch_core.south_summary；内层 645/698 DI/OAD 由包装层统一追加）
+            return batch_core.south_summary(table_data)
 
         elif proto == 7:
             # 国网协议：提取 AFN 名称、Fn 说明、传输方向
@@ -12935,6 +13032,10 @@ class MainWindow(QMainWindow):
             if obis_val:
                 summary_parts.append(f"OBIS:{obis_val}")
             return " | ".join(summary_parts) if summary_parts else "-"
+
+        elif proto == 6:
+            # DLT645：表号 + 控制码简述 + DI/值或异常 ERR（与 Web / batch_core 同一实现）
+            return batch_core.dlt645_summary(table_data)
 
         elif proto == 9:
             # 新一代载波协议：区分网络层报文(MPDU/MAC/MMTYPE)与应用层报文(业务标识)
@@ -13365,7 +13466,7 @@ class MainWindow(QMainWindow):
         frame_type_name = ""
         if delim:
             frame_type_name = delim.split(":", 1)[1].strip() if ":" in delim else delim
-            sof_sub = val("帧类型")  # SOF帧子类型: 数据帧/信道探测帧
+            sof_sub = val("帧类型")  # SOF帧子类型: 数据帧/信道评估帧
             if "SOF" in frame_type_name and sof_sub:
                 parts.append(f"{frame_type_name}({sof_sub})")
             else:
@@ -13508,6 +13609,15 @@ class MainWindow(QMainWindow):
             import modbus_core
 
             return modbus_core.extract_modbus_frames(text)
+        if strategy == "dlt645":
+            # DLT645-2007：从原始日志按「双 68H + L+12 + 末字节 16H」自证抽帧，
+            # 唯一实现在 frame_deframe.extract_dlt645_frames（共享/Web 同源）。
+            # 一条都提不出时不 return，落回下方既有「一行一帧」兜底。
+            from frame_deframe import extract_dlt645_frames
+
+            found = extract_dlt645_frames(text)
+            if found:
+                return found
         if strategy == "dlt698_45":
             # 698.45：68开头，16结束，但长度域定义不同
             clean = re.sub(r"[^0-9A-Fa-f]", "", text).upper()
@@ -14675,6 +14785,11 @@ class MainWindow(QMainWindow):
             self.batch_status_filter.setCurrentIndex(0)
         if hasattr(self, "batch_filter_count"):
             self.batch_filter_count.setText("")
+        if hasattr(self, "batch_biz_filter"):
+            self.batch_biz_filter.blockSignals(True)
+            self.batch_biz_filter.clear()
+            self.batch_biz_filter.addItem("全部业务", None)
+            self.batch_biz_filter.blockSignals(False)
         # 重置类型全选下拉与选中计数
         if hasattr(self, "batch_type_combo"):
             self.batch_type_combo.blockSignals(True)
@@ -14730,7 +14845,7 @@ class MainWindow(QMainWindow):
         self.batch_selected_count.setText(f"已选 {n} 帧" if n else "")
 
     def _refresh_batch_type_combo(self):
-        """解析完成后刷新类型下拉（从当前结果提取全部协议/类型）"""
+        """解析完成后刷新类型下拉（从当前结果提取全部协议/类型），同步业务过滤下拉"""
         current = self.batch_type_combo.currentData()
         self.batch_type_combo.blockSignals(True)
         self.batch_type_combo.clear()
@@ -14740,13 +14855,27 @@ class MainWindow(QMainWindow):
             t = r.get("_type_name")
             if t and t not in types:
                 types.append(t)
-        for t in sorted(types):
+        sorted_types = sorted(types)
+        for t in sorted_types:
             self.batch_type_combo.addItem(t, t)
         if current is not None:
             pos = self.batch_type_combo.findData(current)
             if pos >= 0:
                 self.batch_type_combo.setCurrentIndex(pos)
         self.batch_type_combo.blockSignals(False)
+
+        if hasattr(self, "batch_biz_filter"):
+            biz_cur = self.batch_biz_filter.currentData()
+            self.batch_biz_filter.blockSignals(True)
+            self.batch_biz_filter.clear()
+            self.batch_biz_filter.addItem("全部业务", None)
+            for t in sorted_types:
+                self.batch_biz_filter.addItem(t, t)
+            if biz_cur is not None:
+                pos = self.batch_biz_filter.findData(biz_cur)
+                if pos >= 0:
+                    self.batch_biz_filter.setCurrentIndex(pos)
+            self.batch_biz_filter.blockSignals(False)
 
     def _export_batch_background(
         self, fmt: str, export_pool: list, protocol_name: str, file_path: str
@@ -15063,12 +15192,8 @@ class MainWindow(QMainWindow):
             else:
                 return "-"
 
-        if proto == 0:  # 南网协议
-            for item in table_data:
-                field = str(item[0])
-                if "AFN" in field and not field.startswith(" "):
-                    return str(item[3] or item[2] or "南网协议")
-            return "南网协议"
+        if proto == 0:  # 南网协议：细分业务类型（停电事件/上电事件/负荷曲线/任务状态…）
+            return batch_core.south_type_name(table_data)
 
         elif proto == 7:  # 国网协议
             for item in table_data:
@@ -15204,7 +15329,14 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "batch_results") or not self.batch_results:
             return
         keyword = self.batch_search_edit.text().strip().lower()
+        # 空格分隔多关键词按「且」关系匹配（单关键词行为与既有契约逐字一致）
+        tokens = keyword.split() if " " in keyword else ([keyword] if keyword else [])
         status_filter = self.batch_status_filter.currentData()
+        biz_filter = (
+            self.batch_biz_filter.currentData()
+            if hasattr(self, "batch_biz_filter")
+            else None
+        )
         visible_count = 0
         table = self.batch_summary_table
         total = table.rowCount()
@@ -15229,25 +15361,44 @@ class MainWindow(QMainWindow):
                 if status_filter == "error" and status != "异常":
                     table.setRowHidden(row, True)
                     continue
-                # 关键词过滤（匹配摘要 + 协议类型 + 原始HEX）
-                if keyword:
-                    summary = str(result.get("摘要", "")).lower()
+                # 业务类型过滤（默认 None 不生效，零额外列读取开销）
+                proto_item = None
+                if biz_filter:
                     proto_item = table.item(row, 3)
-                    proto = proto_item.text().lower() if proto_item else ""
-                    raw_hex = str(result.get("_input", "")).lower()
-                    if (
-                        keyword not in summary
-                        and keyword not in proto
-                        and keyword not in raw_hex
-                    ):
+                    ptext = proto_item.text() if proto_item else ""
+                    if ptext != biz_filter:
                         table.setRowHidden(row, True)
                         continue
+                # 关键词过滤（匹配摘要 + 协议类型 + 原始HEX；多关键词 AND）
+                if tokens:
+                    summary = str(result.get("摘要", "")).lower()
+                    if proto_item is None:
+                        proto_item = table.item(row, 3)
+                    proto = proto_item.text().lower() if proto_item else ""
+                    raw_hex = str(result.get("_input", "")).lower()
+                    if len(tokens) == 1:
+                        if (
+                            tokens[0] not in summary
+                            and tokens[0] not in proto
+                            and tokens[0] not in raw_hex
+                        ):
+                            table.setRowHidden(row, True)
+                            continue
+                    else:
+                        hit = True
+                        for tok in tokens:
+                            if tok not in summary and tok not in proto and tok not in raw_hex:
+                                hit = False
+                                break
+                        if not hit:
+                            table.setRowHidden(row, True)
+                            continue
                 table.setRowHidden(row, False)
                 visible_count += 1
         finally:
             table.setUpdatesEnabled(True)
         # 更新计数
-        if keyword or status_filter != "all":
+        if keyword or status_filter != "all" or biz_filter:
             self.batch_filter_count.setText(f"显示 {visible_count} / {total}")
         else:
             self.batch_filter_count.setText("")

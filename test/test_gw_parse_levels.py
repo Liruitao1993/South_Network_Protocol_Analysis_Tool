@@ -4,12 +4,13 @@ import _path_setup  # noqa: E402
 
 import sys
 import io
+import zlib
 
 # 确保中文输出正常
 sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 sys.path.insert(0, '.')
 
-from gw_new_gen_parser import GWNewGenParser
+from gw_new_gen_parser import GWNewGenParser, _crc24_mpdu
 
 
 def test_mac_only():
@@ -104,33 +105,70 @@ def test_pb_only_sof():
 
 
 def test_pb_only_beacon():
-    """测试仅PB解析模式 - 信标帧"""
+    """测试仅PB解析模式 - 信标帧（4-2 V6 表21~表27）"""
     print("Test: pb_only - 信标帧")
     parser = GWNewGenParser()
-    
-    # 信标帧PB数据：信标类型(1B) + 信标序列号(1B) + NID(2B,小端:34 12→0x1234) + 内容
-    beacon_data = bytes.fromhex("01053412AABBCCDD")
-    
+
+    # 标准信标 72B PB: 固定头16 + 信标管理信息49 + BPCS(4B) + PBCS(3B)
+    mgmt = bytearray([2])
+    # 0x00 站点能力条目（表24，17B）
+    cap = bytearray(17)
+    cap[0] = 0x34
+    cap[1] = 0x02
+    cap[2] = 0x01
+    cap[3] = 95
+    cap[4:10] = bytes([0x01, 0x02, 0x03, 0x04, 0x05, 0x06])
+    cap[10] = 0x24
+    cap[11] = 88
+    cap[12] = 0x0D
+    cap[13:17] = bytes([0x01, 0x23, 0x45, 0x67])
+    mgmt.append(0x00)
+    mgmt.append(len(cap) + 2)
+    mgmt.extend(cap)
+    # 0x01 路由参数通知条目（表25，8B）
+    route = bytes([0x10, 0x00, 0x05, 0x00, 10, 3, 20, 4])
+    mgmt.append(0x01)
+    mgmt.append(len(route) + 2)
+    mgmt.extend(route)
+
+    body = bytearray()
+    body.append(0x4A)      # 中央信标(2) + 组网完成 + 允许关联
+    body.append(5)         # 组网序列号
+    body.extend([0x01, 0x02, 0x03, 0x04, 0x05, 0x06])  # CCO MAC
+    body.extend((0x123).to_bytes(4, 'little'))
+    body.extend([6, 0x0E, 0x00, 0x2A])
+    body.extend(mgmt)
+    body.extend(bytes(65 - len(body)))
+    bpcs = zlib.crc32(bytes(body)) & 0xFFFFFFFF
+    beacon_data = bytes(body) + bpcs.to_bytes(4, 'little')
+    beacon_data += _crc24_mpdu(beacon_data).to_bytes(3, 'little')
+    assert len(beacon_data) == 72
+
     result = parser.parse_to_table(beacon_data, parse_level='pb_only', frame_type=0)
-    
+
     print(f"  解析结果行数: {len(result)}")
-    
+
     # 查找关键行
     mode_row = [r for r in result if '解析模式' in r[0]]
     beacon_type_row = [r for r in result if '信标类型' in r[0]]
-    nid_row = [r for r in result if 'NID' in r[0]]
-    
+    mac_row = [r for r in result if 'CCO MAC' in r[0]]
+    count_row = [r for r in result if '信标周期计数' in r[0]]
+    bpcs_row = [r for r in result if 'BPCS' in r[0]]
+    pbcs_row = [r for r in result if 'PBCS' in r[0]]
+
     if mode_row:
         print(f"  解析模式: {mode_row[0][2]}")
         assert '信标帧' in mode_row[0][2], "应为信标帧"
-    
+
     if beacon_type_row:
         print(f"  信标类型: {beacon_type_row[0][2]}")
-    
-    if nid_row:
-        print(f"  NID: {nid_row[0][2]}")
-        assert '1234' in nid_row[0][1].upper(), "NID应为0x1234"
-    
+        assert beacon_type_row[0][2] == "中央信标", "信标类型应为中央信标"
+
+    assert mac_row and mac_row[0][2] == "01:02:03:04:05:06", "CCO MAC 解析错误"
+    assert count_row and count_row[0][2] == "291", "信标周期计数应为0x123=291"
+    assert bpcs_row and '✓' in bpcs_row[0][3], "BPCS 校验应通过"
+    assert pbcs_row and '✓' in pbcs_row[0][3], "PBCS 校验应通过"
+
     print("  [✅] pb_only 信标帧解析成功\n")
 
 

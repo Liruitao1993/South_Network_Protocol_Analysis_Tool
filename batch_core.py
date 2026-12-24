@@ -1325,6 +1325,15 @@ def extract_frames_for_protocol(text: str, protocol_index: int) -> list:
         # 698.45：68开头，16结束，但长度域定义不同
         clean = re.sub(r"[^0-9A-Fa-f]", "", text).upper()
         return [(f, "", i) for i, f in enumerate(_extract_69845_frames(clean))]
+    if strategy == "dlt645":
+        # DLT645-2007：双 68H + L+12 长度自证 + 末字节 16H（唯一实现在 frame_deframe）。
+        # 从原始日志中按结构自证抽帧，忽略时间戳/方向标签（如 C2C[3] mrd:mr[13]:）等前缀；
+        # 一条都提不出时回落既有「一行一帧」（保留原输入，交解析器报错或手动切协议）。
+        from frame_deframe import extract_dlt645_frames
+
+        found = extract_dlt645_frames(text)
+        if found:
+            return [(f, "", i) for i, f in enumerate(found)]
     if strategy == "generic":
         clean = re.sub(r"[^0-9A-Fa-f]", "", text).upper()
         return [
@@ -1997,7 +2006,7 @@ def get_gw_new_gen_summary(table_data: list, protocol_index: int = 10) -> str:
     delim = cmt("定界符类型")
     if delim:
         frame_type_name = delim.split(":", 1)[1].strip() if ":" in delim else delim
-        sof_sub = val("帧类型")  # SOF帧子类型: 数据帧/信道探测帧
+        sof_sub = val("帧类型")  # SOF帧子类型: 数据帧/信道评估帧
         if "SOF" in frame_type_name and sof_sub:
             parts.append(f"{frame_type_name}({sof_sub})")
         else:
@@ -2078,6 +2087,358 @@ def get_gw_new_gen_summary(table_data: list, protocol_index: int = 10) -> str:
     return " | ".join(parts) if parts else "-"
 
 
+def dlt645_summary(table_data: list) -> str:
+    """DL/T645-2007 批量摘要（桌面 / Web / batch_core 单一实现，纯逻辑不读控件）。
+
+    输出格式示例：
+      - 读请求：`表号:113970250011 | 主站请求/读数据 | 02030000 瞬时总有功功率`
+      - 正常应答：`表号:113970250011 | 从站应答/读数据应答 | 00010000 当前正向有功总电能=231353.06 kWh`
+      - 异常应答：`表号:113970250011 | 从站应答/读数据应答（异常） | 异常:无请求数据（ERR=0x02）`
+    """
+    if not table_data:
+        return "-"
+    addr = ctrl_text = di_text = value_text = err_text = write_text = ""
+    cs_bad = False
+    for item in table_data:
+        if not item:
+            continue
+        field = str(item[0] or "").strip()
+        raw = str(item[1] or "").strip()
+        parsed = str(item[2] or "").strip()
+        comment = str(item[3] or "").strip()
+        if field.startswith("❌"):
+            return comment or "解析失败"
+        if "校验和错误" in field:
+            cs_bad = True
+        elif field == "从站地址" and not addr:
+            # DLT645Parser fields 的「从站地址」raw 已是解析器给出的书写序（反序后 BCD）
+            addr = raw
+        elif field == "控制码" and not ctrl_text:
+            # control_desc 形如「从站应答 | 读数据应答（异常） | 异常应答」，取前两段压缩成单段
+            ctrl_text = "/".join(s.strip() for s in comment.split(" | ")[:2]) if comment else parsed
+        elif field == "数据标识 DI" and not di_text:
+            di_text = f"{raw} {comment}".strip() if comment else (parsed or raw)
+        elif field == "错误信息字 ERR" and not err_text:
+            err_text = parsed or raw
+        elif field == "数据值" and not value_text:
+            value_text = parsed
+        elif field == "写入数据" and not write_text:
+            write_text = parsed
+
+    parts = []
+    if cs_bad:
+        parts.append("⚠CS校验不符")
+    if addr:
+        parts.append(f"表号:{addr}")
+    if ctrl_text:
+        parts.append(ctrl_text)
+    if err_text:
+        parts.append(f"异常:{err_text}")
+    elif di_text and value_text:
+        parts.append(f"{di_text}={value_text}")
+    elif di_text:
+        parts.append(di_text)
+    elif write_text:
+        parts.append(f"写入:{write_text}")
+    return " | ".join(parts) if parts else "DLT645"
+
+
+def _south_row_val(r) -> str:
+    """协议0表格行 → 展示值（优先解析值列，其次说明列，再短原始值）。"""
+    if not r or len(r) < 2:
+        return ""
+    p = str(r[2] or "").strip() if len(r) > 2 else ""
+    c = str(r[3] or "").strip() if len(r) > 3 else ""
+    raw = str(r[1] or "").strip()
+    if p and p != "-":
+        return p
+    if c and c != raw:
+        return c
+    if raw and len(raw) <= 32:
+        return raw
+    return raw[:30] + "…" if raw else ""
+
+
+def _south_index(table_data: list):
+    """协议0表格行索引：按 strip 后字段名取**首个**出现行 + DI 组合解析。"""
+    fmap = {}
+    for r in table_data or []:
+        if not r or r[0] is None:
+            continue
+        key = str(r[0]).strip()
+        if key and key not in fmap:
+            fmap[key] = r
+    di_int = None
+    di_desc = ""
+    di_row = fmap.get("数据标识 (DI)")
+    if di_row is not None and len(di_row) > 2:
+        di_desc = str(di_row[3] or "").strip() if len(di_row) > 3 else ""
+        raw_int = str(di_row[2] or "").strip()
+        try:
+            di_int = int(raw_int, 16)
+        except ValueError:
+            di_int = None
+    return fmap, di_int, di_desc
+
+
+def south_type_name(table_data: list) -> str:
+    """协议0「协议/类型」列名称（细分到业务子类，供按类型全选与业务过滤下拉直接使用）。"""
+    if not table_data:
+        return "南网协议"
+    fmap, di_int, di_desc = _south_index(table_data)
+    # 负荷曲线任务数据优先标曲线，便于直接筛出曲线帧
+    if "采集点数量" in fmap and "起始点时间" in fmap:
+        return "负荷曲线"
+    if di_int == 0xE8010002 or (di_int is None and "错误状态字" in fmap):
+        err = _south_row_val(fmap.get("错误状态字"))
+        return f"否认:{err}" if err else "否认"
+    if di_int == 0xE8010001:
+        return "确认"
+    if di_int in (0xE8050502, 0xE8050512) or "事件类型" in fmap:
+        ev = _south_row_val(fmap.get("事件类型"))
+        if "停电事件" in ev:
+            return "停电事件"
+        if "上电事件" in ev:
+            return "上电事件"
+        if "拒绝" in ev:
+            return "拒绝上报事件"
+        return f"事件:{ev}" if ev else "上报事件"
+    if di_int == 0xE8050505:
+        r = fmap.get("任务状态")
+        c = str(r[3] or "").strip() if r and len(r) > 3 else ""
+        ok = c == "成功" or str(r[1] or "").strip() in ("0x00", "00")
+        label = c or _south_row_val(r)
+        return "任务状态:成功" if ok else (f"任务状态:失败({label})" if label else "任务状态:失败")
+    if di_desc:
+        return di_desc
+    afn = fmap.get("应用功能码 (AFN)")
+    if afn is not None and len(afn) > 3 and str(afn[3] or "").strip():
+        return str(afn[3]).strip()
+    return "南网协议"
+
+
+def south_summary(table_data: list) -> str:
+    """协议0（南网）批量深度摘要（桌面 `_summary_core` / `batch_core` / Web 同源，纯逻辑）。
+
+    直接复用解析器已产出的表格字段（不二次解字节），按业务类型输出关键内容：
+      - 事件：`事件:停电事件 | 电表:002100000005 | SEQ:11`
+      - 多节点事件（表45 采集器+下接电表）：`事件:上电事件 | 3节点 | 采集器:..., 下接电表:..., …`
+      - 任务状态：`任务状态:失败(从节点无响应) | 任务ID:4660 | 地址:002100000005 | SEQ:11`
+      - 负荷曲线：`负荷曲线 | 任务ID:34 | 起点:... | 2点/间隔15分 | 数据项:A相电压(06120101) | SEQ:...`
+      - 普通任务数据/参数：`上报任务数据 | 任务ID:... | 内层:20B | SEQ:...`（内层 645/698 的 DI/OAD
+        继续由 `_get_summary_from_table_data` / Web `get_frame_summary` 统一追加在末尾）。
+    """
+    if not table_data:
+        return "-"
+    for r in table_data:
+        if r and str(r[0] or "").startswith("❌"):
+            return str(r[3] or "解析失败")
+
+    fmap, di_int, di_desc = _south_index(table_data)
+    used = set()
+
+    def seg_of(name: str, label: str = "") -> str:
+        r = fmap.get(name)
+        if r is None:
+            return ""
+        used.add(name)
+        val = _south_row_val(r)
+        if not val:
+            return ""
+        return f"{label or name}:{val}"
+
+    parts = []
+    tid = ""
+    for key in ("任务 ID", "任务ID"):
+        if key in fmap:
+            tval = _south_row_val(fmap[key])
+            if tval:
+                tid = tval
+            used.add(key)
+            break
+
+    # ① 确认 / 否认
+    if di_int == 0xE8010001 or (di_int is None and "等待时间" in fmap and "错误状态字" not in fmap):
+        parts.append("确认")
+        w = seg_of("等待时间", "等待")
+        if w:
+            # _row_val 可能带回「5 秒」说明，这里统一成紧凑数值秒
+            p = str(fmap["等待时间"][2] or "").strip()
+            parts.append(f"等待:{p}秒" if p and p != "-" else w)
+
+    # ② 否认
+    elif di_int == 0xE8010002:
+        parts.append("否认")
+        r = fmap.get("错误状态字")
+        reason = str(r[3] or "").strip() if r and len(r) > 3 else ""
+        reason = reason or (r and _south_row_val(r)) or ""
+        used.add("错误状态字")
+        if reason:
+            parts.append(f"原因:{reason}")
+
+    # ③ 上报从节点事件 / 事件扩展（0512）
+    elif di_int in (0xE8050502, 0xE8050512):
+        ev = _south_row_val(fmap.get("事件类型"))
+        parts.append(f"事件:{ev}" if ev else "上报事件")
+        used.update(("事件类型", "类型", "节点类型", "电表地址(A0~A5)", "节点数量", "从节点列表"))
+        types = [_south_row_val(r) for r in table_data if str(r[0] or "").strip() == "节点类型"]
+        addrs = [_south_row_val(r) for r in table_data if str(r[0] or "").strip() == "电表地址(A0~A5)"]
+        types = [t for t in types if t]
+        addrs = [a for a in addrs if a]
+        pairs = []
+        for i, a in enumerate(addrs):
+            t = types[i] if i < len(types) else (types[0] if types else "节点")
+            t_short = t.replace("采集器下接电表", "下接电表")
+            pairs.append(f"{t_short}:{a}" if t_short else a)
+        if len(pairs) == 1:
+            parts.append(pairs[0])
+        elif pairs:
+            head = pairs[:3]
+            more = f" (+{len(pairs) - 3})" if len(pairs) > 3 else ""
+            parts.append(f"{len(pairs)}节点:" + ",".join(head) + more)
+        elif "类型" in fmap:
+            t = _south_row_val(fmap["类型"])
+            if t:
+                parts.append(f"类型:{t}")
+        if tid:
+            parts.append(f"任务ID:{tid}")
+
+    # ④ 上报从节点信息 / 未识别节点信息
+    elif di_int in (0xE8050503, 0xE80505A0):
+        parts.append(di_desc or "上报从节点信息")
+        addr_key = "未识别节点地址" if di_int == 0xE80505A0 else "从节点地址"
+        used.add(addr_key)
+        addrs = [
+            _south_row_val(r) for r in table_data
+            if str(r[0] or "").strip() == addr_key and _south_row_val(r)
+        ]
+        if di_int == 0xE8050503 and "上报从节点数量" in fmap:
+            parts.append(seg_of("上报从节点数量", "数量"))
+        else:
+            used.add("上报未识别节点数量")
+            cnt = _south_row_val(fmap.get("上报未识别节点数量"))
+            parts.append(f"数量:{cnt or len(addrs)}")
+        if addrs:
+            head = addrs[:3]
+            more = f"(+{len(addrs) - 3})" if len(addrs) > 3 else ""
+            parts.append("地址:" + ",".join(head) + more)
+
+    # ⑤ 上报任务状态
+    elif di_int == 0xE8050505:
+        r = fmap.get("任务状态")
+        c = str(r[3] or "").strip() if r and len(r) > 3 else ""
+        ok = c == "成功" or (r is not None and str(r[1] or "").strip() in ("0x00", "00"))
+        label = c or (_south_row_val(r) if r is not None else "")
+        used.add("任务状态")
+        parts.append("任务状态:成功" if ok else f"任务状态:失败({label or '未知'})")
+        if tid:
+            parts.append(f"任务ID:{tid}")
+        addr_seg = seg_of("从节点地址", "地址")
+        if addr_seg:
+            parts.append(addr_seg)
+
+    # ⑥ 负荷曲线（添加任务/上报任务数据里解析出的曲线段）
+    elif "采集点数量" in fmap and "起始点时间" in fmap:
+        parts.append("负荷曲线")
+        if tid:
+            parts.append(f"任务ID:{tid}")
+        st = _south_row_val(fmap["起始点时间"])
+        n = _south_row_val(fmap["采集点数量"])
+        iv = _south_row_val(fmap["采集时间间隔"])
+        used.update(("采集点数量", "起始点时间", "采集时间间隔", "数据项数量", "业务代码", "功能码", "表类型"))
+        if st:
+            parts.append(f"起点:{st}")
+        meta = []
+        if n:
+            meta.append(f"{n}点")
+        if iv:
+            meta.append(f"间隔{iv}分")
+        if meta:
+            parts.append("/".join(meta))
+        di_items = []
+        for r in table_data:
+            if str(r[0] or "").strip() == "数据标识":
+                code = str(r[2] or "").strip()
+                cname = str(r[3] or "").strip()
+                txt = f"{cname}({code})" if (cname and code) else (cname or code)
+                if txt:
+                    di_items.append(txt)
+        used.add("数据标识")
+        if di_items:
+            more = f"(+{len(di_items) - 3})" if len(di_items) > 3 else ""
+            parts.append("数据项:" + ",".join(di_items[:3]) + more)
+
+    # ⑦ 通用业务摘要（其它 DI 的读/写参数、任务管理、上报任务数据等）
+    else:
+        afn_r = fmap.get("应用功能码 (AFN)")
+        afn_name = str(afn_r[3] or "").strip() if afn_r and len(afn_r) > 3 else ""
+        used.update(("数据标识 (DI)", "应用功能码 (AFN)"))
+        parts.append(di_desc or afn_name or "南网协议")
+        if tid:
+            parts.append(f"任务ID:{tid}")
+        # 转发业务代码（添加任务 fwd 扩展）：直接显示「透传报文/精准对时」等可读名
+        if "业务代码" in fmap:
+            # 仅当它是外层内容字段（非曲线内嵌，曲线分支已接管）
+            bz = _south_row_val(fmap["业务代码"])
+            used.add("业务代码")
+            if bz:
+                parts.append(f"业务:{bz}")
+        # 携带原始报文的字段：给出内层字节数（具体内层 DI/OAD 由后缀统一追加）
+        has_payload = False
+        p_row = fmap.get("报文内容") or fmap.get("数据内容")
+        if p_row is not None:
+            used.add(str(p_row[0]).strip())
+            compact = str(p_row[1] or "").replace(" ", "")
+            blen = len(compact) // 2 if compact and all(c in "0123456789abcdefABCDEF" for c in compact) else 0
+            if blen:
+                parts.append(f"内层:{blen}B")
+                has_payload = True
+
+        # 其余语义字段：挑最多 3 个高价值字段补齐（参数返回也能一眼看到版本/数量/结果等）
+        skip_names = {
+            "原始数据", "长度", "说明", "报文长度", "报文长度(L)", "报文内容", "数据内容",
+            "保留", "数据标识内容", "任务模式字", "从节点列表", "校验和", "结束符",
+        }
+        candidates = []
+        high_keys = ("总数", "数量", "版本", "厂商", "状态", "结果", "进度", "开关", "成功率")
+        mid_keys = ("地址", "代码", "时间", "序号", "ID", "编号", "类型")
+        for r in table_data:
+            if not r or r[0] is None:
+                continue
+            raw_name = str(r[0])
+            name = raw_name.strip()
+            # 只要数据内容的一二级字段，排除 D7/D4~D3 这类控制域位展开行
+            indent = len(raw_name) - len(raw_name.lstrip(" "))
+            if (
+                indent > 4 or name in skip_names or name in used or not name
+                or (name.startswith("D") and len(name) > 1 and name[1].isdigit())
+            ):
+                continue
+            val = _south_row_val(r)
+            if not val or val == "-":
+                continue
+            pri = 2 if any(k in name for k in high_keys) else (1 if any(k in name for k in mid_keys) else 0)
+            candidates.append((-pri, name, val))
+        candidates.sort(key=lambda x: x[0])  # 稳定排序，同级保持字段出现顺序
+        quota = 0 if has_payload else (2 if tid else 3)
+        picked = 0
+        for _, name, val in candidates:
+            if picked >= quota:
+                break
+            if len(val) > 28:
+                val = val[:27] + "…"
+            parts.append(f"{name}:{val}")
+            picked += 1
+
+    seq_r = fmap.get("帧序列号 (SEQ)")
+    if seq_r is not None:
+        seq_val = _south_row_val(seq_r)
+        if seq_val:
+            parts.append(f"SEQ:{seq_val}")
+    s = " | ".join(p for p in parts if p)
+    return s[:219] + "…" if len(s) > 220 else (s or "-")
+
+
 def get_summary_from_table_data(
     table_data: list, protocol_index: int, empty_text: str = "-"
 ) -> str:
@@ -2095,30 +2456,8 @@ def get_summary_from_table_data(
     summary_parts = []
 
     if proto == 0:
-        # 南网协议：提取 AFN 名称（comment）、SEQ 值、DI 业务说明（comment）
-        afn_val = None
-        seq_val = None
-        di_desc = None
-        for item in table_data:
-            field_name = item[0]
-            parsed_val = item[2]
-            comment = item[3]
-            if field_name == "应用功能码 (AFN)":
-                # AFN 的 parsed_val 为空，说明在 comment 中
-                afn_val = comment if comment else parsed_val
-            elif field_name == "帧序列号 (SEQ)":
-                seq_val = parsed_val
-            elif field_name == "数据标识 (DI)":
-                # DI 的业务说明在 comment 中
-                if comment and not di_desc:
-                    di_desc = comment
-        if di_desc:
-            summary_parts.insert(0, f"DI:{di_desc}")
-        if afn_val is not None:
-            summary_parts.append(f"AFN:{afn_val}")
-        if seq_val is not None:
-            summary_parts.append(f"SEQ:{seq_val}")
-        return " | ".join(summary_parts) if summary_parts else "-"
+        # 南网协议：业务深度摘要（事件/曲线/任务状态/内层等，单一实现 south_summary）
+        return south_summary(table_data)
 
     elif proto == 7:
         # 国网协议：提取 AFN 名称、Fn 说明、传输方向
@@ -2172,6 +2511,10 @@ def get_summary_from_table_data(
             summary_parts.append(apdu_type)
         return " | ".join(summary_parts) if summary_parts else "-"
 
+    elif proto == 6:
+        # DLT645：表号 + 控制码简述 + DI/数值或异常码（单一实现在 dlt645_summary）
+        return dlt645_summary(table_data)
+
     elif proto == 9:
         # 新一代载波协议：区分网络层报文(MPDU/MAC/MMTYPE)与应用层报文(业务标识)
         return get_csg_new_gen_summary(table_data, proto)
@@ -2212,12 +2555,8 @@ def get_frame_type_name(
         else:
             return "-"
 
-    if proto == 0:  # 南网协议
-        for item in table_data:
-            field = str(item[0])
-            if "AFN" in field and not field.startswith(" "):
-                return str(item[3] or item[2] or "南网协议")
-        return "南网协议"
+    if proto == 0:  # 南网协议：细分到事件/曲线/任务状态等具体业务类型
+        return south_type_name(table_data)
 
     elif proto == 7:  # 国网协议
         for item in table_data:
@@ -2326,6 +2665,9 @@ __all__ = [
     "split_ed_frames",
     "unwrap_ed_line",
     "extract_frames_for_protocol",
+    "dlt645_summary",
+    "south_summary",
+    "south_type_name",
     "extract_test_mode_content",
     "extract_csg_core_content",
     "gw_app_biz_summary",

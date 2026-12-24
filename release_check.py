@@ -92,6 +92,8 @@ CORE_TESTS = [
     "test/test_csg_test_ext_0009.py",
     "test/test_csg_frame_templates.py",
     "test/test_gw_new_gen.py",
+    "test/test_gw_ext_cmd.py",
+    "test/test_gw10_full_coverage.py",
     "test/test_gw_monitor_summary.py",
     "test/test_gw_app_summary_detail.py",
     "test/test_gw10_app_dispatch.py",
@@ -115,6 +117,10 @@ CORE_TESTS = [
     "test/test_dlt645_pv_ext.py",
     # 入网信息扩展 DI FFAA0001（双模/中继模块：入网状态/STA 地址/本节点与代理 TEI/通道角色层级/CCO 地址）
     "test/test_dlt645_net_info_ext.py",
+    # 山东量测开关扩展 DI 02810000（下挂电表数量/6B地址+1B协议类型）
+    "test/test_dlt645_sd_switch_ext.py",
+    # 南网645功率因数 DI（061205xx：协议0负荷曲线 + 协议6 DI 表）
+    "test/test_dlt645_south_curve_pf.py",
     # 南网光伏无线模组接口手册 V1.6（无线模组扩展 DI/控制码：频段/地址列表/拓扑/升级/在网状态）
     "test/test_dlt645_pv_wireless.py",
     # 同一手册的**组帧**方向（12 个扩展 DI 的字段模板 + 06H/86H/1EH/9EH 命令 + 组帧↔解析闭环）
@@ -277,9 +283,21 @@ GUI_TESTS = [
     "test/test_test_plan_rounds.py",
     # 测试方案页：Python 脚本测试项端到端（PASS/FAIL/IGNORE + 轮次 + 超时打断）
     "test/test_test_plan_python_script.py",
+    # 测试方案页：用例列表 + 表格/流程图双视图（拖拽重排/删除/多用例持久化）
+    "test/test_test_plan_cases_flow.py",
+    # 测试方案页：流程控制节点（条件分支/循环跳转/应答字段条件/防死循环）
+    "test/test_test_plan_flow_control.py",
+    # 测试方案页：运行控制迁移到用例页 + 多选用例队列执行 + 流程图单步运行
+    "test/test_test_plan_run_controls.py",
+    # 测试方案页：流程图画布多列布局 / 自由拖拽位置持久化 / 插入步骤
+    "test/test_test_plan_flow_layout.py",
     # 状态栏串口/蓝牙连接指示（图标染色/点击/蓝牙信号同步）—— 见 test_statusbar_stats.py
     # 批量详情表双击内层报文 → 自动识别协议（645/698/依瓦/南网上行/HDLC/Wrapper）并弹对应解析
     "test/test_nested_frame_detect.py",
+    # 协议6 批量从混杂日志自证抽 DLT645 帧 + 桌面/Web/共享同源 + 端到端批量解析
+    "test/test_dlt645_batch_log_extract.py",
+    # 协议0 事件分组/扩展深解 + 业务深度摘要/类型列 + 多关键词搜索与业务过滤下拉
+    "test/test_south_deep_summary_filter.py",
 ]
 
 # 已知环境失败：不因它挡发布，但会标 WARN

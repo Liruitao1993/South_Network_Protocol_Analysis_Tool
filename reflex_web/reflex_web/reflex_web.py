@@ -876,10 +876,15 @@ class State(rx.State):
                 )
 
             # 步骤1.5：全局 hex 清洗（对齐 GUI 的 _clean_hex_input(keep_newlines=True)）
+            # DLT645（协议6）自证抽帧在 hex 清洗前的原文上做，避免前缀 hex 字母与时间戳粘进帧前
+            raw_before_hex_clean = input_text
             input_text = clean_hex_input(input_text, keep_newlines=True)
 
             # 步骤2：帧提取
-            frame_hexes = extract_frames_for_protocol(input_text, self.current_protocol)
+            extract_source = (
+                raw_before_hex_clean if self.current_protocol == 6 else input_text
+            )
+            frame_hexes = extract_frames_for_protocol(extract_source, self.current_protocol)
             if not frame_hexes:
                 self.message = "未找到有效帧数据"
                 self.message_type = "warning"

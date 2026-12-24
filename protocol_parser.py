@@ -1,6 +1,7 @@
 import struct
 from typing import Dict, Any, Optional, Tuple
 from protocol_tool import ControlField
+from dlt645_data_codec import decode_value
 import custom_di_store
 import ctypes
 
@@ -584,8 +585,8 @@ class ProtocolFrameParser:
 
         # AFN=05H 上报信息
         (0xE8, 0x05, 0x05, 0x01): "上报任务数据",
-        (0xE8, 0x05, 0x05, 0x02): "上报从节点",
-        (0xE8, 0x05, 0x05, 0x03): "上报从节点",
+        (0xE8, 0x05, 0x05, 0x02): "上报从节点事件",
+        (0xE8, 0x05, 0x05, 0x03): "上报从节点信息",
         (0xE8, 0x05, 0x05, 0x04): "上报从节点主动注册结束",
         (0xE8, 0x05, 0x05, 0x05): "上报任务状态",
         (0xE8, 0x05, 0x05, 0x06): "上报电能表数据",
@@ -1232,8 +1233,10 @@ class ProtocolFrameParser:
         return {
             "等待时间": {
                 "值": wait_time,
+                "十进制": wait_time,
                 "单位": "秒",
-                "原始字节": data[0:2].hex().upper()
+                "原始字节": data[0:2].hex().upper(),
+                "说明": f"{wait_time} 秒"
             }
         }
 
@@ -2262,43 +2265,96 @@ class ProtocolFrameParser:
         interval = content[9]
         m = content[10]
 
-        # 表62 DI 映射：(DI1, DI0) -> (名称, 单位长度, 块数据子项数)
+        # 表62 DI 映射：(DI1, DI0) -> (DI名称, 字段表)
+        # 字段表 = ((字段名, 数据格式, 单位, 字节数), ...)；
+        # 单值数据项只有 1 个字段，FF 数据块为块内各子项。
+        def _one(name: str, data_type: str, unit: str, length: int):
+            return name, ((name, data_type, unit, length),)
+
+        voltage_block = (
+            ("A相电压", "XXX.X", "V", 2),
+            ("B相电压", "XXX.X", "V", 2),
+            ("C相电压", "XXX.X", "V", 2),
+        )
+        current_block = (
+            ("A相电流", "XXX.XXX", "A", 3),
+            ("B相电流", "XXX.XXX", "A", 3),
+            ("C相电流", "XXX.XXX", "A", 3),
+        )
+        active_power_block = (
+            ("总有功功率", "XX.XXXX", "kW", 3),
+            ("A相有功功率", "XX.XXXX", "kW", 3),
+            ("B相有功功率", "XX.XXXX", "kW", 3),
+            ("C相有功功率", "XX.XXXX", "kW", 3),
+        )
+        reactive_power_block = (
+            ("总无功功率", "XX.XXXX", "kvar", 3),
+            ("A相无功功率", "XX.XXXX", "kvar", 3),
+            ("B相无功功率", "XX.XXXX", "kvar", 3),
+            ("C相无功功率", "XX.XXXX", "kvar", 3),
+        )
+        power_factor_block = (
+            ("总功率因数", "X.XXX", "", 2),
+            ("A相功率因数", "X.XXX", "", 2),
+            ("B相功率因数", "X.XXX", "", 2),
+            ("C相功率因数", "X.XXX", "", 2),
+        )
+        energy_block = (
+            ("正向有功总电能", "XXXXXX.XX", "kWh", 4),
+            ("反向有功总电能", "XXXXXX.XX", "kWh", 4),
+            ("组合无功1总电能", "XXXXXX.XX", "kvarh", 4),
+            ("组合无功2总电能", "XXXXXX.XX", "kvarh", 4),
+        )
+        quadrant_energy_block = (
+            ("第一象限无功总电能", "XXXXXX.XX", "kvarh", 4),
+            ("第二象限无功总电能", "XXXXXX.XX", "kvarh", 4),
+            ("第三象限无功总电能", "XXXXXX.XX", "kvarh", 4),
+            ("第四象限无功总电能", "XXXXXX.XX", "kvarh", 4),
+        )
+        demand_block = (
+            ("当前有功需量", "XX.XXXX", "kW", 3),
+            ("当前无功需量", "XX.XXXX", "kvar", 3),
+        )
+
         curve_di_map = {
-            (0x01, 0x01): ("A相电压", 2, 1),
-            (0x01, 0x02): ("B相电压", 2, 1),
-            (0x01, 0x03): ("C相电压", 2, 1),
-            (0x01, 0xFF): ("电压曲线数据块", 2, 3),
-            (0x02, 0x01): ("A相电流", 3, 1),
-            (0x02, 0x02): ("B相电流", 3, 1),
-            (0x02, 0x03): ("C相电流", 3, 1),
-            (0x02, 0xFF): ("电流曲线数据块", 3, 3),
-            (0x03, 0x01): ("A相有功功率", 3, 1),
-            (0x03, 0x02): ("B相有功功率", 3, 1),
-            (0x03, 0x03): ("C相有功功率", 3, 1),
-            (0x03, 0xFF): ("有功功率曲线数据块", 3, 4),
-            (0x04, 0x01): ("A相无功功率", 3, 1),
-            (0x04, 0x02): ("B相无功功率", 3, 1),
-            (0x04, 0x03): ("C相无功功率", 3, 1),
-            (0x04, 0xFF): ("无功功率曲线数据块", 3, 4),
-            (0x05, 0x01): ("A相功率因数", 2, 1),
-            (0x05, 0x02): ("B相功率因数", 2, 1),
-            (0x05, 0x03): ("C相功率因数", 2, 1),
-            (0x05, 0xFF): ("功率因数曲线数据块", 2, 4),
-            (0x06, 0x01): ("正向有功总电能", 4, 1),
-            (0x06, 0x02): ("反向有功总电能", 4, 1),
-            (0x06, 0x03): ("组合无功1总电能", 4, 1),
-            (0x06, 0x04): ("组合无功2总电能", 4, 1),
-            (0x06, 0x00): ("有功、无功曲线总电能总数据块", 4, 4),
-            (0x06, 0xFF): ("有功、无功曲线总电能总数据块", 4, 4),
-            (0x07, 0x05): ("第一象限无功总电能", 4, 1),
-            (0x07, 0x06): ("第二象限无功总电能", 4, 1),
-            (0x07, 0x07): ("第三象限无功总电能", 4, 1),
-            (0x07, 0x08): ("第四象限无功总电能", 4, 1),
-            (0x07, 0x00): ("四象限无功曲线数据块", 4, 4),
-            (0x07, 0xFF): ("四象限无功曲线数据块", 4, 4),
-            (0x08, 0x01): ("当前有功需量", 3, 1),
-            (0x08, 0x02): ("当前无功需量", 3, 1),
-            (0x08, 0xFF): ("当前需量曲线数据块", 3, 2),
+            (0x01, 0x01): _one("A相电压", "XXX.X", "V", 2),
+            (0x01, 0x02): _one("B相电压", "XXX.X", "V", 2),
+            (0x01, 0x03): _one("C相电压", "XXX.X", "V", 2),
+            (0x01, 0xFF): ("电压曲线数据块", voltage_block),
+            (0x02, 0x01): _one("A相电流", "XXX.XXX", "A", 3),
+            (0x02, 0x02): _one("B相电流", "XXX.XXX", "A", 3),
+            (0x02, 0x03): _one("C相电流", "XXX.XXX", "A", 3),
+            (0x02, 0xFF): ("电流曲线数据块", current_block),
+            (0x03, 0x00): _one("总有功功率", "XX.XXXX", "kW", 3),
+            (0x03, 0x01): _one("A相有功功率", "XX.XXXX", "kW", 3),
+            (0x03, 0x02): _one("B相有功功率", "XX.XXXX", "kW", 3),
+            (0x03, 0x03): _one("C相有功功率", "XX.XXXX", "kW", 3),
+            (0x03, 0xFF): ("有功功率曲线数据块", active_power_block),
+            (0x04, 0x00): _one("总无功功率", "XX.XXXX", "kvar", 3),
+            (0x04, 0x01): _one("A相无功功率", "XX.XXXX", "kvar", 3),
+            (0x04, 0x02): _one("B相无功功率", "XX.XXXX", "kvar", 3),
+            (0x04, 0x03): _one("C相无功功率", "XX.XXXX", "kvar", 3),
+            (0x04, 0xFF): ("无功功率曲线数据块", reactive_power_block),
+            (0x05, 0x00): _one("总功率因数", "X.XXX", "", 2),
+            (0x05, 0x01): _one("A相功率因数", "X.XXX", "", 2),
+            (0x05, 0x02): _one("B相功率因数", "X.XXX", "", 2),
+            (0x05, 0x03): _one("C相功率因数", "X.XXX", "", 2),
+            (0x05, 0xFF): ("功率因数曲线数据块", power_factor_block),
+            (0x06, 0x01): _one("正向有功总电能", "XXXXXX.XX", "kWh", 4),
+            (0x06, 0x02): _one("反向有功总电能", "XXXXXX.XX", "kWh", 4),
+            (0x06, 0x03): _one("组合无功1总电能", "XXXXXX.XX", "kvarh", 4),
+            (0x06, 0x04): _one("组合无功2总电能", "XXXXXX.XX", "kvarh", 4),
+            (0x06, 0x00): ("有功、无功曲线总电能总数据块", energy_block),
+            (0x06, 0xFF): ("有功、无功曲线总电能总数据块", energy_block),
+            (0x07, 0x05): _one("第一象限无功总电能", "XXXXXX.XX", "kvarh", 4),
+            (0x07, 0x06): _one("第二象限无功总电能", "XXXXXX.XX", "kvarh", 4),
+            (0x07, 0x07): _one("第三象限无功总电能", "XXXXXX.XX", "kvarh", 4),
+            (0x07, 0x08): _one("第四象限无功总电能", "XXXXXX.XX", "kvarh", 4),
+            (0x07, 0x00): ("四象限无功曲线数据块", quadrant_energy_block),
+            (0x07, 0xFF): ("四象限无功曲线数据块", quadrant_energy_block),
+            (0x08, 0x01): _one("当前有功需量", "XX.XXXX", "kW", 3),
+            (0x08, 0x02): _one("当前无功需量", "XX.XXXX", "kvar", 3),
+            (0x08, 0xFF): ("当前需量曲线数据块", demand_block),
         }
 
         result = {
@@ -2330,14 +2386,16 @@ class ProtocolFrameParser:
 
             if di3 != 0x06 or di2 != 0x12:
                 name = f"未知数据项 (DI={di_val.hex().upper()})"
+                field_specs = ()
                 point_len = 0
             else:
                 di_info = curve_di_map.get((di1, di0))
                 if di_info:
-                    name, base_len, block_count = di_info
-                    point_len = base_len * block_count
+                    name, field_specs = di_info
+                    point_len = sum(spec[3] for spec in field_specs)
                 else:
                     name = f"未知数据项 (DI={di_val.hex().upper()})"
+                    field_specs = ()
                     point_len = 0
 
             item_result = {
@@ -2351,14 +2409,27 @@ class ProtocolFrameParser:
                     data_bytes = content[pos:pos + total_len]
                     item_result["数据"] = data_bytes.hex().upper()
 
+                    raw_point_strs = []
                     point_strs = []
                     for p in range(n):
                         pdata = data_bytes[p * point_len:(p + 1) * point_len]
+                        raw_point_strs.append(f"点{p+1}: {pdata.hex().upper()}")
                         if all(b == 0xFF for b in pdata):
                             point_strs.append(f"点{p+1}: 无数据")
                         else:
-                            point_strs.append(f"点{p+1}: {pdata.hex().upper()}")
-                    item_result["数据点"] = "; ".join(point_strs)
+                            text = self._format_curve_point(pdata, field_specs)
+                            point_strs.append(f"点{p+1}: {text}")
+                    if len(field_specs) == 1:
+                        field_name, data_type, unit, _ = field_specs[0]
+                        point_note = f"{field_name}；格式{data_type}" + (
+                            f"；单位{unit}" if unit else "")
+                    else:
+                        point_note = f"{name}；按块内 {len(field_specs)} 个子项格式与单位解码"
+                    item_result["数据点"] = {
+                        "原始值": "; ".join(raw_point_strs),
+                        "解析值": "; ".join(point_strs),
+                        "说明": point_note,
+                    }
                     pos += total_len
                 else:
                     item_result["说明"] = f"数据长度不足（期望{total_len}字节，剩余{len(content)-pos}字节）"
@@ -2370,61 +2441,122 @@ class ProtocolFrameParser:
 
         return result
 
+    @staticmethod
+    def _format_curve_point(raw: bytes, field_specs) -> str:
+        """按表62字段表解码一个曲线采集点（含单位）。
+
+        ``field_specs`` 为 ((字段名, 数据格式, 单位, 字节数), ...)；
+        单值数据项直接返回值，块数据项返回「字段名=值」列表。
+        全 FF 子项显示「无数据」，BCD 非法时回退原始 HEX。
+        """
+        parts = []
+        offset = 0
+        multi = len(field_specs) > 1
+        for field_name, data_type, unit, length in field_specs:
+            chunk = raw[offset:offset + length]
+            offset += length
+            if len(chunk) < length:
+                text = chunk.hex().upper()
+            elif all(b == 0xFF for b in chunk):
+                text = "无数据"
+            else:
+                text = decode_value(chunk, data_type, unit, field_name) or chunk.hex().upper()
+            parts.append(f"{field_name}={text}" if multi else text)
+        return ", ".join(parts)
+
     def _parse_report_event_data(self, data: bytes) -> Dict[str, Any]:
         """解析上报从节点事件数据内容 (DI=E8050502)
 
-        格式: [报文长度L 1字节BIN] [报文内容 L字节]
-        报文内容: [事件类型 1B] [类型 1B] [A0~A5 6B] ...
+        外层：报文长度L + 报文内容。长度域兼容 1B（13文档 / 1-1.md 表45）与
+        PLUZ 2B（PLUZ规范表90）——严格按长度自证二选一，互不吻合时保持 1B 并提示。
+        报文内容（事件体）由 `_parse_event_body` 统一解析（事件扩展 E8050512 共用）。
         """
         if len(data) < 1:
             return {"原始数据": data.hex().upper(), "说明": "数据长度不足"}
 
-        # 报文长度 L (1字节)
-        msg_len = data[0]
-        result = {
-            "报文长度(L)": {"原始值": f"0x{data[0]:02X}", "十进制": msg_len}
-        }
+        use_2byte = False
+        if len(data) >= 3:
+            l1_exact = (len(data) - 1) == data[0]
+            l2_exact = (len(data) - 2) == int.from_bytes(data[0:2], 'little')
+            if l2_exact and not l1_exact:
+                use_2byte = True
 
-        # 报文内容
-        content_start = 1
-        if len(data) < content_start + msg_len:
-            result["报文内容"] = data[content_start:].hex().upper()
-            result["说明"] = "数据长度不足，报文内容被截断"
-            return result
+        content_start = 2 if use_2byte else 1
+        msg_len = int.from_bytes(data[0:content_start], 'little')
+        raw_len_hex = (f"0x{data[0]:02X}" if not use_2byte else data[0:2].hex().upper())
+        result = {
+            "报文长度(L)": {"原始值": raw_len_hex, "十进制": msg_len}
+        }
+        if msg_len != len(data) - content_start:
+            result["报文长度(L)"]["说明"] = (
+                f"⚠ 声明报文长度 {msg_len} 字节与实际内容 {len(data) - content_start} 字节不符"
+            )
 
         content = data[content_start:content_start + msg_len]
         result["报文内容"] = content.hex().upper()
+        result.update(self._parse_event_body(content))
+        if len(data) < content_start + msg_len and "说明" not in result:
+            result["说明"] = "数据长度不足，报文内容被截断"
+        return result
 
-        if len(content) < 2:
-            result["说明"] = "报文内容长度不足"
-            return result
+    def _parse_event_body(self, content: bytes) -> Dict[str, Any]:
+        """事件报文内容公共解析（E8 05 05 02 与 E8 05 05 12 扩展共用）。
+
+        依据 1-1.md 表45 及示例（`82 01 <6B> 02 <6B> 02 <6B>` = 22 字节）：
+          事件类型(1B) + 重复 [ 类型(1B) + A0~A5(6B) ] 组（每组 7 字节，各组可不同节点类型）。
+        保留顶层 `类型`（首组节点类型，兼容既有表格展示），并给出每组完整
+        `节点类型 + 电表地址(A0~A5)` 列表与 `节点数量`，多组不再错位吃字节。
+        """
+        if not content:
+            return {"说明": "报文内容为空"}
 
         event_type = content[0]
-        type_val = content[1]
-
-        result["事件类型"] = {
-            "原始值": f"0x{event_type:02X}",
-            "说明": self._get_event_type_desc(event_type)
-        }
-        result["类型"] = {
-            "原始值": f"0x{type_val:02X}",
-            "说明": self._get_event_node_type_desc(type_val, event_type)
+        result: Dict[str, Any] = {
+            "事件类型": {
+                "原始值": f"0x{event_type:02X}",
+                "说明": self._get_event_type_desc(event_type)
+            }
         }
 
-        # 解析 A0~A5 (电表地址)，支持多个从节点
-        pos = 2
-        node_list = []
-        while pos + 6 <= len(content):
-            addr = content[pos:pos + 6]
-            node_list.append({"电表地址(A0~A5)": {"原始值": addr.hex().upper(), "解析值": addr[::-1].hex().upper()}})
-            pos += 6
+        groups = []
+        pos = 1
+        while pos + 7 <= len(content):
+            type_val = content[pos]
+            addr = content[pos + 1:pos + 7]
+            type_desc = self._get_event_node_type_desc(type_val, event_type)
+            groups.append({
+                "序号": len(groups) + 1,
+                "节点类型": {"原始值": f"0x{type_val:02X}", "说明": type_desc},
+                "电表地址(A0~A5)": {
+                    "原始值": addr.hex().upper(),
+                    "解析值": addr[::-1].hex().upper(),
+                },
+            })
+            pos += 7
 
-        if node_list:
-            result["从节点列表"] = node_list
+        if groups:
+            first_t_raw = groups[0]["节点类型"]["原始值"]
+            first_t_val = int(first_t_raw, 16)
+            result["类型"] = {
+                "原始值": first_t_raw,
+                "说明": self._get_event_node_type_desc(first_t_val, event_type),
+            }
+            result["节点数量"] = {
+                "原始值": f"0x{len(groups):02X}",
+                "十进制": len(groups),
+            }
+            result["从节点列表"] = groups
+        elif len(content) >= 2:
+            # 不足一整组（2~7 字节）：保留首类型字段供排查，地址放剩余数据不猜组
+            type_val = content[1]
+            result["类型"] = {
+                "原始值": f"0x{type_val:02X}",
+                "说明": self._get_event_node_type_desc(type_val, event_type),
+            }
+            pos = 2
 
         if pos < len(content):
             result["剩余数据"] = content[pos:].hex().upper()
-
         return result
 
     def _get_event_type_desc(self, event_type: int) -> str:
@@ -2437,12 +2569,13 @@ class ProtocolFrameParser:
         return events.get(event_type, f"未知事件 ({event_type:02X})")
 
     def _get_event_node_type_desc(self, type_val: int, event_type: int) -> str:
-        """获取事件中的类型说明"""
+        """获取事件中的节点类型说明"""
         if event_type in (0x81, 0x82):
-            # 停电/上电事件
-            return "电表" if type_val == 0x00 else f"其他保留 ({type_val:02X})"
+            # 停/上电事件（1-1.md §5.5.1：00电表 01采集器 02采集器下接电表）
+            types = {0x00: "电表", 0x01: "采集器", 0x02: "采集器下接电表"}
+            return types.get(type_val, f"其他保留 ({type_val:02X})")
         elif event_type == 0xA1:
-            # 拒绝从节点信息上报
+            # 拒绝从节点信息上报（PLUZ 规范：00单相模块 01三相模块）
             types = {0x00: "单相模块", 0x01: "三相模块"}
             return types.get(type_val, f"其他保留 ({type_val:02X})")
         return f"未知 ({type_val:02X})"
@@ -4824,6 +4957,8 @@ class ProtocolFrameParser:
         else:
             content = data[2:]
         result["报文内容"] = content.hex().upper()
+        # 深度展开事件体（事件类型 + 各节点类型/地址），同时保留原有 报文长度/报文内容 键
+        result.update(self._parse_event_body(content))
         return result
 
     def _calculate_checksum(self, data: bytes) -> int:

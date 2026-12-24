@@ -19,7 +19,8 @@ Qt 模块 ⇒ 纯逻辑必须先落地到这里，由 ``serial_tool_widget`` **�
 可被串口页 / 蓝牙页 / 升级页以及无 GUI 的脚本安全引用。
 """
 
-from typing import Optional
+import re
+from typing import List, Optional
 
 import wakeup_prefix
 
@@ -282,3 +283,66 @@ def frame_incomplete(strategy: Optional[str], buf) -> bool:
     else:
         need = declared_frame_len(buf)
     return bool(need) and len(buf) < need
+
+
+# ── DLT645 批量日志抽帧（纯逻辑唯一实现，桌面 / 共享 batch_core / Web 共用）──────
+
+_RE_LEADING_0X = re.compile(r"(?<![0-9A-Fa-f])0[xX]")
+_RE_HEX_RUN = re.compile(r"[0-9A-Fa-f]{2,}")
+
+
+def _scan_645_hex(clean: str) -> List[str]:
+    """在纯 hex 串中按「双 68H + 长度域 L（整帧 = L+12）+ 末字节 16H」自证抽帧。"""
+    frames: List[str] = []
+    n = len(clean)
+    i = 0
+    # 645 最短帧（L=0）：68 + 地址6 + 68 + C + L(0) + CS + 16 = 12 字节 = 24 字符
+    while i + 24 <= n:
+        pos = clean.find("68", i)
+        if pos == -1 or pos + 20 > n:
+            break
+        # 自证①：偏移 7 必须是第二个起始符 68H（排除南网/698.45/随机 68）
+        if clean[pos + 14 : pos + 16] != "68":
+            i = pos + 2
+            continue
+        data_len = int(clean[pos + 18 : pos + 20], 16)
+        total = data_len + 12
+        hex_len = total * 2
+        # 长度域装不下：不在这里 break（日志中夹一条坏长度帧不能吞掉后面的好帧）
+        if pos + hex_len > n:
+            i = pos + 2
+            continue
+        candidate = clean[pos : pos + hex_len]
+        # 自证②：按长度域落位的末字节必须是 16H（数据域里的 16H 不会提前截断）
+        if candidate[-2:] != "16":
+            i = pos + 2
+            continue
+        frames.append(candidate)
+        i = pos + hex_len
+    return frames
+
+
+def extract_dlt645_frames(text: str) -> List[str]:
+    """从日志/文本中提取标准 DL/T 645-2007 帧，返回大写无分隔 hex 字符串列表。
+
+    - **唯一实现**：桌面 ``MainWindow._extract_frames_for_protocol``、共享
+      ``batch_core.extract_frames_for_protocol``、Web ``web_utils.extract_frames_for_protocol``
+      三处共用（`extract_strategy="dlt645"`），不要在调用方再写第二份游标切帧。
+    - **自证判据**：① ``byte7 == 0x68``（地址域后第二起始符）；② 按 ``L+12`` 落位后末字节为 ``16H``。
+      数据域已 ``+0x33``，内部出现 ``0x16`` 是合法数据字节，绝不按 ``16`` 搜索截尾。
+    - **日志前缀兼容**：按连续 hex 段**各自向左偶数配对**拼接，段与段的边界永远是整字节边界，
+      避免前缀里的奇数个 hex 字母（如 ``mrd`` 中的 ``d``、``C2C``）与帧体错位半个字节；
+      兼容空格分隔（``68 11 ...``）、``0x68`` 前缀、一行多帧粘包及带 ``Line N:`` 的日志行。
+    - **零帧返回 ``[]``**：找不到合规 645 帧时由调用方决定是否回落原行模式。
+    """
+    if not text:
+        return []
+    cleaned_0x = _RE_LEADING_0X.sub("", text)
+    # 主路径：每个 hex 段内部成对切分，去掉段尾落单的半字节，杜绝跨段拼出伪 68 或半字节错位
+    parts = [run[: (len(run) // 2) * 2].upper() for run in _RE_HEX_RUN.findall(cleaned_0x)]
+    found = _scan_645_hex("".join(parts))
+    if found:
+        return found
+    # 兜底：个别日志格式把 hex 段以非常规方式拆断时，退回整段全局清洗再自证一次
+    clean_all = re.sub(r"[^0-9A-Fa-f]", "", cleaned_0x).upper()
+    return _scan_645_hex(clean_all)

@@ -640,8 +640,13 @@ def extract_frames_for_protocol(text: str, protocol_index: int) -> list[str]:
         return [f.strip() for f in text.splitlines() if f.strip()]
     elif protocol_index == 4:  # DLMS Wrapper裸报文：识别Wrapper头部并分割
         return extract_wrapper_frames(text)
-    elif protocol_index == 6:  # DLT645-2007：按行分割，每行一帧
-        return [f.strip() for f in text.splitlines() if f.strip()]
+    elif protocol_index == 6:  # DLT645-2007：日志自证抽帧（与桌面同源 frame_deframe）
+        from frame_deframe import extract_dlt645_frames
+        found = extract_dlt645_frames(text)
+        if found:
+            return found
+        clean = clean_hex_input(text, keep_newlines=True)
+        return [f.strip() for f in clean.splitlines() if f.strip()]
     elif protocol_index == 8:  # 698.45：68 开头、16 结束，帧总长 = L + 2（6.2.2 a）
         clean = re.sub(r'[^0-9A-Fa-f]', '', text).upper()
         return extract_69845_frames(clean)
@@ -1203,6 +1208,16 @@ def _frame_summary_core(
             from yw645_parser import YW645Parser
 
             return YW645Parser().get_summary(frame_bytes)
+
+    if protocol_index == 0:
+        # 南网协议摘要：与桌面 `_summary_core` 同一实现（内层 DI/OAD 由外层统一追加）
+        from batch_core import south_summary
+        return south_summary(table_data)
+
+    if protocol_index == 6:
+        # DLT645 摘要：与桌面 `_summary_core` / `batch_core` 单一实现
+        from batch_core import dlt645_summary
+        return dlt645_summary(table_data)
 
     if protocol_index == 9:
         return get_csg_new_gen_summary(table_data)

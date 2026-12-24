@@ -132,14 +132,19 @@ def test_di_map_and_merge():
     import json as _json
 
     from dlt645_net_info_ext import NET_INFO_DI_MAP as _NET_INFO_MAP
+    from dlt645_sd_switch_ext import SWITCH_DI_MAP as _SWITCH_DI_MAP
+    from dlt645_south_curve_ext import SOUTH_CURVE_PF_DI_MAP as _SOUTH_CURVE_MAP
 
     with open(Path(__file__).resolve().parent.parent / "dlt645_di.json", encoding="utf-8") as f:
         _std_count = len(_json.load(f).get("di_map", {}))
-    expected_page = _std_count + total + len(_NET_INFO_MAP)
+    expected_page = (_std_count + total + len(_NET_INFO_MAP) + len(_SWITCH_DI_MAP)
+                     + len(_SOUTH_CURVE_MAP))
     check("查询页含标准 DI + 全部扩展 DI",
           len(lookup.data) == expected_page,
           f"{len(lookup.data)} vs {expected_page}"
-          f"（标准 {_std_count} + 光伏 {total} + 入网信息 {len(_NET_INFO_MAP)}）")
+          f"（标准 {_std_count} + 光伏 {total} + 入网信息 {len(_NET_INFO_MAP)}"
+          f" + 量测开关扩展 {len(_SWITCH_DI_MAP)}"
+          f" + 南网功率因数 {len(_SOUTH_CURVE_MAP)}）")
 
     # 扩展 DI 不得写入生成物
     with open(Path(__file__).resolve().parent.parent / "dlt645_di.json", encoding="utf-8") as f:

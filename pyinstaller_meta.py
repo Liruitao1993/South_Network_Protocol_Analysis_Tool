@@ -227,6 +227,7 @@ HIDDENIMPORTS = [
     'dl_t698_45_parser',
     'csg_new_gen_parser',
     'gw_new_gen_parser',
+    'gw_new_gen_beacon_parser',
     'gw_new_gen_cmd_payloads',
     'gw_new_gen_mme_parser',
     'hdc10_parser',

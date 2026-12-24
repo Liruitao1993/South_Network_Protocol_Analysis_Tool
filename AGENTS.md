@@ -309,6 +309,8 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
 │   ├── dlms_deep_parser.py         # DLMS-APDU深度解析 (DLMSDeepParser) - 双击表格行触发
 │   ├── dlt645_parser.py            # DLT645-2007 (DLT645Parser)
 │   ├── dlt645_data_codec.py        # DLT645 数据域编解码（decode_*/split_* 与 encode_*/pack_* 成对互逆）
+│   ├── dlt645_sd_switch_ext.py     # 山东量测开关扩展 DI 02810000（下挂电表地址列表，1.26.48 起）
+│   ├── dlt645_south_curve_ext.py   # 南网645负荷曲线功率因数 DI 06120500~06120503 / 061205FF（1.26.48 起）
 │   ├── dl_t698_45_parser.py        # 698.45 链路层 (DLT69845Parser)
 │   │   └── dl_t698_45_apdu_parser.py # 698.45 APDU (DLT69845APDUParser) - 延迟导入避免循环依赖
 │   │       └── dl_t698_45_axdr.py     # A-XDR 编解码 (AXDRCoder, DL/T 790.6-2010)
@@ -319,6 +321,7 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
 │   └── csg_new_gen_cmd_payloads.py # 应用层命令业务数据单元解析
 ├── gw_new_gen_parser.py        # 国网新一代双模 (GWNewGenParser) — 国网新一代双模通信互联互通
 │   ├── gw_new_gen_mme_parser.py  # 国网新一代 MME 管理消息解析（关联/代理变更/发现列表/诊断等）
+│   ├── gw_new_gen_beacon_parser.py # 国网新一代信标载荷解析（表21~表37，标准/精简信标）
 │   └── gw_new_gen_cmd_payloads.py # 国网新一代应用层命令载荷解析
 ├── hdc10_parser.py            # HDC 1.0 双模互联互通 (HDC10Parser) — Q/GDW 12087.42-2020
 │   └── hdc10_mme_parser.py    # HDC 1.0 MME 网络管理消息解析（关联/发现列表/时隙分配等）
@@ -644,11 +647,17 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
 > **遇到协议定义不确定时，必须按本表检索对应文档，禁止凭记忆推断。**
 > 文档路径均为**项目根目录**下的相对路径（新一代协议文档在子目录）。
 
+> **规范版本台账（唯一来源）**：`docs/协议规范版本记录.md` —— 每个协议当前以哪一份规范为准（文件名 + 版本 + 日期）、协议 10 的 V6 逐项变更 × 实现状态都在那里。**接手/发版前先读它**；拿到新版规范时先更新它再改代码。本节列出的文档路径只是入口，版本判定以台账为准。
+
 ### 5.1 南网协议（索引 0）
 
 - **解析器**：`protocol_parser.py` (ProtocolFrameParser) + `protocol_tool.py` (ControlField/Frame)
 - **组帧**：`send_frame_lib.py` + `frame_generator_schema.py`
 - **校验器**：`validator/nw_validator.py`
+- **事件解析与批量深度摘要（1.26.48 起）**：
+  - `E8050502` / `E8050512` 事件体统一走 `_parse_event_body`：`事件类型(1B) + [类型(1B) + A0~A5(6B)] × N`（**7B 一组，各组类型可不同**，勿按 1 个类型+连续 N 个 6B 切，依据 `1-1.md` 表45 示例）；类型映射 `00电表/01采集器/02采集器下接电表`（`0xA1` 拒绝事件为 `00单相模块/01三相模块`）。`0502` 长度域兼容 1B/PLUZ 2B 严格自证（不吻合保持 1B 并在 `说明` 提示，**不要盲切 2B 吃事件首字节**）。
+  - 批量「协议/类型」与「摘要」单源在 `batch_core.south_type_name` / `south_summary`（桌面 `_get_frame_type_name` / `_summary_core` / `batch_core` / Web `_frame_summary_core` 共用）；内层 645/698 的 DI/OAD 后缀仍由 `nested_frame_detect.summary_item_ids` 在 `_get_summary_from_table_data` / Web `get_frame_summary` 末尾追加（**不要搬进核心摘要造成重复或破坏 `endswith` 契约**）。
+  - 批量过滤栏有「业务过滤」下拉（`batch_biz_filter`，默认 `itemData=None` 不启用，选项与 `_type_name` 同步）与多关键词搜索（空格分隔为 AND；单关键词匹配规则与 `_filter_oracle` 完全一致）；改过滤逻辑必须跑 `test_gui_batch_perf.py` 与 `test_south_deep_summary_filter.py`。
 - **参考文档**：
   - `PLUZ计量自动化系统技术规范.md` — **主协议文档**，帧结构/AFN/DI 定义
   - `LME产品相关信息生产运维接口手册_V2.4_251115.md` — 详细信息条目定义（docx 同名源文件可转换）
@@ -694,6 +703,28 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
     （与 pv/wireless 扩展同一模式，禁止只改一处）；扩展行是 4 元组（与 LME/无线/光伏一致，
     GUI 包装按名字给偏移，故这些行点击不高亮 —— 既有行为，与其它扩展一致）；
   - 回归：`test/test_dlt645_net_info_ext.py`（40 项：两帧逐字段、CS、边界/告警/长度不足/多余字节/非 BCD、DI 表并入与查询页命中）。
+- **山东量测开关扩展 DI `02810000`（1.26.48，`dlt645_sd_switch_ext.py`）**：
+  依据 `协议文档/6.645协议/山东量测开关载波模块开发技术要求-正泰-v20241104.docx`（已同步转 `.md`）
+  「获取量测开关单元下挂电表地址」与 `协议文档/11.HDC协议/2024年2批HDC模块即装即采增补协议要求(山东).md`
+  「设备通信协议类型」：
+  - 读请求（`11H`，`L=04H`）数据域只有 4B DI，解析明确标「无（读请求）」，不伪造数量/地址；
+  - 应答（`91H`）减 33H 后数据域 = 4B DI + `M(1B)` + `M×(6B 通信地址 + 1B 协议类型)`，
+    6B 地址为 BCD 低字节在前（与 645 地址域同序），`M≤32`；
+  - 协议类型：`00H` 透明传输 / `02H` DL/T645-2007 / `03H` DL/T698.45 / `04H~FFH` 保留/未知；
+    长度不足、残缺记录、数量超限、非 BCD 地址与多余字节均输出 `⚠` 行；
+  - DI 表并入走 `merge_switch_di_map()`，解析器 `_load_di_map()` 与 `dlt645_di_lookup` 查询页共用同一函数；
+  - 回归：`test/test_dlt645_sd_switch_ext.py`（75 项：截图读请求、文档 14 台应答原帧、GUI 转表、查询页与边界告警）。
+- **南网645负荷曲线功率因数 DI `061205xx`（1.26.48，`dlt645_south_curve_ext.py`）**：
+  依据 `1-1.md` 表62 与 `低压电力线宽带载波深化应用技术手册v1.1.md` 表62：
+  - `06120500` 总功率因数 / `06120501` A功率因数 / `06120502` B功率因数 / `06120503` C功率因数 /
+    `061205FF` 功率因数曲线数据块；格式 `X.XXX`，单项 2 字节；
+  - DI 表并入走 `merge_south_curve_di_map()`（`setdefault` 不覆盖既有条目），解析器与
+    `dlt645_di_lookup` 查询页共用；协议0 负荷曲线 `curve_di_map` 同步补齐总项
+    `(0x03,0x00)` / `(0x04,0x00)` / `(0x05,0x00)`，并复用 `dlt645_data_codec.decode_value`
+    按表62格式/单位逐点解码（如 A相电流 `030000` → `0.003 A`、总功率因数 `0010` → `1.000`），
+    `FF` 数据块按子项分别解码并带各自单位；`数据点` 原始值列保留逐点 HEX、解析值列展示解码值；
+  - 回归：`test/test_dlt645_south_curve_pf.py`（34 项：协议6 全部 5 个 DI、查询页检索、协议0 曲线总项、
+    截图完整帧端到端、数据点值与单位、原始值/解析值分列、数据块/无数据/非法 BCD 回退）。
 - **南网21 数据项全面扩展（1.26.36，`dlt645_csg21_di.py` + `dlt645_csg21_decode.py`）**：
   《南网21智能电能表通信协议》（`协议文档/6.645协议/南网21智能电能表通信协议 (2).pdf`，附录 A 数据编码表）
   里协议6 原先不认识的数据项全部补入；**现 9735 条 / 152 个族**（1.26.36 起由 2950 条派生展开而来），
@@ -745,6 +776,7 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
   - **语义**：模式字 1 = 该事件允许主动上报（使能）；状态字 1 = 该事件已发生；**两表存在不变量 状态字 Bit(32+n) ≡ 模式字 Bit(n)（n=32..63）**
   - **「电表运行状态字 1~7」位号已于 1.23.23 修正**（原表 8 个字无一正确，且状态字3 的「供电方式」实为 Bit2~Bit1 两位域）；详见 §8 陷阱 50
 - **校验器**：`validator/dlt645_validator.py`
+- **批量日志抽帧与摘要（1.26.48 起）**：协议6 `extract_strategy="dlt645"`，批量从混杂日志（时间戳 + `C2C[3] mrd:mr[13]:` 等前缀、`Line N:`、空格分隔、`0x` 前缀、一行多帧）按「双 `68H`（偏移 7）+ 整帧 `L+12` + 末字节 `16H`」自证抽帧（数据域内 `0x16` 不截断、坏长度残帧不吞后续好帧）；**唯一实现在 `frame_deframe.extract_dlt645_frames`**，桌面 `MainWindow._extract_frames_for_protocol` / 共享 `batch_core.extract_frames_for_protocol` / Web `web_utils.extract_frames_for_protocol` 三处共用。桌面 `_prepare_batch_input` 与 Web 批量在 hex 清洗**之前**用原文抽帧（防前缀 hex 字母粘到帧前），抽不到任何 645 帧时回落原「一行一帧」。批量摘要走 `batch_core.dlt645_summary`（桌面 `_summary_core` / Web `_frame_summary_core` / `batch_core.get_summary_from_table_data` 同源：`表号 | 控制码简述 | DI 名=值` 或 `异常:ERR`）。回归：`test/test_dlt645_batch_log_extract.py`（`GUI_TESTS`）。
 - **STA 硬件初始化（复位）命令（1.24.9 起）**：`68 AA AA AA AA AA AA 68 14 0C … DA 16`（14H 写数据，DI `04A00401`，密码 `00370AA0`，操作者 `00000000`）—— 模组固定在工装底座无法断电时用它代替上下电。统一实现在 `sta_reset.py`（645/698 两个虚拟表共用，`build_frame()` 与现场帧逐字节一致）；虚拟表收到后：**广播 → 静默 + 中文日志**（旧实现会回 D4H 异常帧），单播 → 94H 正常应答。两个虚拟表页面各有「被测模组复位」下发按钮；回归 `test/test_sta_reset.py`
 - **前导 FEH 唤醒字节（1.23.76 起）**：§5.3.1「在主站发送帧信息之前，建议先发送 4 个字节 FEH，以唤醒接收方」⇒ `parse` / `check_structure` / `check_frame` / `calc_checksum` 与校验器统一**先剥离帧首连续 `0xFE`** 再判定（单一来源 `wakeup_prefix.py`），`DLT645GuiParser` 表格首行给「唤醒前导字节」且其余行偏移整体 `+skip`；详见 §8 陷阱 75
 - **参考文档**：
@@ -753,6 +785,7 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
   - `国网计量中心电能表全性能试验检测公告-第4号补遗-事件记录采集-远程费控功能和负荷曲线抄读功能.pdf` — 补遗（PDF，需用 pdf skill 检索）
   - `协议文档/6.645协议/附件1：协议转换单元【低压分布式光伏协议转换单元】-技术规范书0625.md` — **光伏协议转换单元 DL/T645-2007 扩展协议**（§D.1 三张 DI 表：变量 `02E6xxxx`/参数 `04E6xxxx`/事件 `03E6xxxx`；附录 I.3.3.1 扩展控制码 `0FH`/`8FH` 透传帧。1.23.21 起支持解析，原 `.docx` 同目录）
   - `协议文档/6.645协议/南网光伏协议转换单元无线接口手册-V1.6.md` — **无线模组接口扩展**（LME V1.6 / 2026-10-08，由同名 PDF 转换）：`02EB0000` 逆变器数据转发（波特率特征字 / 校验 / **超时 T 为 BCD**）、`04E60001` 地址列表（`1+6×M`）、`04E60002` 无线频段、`04900100` 拓扑、`04900101~04900106` 升级、`04900107` 版本、`028100FF` 在网状态；控制码扩展 `86H/06H`（上报 / 确认）、`1EH/9EH`（在网状态）、`D1H`（转发异常，`ERR=0x80` = 未入网）。解析在 `dlt645_pv_wireless.py`，**优先于**附件1 接管 `04E60001`（见 §8 陷阱 88）
+  - `协议文档/6.645协议/山东量测开关载波模块开发技术要求-正泰-v20241104.md` — **山东量测开关扩展**（正泰 V1.0 / 2024-11-04，由同名 `.docx` 转换）：`02810000` 量测开关单元下挂电表地址（读请求仅 DI；应答 `M + M×(6B 地址 + 1B 协议类型)`；协议类型 `00H/02H/03H` 由协议11 即装即采增补规范定义）。解析在 `dlt645_sd_switch_ext.py`（1.26.48 起）
 - **「645协议测试」页（1.24.1 新增，`has_dlt645_test`，仅协议6 可见）**：与协议8「协议测试」页同构，
   但分类维度是 **DI 前缀**而不是 OI：
   - `dlt645_test_core.py`（纯逻辑无 Qt）—— `catalog()` 顶级按 DI3（`00` 电能量 / `01` 需量 / `02` 电压·电流 /
@@ -1454,11 +1487,12 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
 
 - **解析器**：
   - `gw_new_gen_parser.py` (GWNewGenParser) — 国网新一代双模通信互联互通协议解析，支持 HDC 1.0 / HDC 2.0 版本判定
+  - `gw_new_gen_beacon_parser.py` — 信标载荷解析（表21~表37：标准/精简信标、管理信息条目、BPCS/PBCS）
   - `gw_new_gen_mme_parser.py` (MMETYPE_NAMES +_MME_CONTENT_PARSERS) — MME 管理消息深度解析（关联/代理变更/发现列表/网络冲突/诊断等）
   - `gw_new_gen_cmd_payloads.py` — 应用层命令业务数据单元解析
 - **校验器**：`validator/gw_new_gen_validator.py` (GWNewGenValidator)
 - **GUI 特性**：协议索引 10 时显示解析级别下拉（auto / fc_pb / fc_only / mac_only / pb_only / fc_mac / app），pb_only 模式可指定帧类型；由 `_gwcsg_parse_level` 控制
-- **解析重点**：MPDU = FC(16B) + PB；PB = PBH(1B) + MAC帧头 + MSDU + [ICV] + [填充] + [PBCS]，FC 末 3 字节为 FCCS，其后直接为 PB；MME 报文支持 FC 后直接管理消息与 0x0008 发现列表等特殊类型
+- **解析重点**：MPDU = FC(16B) + [eFC(16B，仅 OFDMA/TDA)] + PB；PB = PBH(1B) + MAC帧头 + MSDU + [ICV] + [填充] + [PBCS]，FC 末 3 字节为 FCCS，其后直接为 PB；MME 报文支持 FC 后直接管理消息与 0x0008 发现列表等特殊类型；`channel="hrf"` 时 FC 可变区域按表17/18/19 无线口径解析，默认 `plc` 保持载波表解析
 - **应用层分派（1.26.37 起，与协议11 同口径）**：
   - **MSDU 类型判据单一来源**：模块常量 `APP_MSDU_TYPES = frozenset({48, 128})`（表10 标准头 / 表13 单跳头）与 `IPV4_MSDU_TYPES = frozenset({49, 129})`。**禁止**再写 `msdu_type == 48/128/49` 硬编码（`test_gw10_app_dispatch.py` 有源码守卫）。
   - **业务 ID = 报文ID 低 12 位**：`biz_id = msg_id & 0x0FFF`，名称查表与 `parse_command_payload` 分派都用它。依据：报文ID `D[15:12]` 是信道安全机制，不参与业务识别（旧实现用完整 16 位，带安全位的报文如 `0x2004`（完整性保护的校时）会显示「未知(0x2004)」且业务数据不解析）。**「报文ID」行解析值仍必须是业务名**（批量摘要 `_gw_app_biz_summary` 的协议10 分支依赖它，见 `test_gw_app_summary_detail.py`）；新增「业务报文ID」行显示分派键。
@@ -1466,11 +1500,12 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
   - **fallback 三分**：命中 `MSG_ID_NO_FORMAT_DEFINED`（协议10 实测**空集**，28 个有名字业务全部有实现 ⇒ **不要照抄协议11 的 `{0x0A0, 0x0A4}`**）→「⚠ 格式未定义」；有名字但未命中分支 →「⚠ 未按业务格式解析（端口 0xNN …）」；无名字 →「未识别的业务数据(0xNNN)：未在本规范报文ID表中定义」+ 原始数据。
   - **`app` 级别收口在 `_parse_app_only`**（与协议11 同结构）：端口命中 / `data[3]==0 且不像 FC` → 从 0 解析；完整 MPDU → 剥 FC 后走管理消息/PB+MAC；都不命中 → 仍解析但标 `⚠ 推测解析`（陷阱23）。**`and not _looks_like_fc(data)` 不可删**（FC 的 byte3 是网络标识高字节，取 0 概率约 1/256）。`_looks_like_fc` 是模块函数（单一来源）。
   - **已知重复（待独立任务）**：`_parse_mac_and_msdu` 与 `_parse_pb_by_frame_type` 各写一份「MSDU 类型 → 应用层/MME/单跳/IPv4」分派（约 40 行 ×2）。目前只保证两处常量同源，**未合并** —— 合并会改变两条路径的异常/回退行为，需单独评审。
-- **参考文档**（位于 `国网新一代协议/` 目录）：
+- **参考文档**（位于 `国网新一代协议/` 目录；**版本以 `docs/协议规范版本记录.md` 为准**）：
+  - `双模通信互联互通技术规范 第4-2部分：数据链路层通信协议-会议讨论修订-20260723-V6(2).pdf` — **当前权威稿（V6 讨论修订稿，154 页）**：表3/表5/表7/表9/表10~表19/表21~表37/表39/表97~表105 均以它为准，含红笔修订标记
+  - `双模通信互联互通技术规范 第4-2部分：数据链路层通信协议.md` — **V6 之前的报批稿基线**（旧位布局来源，只用于追差异，勿据此改代码）
   - `双模通信互联互通技术规范 第1部分：总则.md` — 总则
   - `双模通信互联互通技术规范 第2部分：技术要求20251229.md` — 技术要求
-  - `第4-1部分：物理层通信协议_智芯合稿_20260108.md` — 物理层
-  - `双模通信互联互通技术规范 第4-2部分：数据链路层通信协议.md` — **数据链路层（MAC/MSDU 帧格式）**
+  - `第4-1部分：物理层通信协议_智芯合稿_20260108.md` — 物理层（4-2 引用其 5.9.1.2 TMI / 5.11.2 表19 频段）
   - `双模通信互联互通技术规范 第4-3部分：新一代应用层协议.md` — **应用层（业务报文结构）**
   - `双模通信互联互通技术规范 第3部分：检验方法-20251222.md` — 检验方法
   - 源文件（.doc/.docx）可用 markitdown 重新转换
@@ -1647,6 +1682,8 @@ python test/test_dlt645_lme.py       # LME 自定义接口解析（4.2 单模STA
 python test/test_dlt645_frame_gen.py # DLT645 组帧（掩码推导 / 组帧→解析闭环 / LME 查询模板）
 python test/test_dlt645_frame_gen_gui.py # 645 组帧标签页 offscreen 冒烟
 python test/test_dlt645_pv_ext.py    # 协议6 光伏协议转换单元 645 扩展协议（156 项：682 DI 表驱动全覆盖 / 功率符号位含边界 / 单相 FF / DI0 双语义 / 事件块逆变器字节序 / 0F·8F 透传含二次展开 / 歧义行存疑 / 组帧守卫 / 桌面·Web 两端一致，1.23.21 起）
+python test/test_dlt645_sd_switch_ext.py # 协议6 山东量测开关扩展 DI 02810000（75 项：读请求 / 14 台应答原帧 / 协议类型映射 / 边界告警 / 查询页，1.26.48 起）
+python test/test_dlt645_south_curve_pf.py # 南网645功率因数 DI 061205xx + 协议0 曲线数据点值/单位（34 项，1.26.48 起）
 python test/test_dlt645_tolerant_parse.py # 协议6 容错解析（135 项：CS 错/长度不符/结构错仍完整解析 + 提示正确 CS 值与计算规则 / 长度<12 降级 / valid 语义不变 / GUI 偏移落在 CS 字节 / 合法帧逐行不变，1.23.22 起）
 python test/test_sta_reset.py       # STA 硬件初始化（复位）命令（27 项：现场帧逐字节复现 / DI 识别 / 645 广播静默·单播94H / 698 收帧不被645帧卡死；1.24.9 起）
 python test/test_meter_sim.py       # 698.45 虚拟表从站模拟器（85 项：自组帧自解析闭环/NormalList/Record/安全MAC/通配多表/名单/递增/漏点/粘包分片/寻址与应答（通配 AH 位/广播/全99/本机地址），1.16.0 起）
@@ -2638,6 +2675,17 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
     - 回归：`test/test_test_plan_log_search.py`（50）+ `test/test_test_plan_log_window.py`（62）；变异反证 4 条
       （写死滚动 / 忽略大小写 / 不做高亮 / 浮动只搬文本框）。
 
+113. **协议6 山东量测开关 DI `02810000`：读请求只有 DI，应答才是地址列表（1.26.48 起，改 `dlt645_sd_switch_ext.py` 前必读）**：
+    - 文档读请求 `68 AA…68 11 04 33 33 B4 35 30 16` 的 `L=04H`，减 33H 后只有 4B DI，
+      **没有任何数量/地址数据**；必须显示「无（读请求）」，不得为了“详细”伪造 0 台或地址。
+    - 应答（`91H`）数据域 = 4B DI + `M(1B)` + `M×7B`；每台 7B = 6B BCD 地址（低字节在前，与 645 地址域同序）+ 1B 协议类型。
+      `M` 是**二进制**（文档样例 `41H-33H=0EH` = 14 台，不是 BCD `14H`），规范注 `M≤32`。
+    - 协议类型映射是协议11《2024年2批HDC模块即装即采增补协议要求（山东）》的单一来源：
+      `00H=透明传输 / 02H=DL/T645-2007 / 03H=DL/T698.45 / 04H~FFH=保留/未知`；不要套用 HPLC 手册的 `01H=645-1997`。
+    - DI 表必须经 `merge_switch_di_map()` 同时接入 `DLT645Parser._load_di_map()` 与 `dlt645_di_lookup`，
+      否则单帧能解析但查询页搜不到（或反过来）；扩展行沿用 4 元组契约。
+    - 回归：`test/test_dlt645_sd_switch_ext.py`（75 项；含截图读请求报文、文档 14 台应答、91H 空数据应答、0 台/截断/超 32/非 BCD/保留协议/多余字节/写请求）。
+
 ## 9. 开发原则
 1. **协议定义优先**：遇到不确定的协议字段、字节序、校验范围，**先查 §5 对应文档**，不要凭记忆或猜测。
 2. **PDF 文档用 pdf skill 检索**：645 补遗、IEC 62056-46、DLT645 原始标准都是 PDF，调用 pdf skill 而非人工翻阅。
@@ -2668,6 +2716,13 @@ python test/test_spectrum_gui.py        # 频谱图 GUI offscreen（含日志块
 
 > 详细版本变更记录请查看 `main_gui.py:CHANGELOG`（按版本倒序），或运行 `git log --oneline` 查看提交历史。本文档保留近期版本的摘要。
 > **本节不再逐版复制 CHANGELOG**（1.26.19 之后的条目请直接查 `main_gui.py:CHANGELOG` / 程序内「帮助 → 关于」），只保留对**架构与约定有长期影响**的条目。
+
+### 1.26.47 — 2026-12-17
+
+- **协议 10 按 V6 讨论修订稿（20260723）全量对齐**：FC 可变区域表5/表7/表9/表10/表12/表14/表15/表16 全部按新位布局重排（帧类型=1 改称「信道评估帧」；载荷子载波加载模式标识 = byte10 bit0-1；FC 符号数移到 byte9 bit4-5；加密标志位到 byte10 bit7；子载波配置表 ID = byte11 bit7；载荷增益 = byte12 bit0-3）。
+- **MME 层**：表39 类型表更名（0x0011 信道评估请求 / 0x0012 信道评估拒绝 / 新增 0x0015 信道评估参数更新），新增表97/表98/表99（含表100/表101 SAT 表）解析；表3 单跳消息类型 1 改为「载波发现列表」。
+- **规范版本台账落地**：新增 `docs/协议规范版本记录.md`（各协议当前权威规范 + 协议10 V6 逐项变更实现状态 + 已知规范矛盾），AGENTS §5 顶部与 §5.8 已挂载入口。
+- 回归：`test/test_gw_new_gen.py` 新增 `test_fc_vf_v6_layout` / `test_fc_vf_v6_other_frames` / `test_mme_v6_types`（102 项全过）。
 
 ### 1.26.31 — 2026-11-19
 
