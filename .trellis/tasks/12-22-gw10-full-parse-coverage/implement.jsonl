@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "协议10 的频段/TMI/PB大小/调制映射必须在 parser、MME、应用层之间保持单一来源，新增表项前先搜索既有实现，避免复制第二份常量与位域解码。"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "本任务贯穿 FC/eFC/VF → PB/MAC/MSDU → MME → 应用层 → 测试/台账，需要核对偏移、行元组契约与跨模块数据流。"}
+{"file": ".trellis/spec/guides/index.md", "reason": "复核用思维触发器清单：跨层改动自检、代码复用自检、验证结论的判据。"}
+{"file": "docs/协议规范版本记录.md", "reason": "协议10 权威版本与当前实现状态的唯一台账；§2.2 列出 V6 变更点与实现状态，是缺口盘点与最终状态更新的依据。"}
+{"file": "国网新一代协议/1.2　检测扩展命令.md", "reason": "检测扩展命令（复用通信测试0x0006）：测试模式1-15、模式15子模式1-9、模式5参数表格式。"}
+{"file": ".trellis/tasks/12-22-gw10-full-parse-coverage/research/v6-wire-tables.md", "reason": "已从 V6 PDF 提取的线格式表项逐字节布局（eFC 表11/13、无线VF 表17/18/19、MME表38/39、SAT表100/101、分组表102-105），实现与测试的直接锚点。"}
+{"file": ".trellis/tasks/12-22-gw10-full-parse-coverage/design.md", "reason": "技术设计：模块边界、channel/eFC 偏移契约、各缺口实现规则、测试策略与回滚方案。"}
+{"file": ".trellis/tasks/12-22-gw10-full-parse-coverage/implement.md", "reason": "执行计划：0-5 阶段清单、验证命令、风险与回滚点。"}
+{"file": ".trellis/tasks/12-22-gw10-full-parse-coverage/prd.md", "reason": "需求与验收标准（含用户确认的 A 口径与范围边界）。"}

@@ -1,0 +1,9 @@
+{"file": ".trellis/spec/guides/index.md", "reason": "复核清单：确认没有重复实现常量/位域、没有跨层偏移错误、测试不是同义反复。"}
+{"file": ".trellis/spec/guides/code-reuse-thinking-guide.md", "reason": "复核频段/PB大小/调制映射/CRC-24 等是否复用既有单一来源；检查是否在 mme 与 cmd_payloads 间复制了不一致的映射。"}
+{"file": ".trellis/spec/guides/cross-layer-thinking-guide.md", "reason": "复核 FC 16B / eFC 16B 偏移是否贯穿 PB/MAC/应用层与各解析级别，无线 channel 是否只在显式 hrf 生效。"}
+{"file": "docs/协议规范版本记录.md", "reason": "逐项核对 §2.2 的 V6 变更点是否都已实现并更新状态；确认没有把旧稿表号当新稿依据。"}
+{"file": "国网新一代协议/1.2　检测扩展命令.md", "reason": "复核检测扩展命令模式1-15/子模式1-9、模式5两张表、模式12/13特殊字段。"}
+{"file": ".trellis/tasks/12-22-gw10-full-parse-coverage/research/v6-wire-tables.md", "reason": "复核实现使用的位布局与提取证据一致（尤其表18 保留位跨 byte10-11、表13 9bit 符号数、表11/13 CRC 覆盖前13字节）。"}
+{"file": ".trellis/tasks/12-22-gw10-full-parse-coverage/design.md", "reason": "复核设计契约（行元组、解析级别、默认 channel=plc、fc_only 不变）是否被实现遵守。"}
+{"file": ".trellis/tasks/12-22-gw10-full-parse-coverage/prd.md", "reason": "逐条核对 AC1-AC6 与覆盖矩阵/测试证据；确认范围未越界且未遗漏 4-2/4-3/1.2 线格式表。"}
+{"file": ".trellis/tasks/12-22-gw10-full-parse-coverage/implement.md", "reason": "确认各阶段验证命令实际跑过、结果记录完整、未回退既有未提交 V6/FC 修复。"}

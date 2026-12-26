@@ -69,6 +69,7 @@ from PySide6.QtWidgets import (
 )
 
 import app_icons
+from agent_chat_widget import AgentChatWidget
 import batch_source_view
 import custom_di_store
 import batch_core
@@ -4883,6 +4884,14 @@ class MainWindow(QMainWindow):
         )
         self.tab_widget.setTabVisible(self._transceiver_tab_index, False)
 
+        # AI 助手页面（常驻，与协议无关）：所有工具调用在后台线程执行
+        self.agent_chat_widget = AgentChatWidget(
+            get_context=lambda: {"protocol": self.protocol_combo.currentText()}
+        )
+        self._agent_chat_tab_index = self.tab_widget.addTab(
+            self.agent_chat_widget, app_icons.load_icon("bot"), "AI 助手"
+        )
+
         main_layout.addWidget(self.tab_widget, 1)
 
         # 毛玻璃主题下切 tab 可能残留上一页半透明像素（WA_TranslucentBackground
@@ -7088,6 +7097,9 @@ class MainWindow(QMainWindow):
     def _on_protocol_changed(self, index: int):
         """协议选择改变时的回调"""
         self.current_protocol = index
+        # AI 助手页常驻，协议切换逻辑不得隐藏它
+        if hasattr(self, "_agent_chat_tab_index"):
+            self.tab_widget.setTabVisible(self._agent_chat_tab_index, True)
         self._sync_verify_frame_chk()
         spec = protocol_registry.get_protocol(index)
         # 更新占位符提示
@@ -10290,6 +10302,8 @@ class MainWindow(QMainWindow):
         # `_show_llm_api_manager` 因此被误判为「零引用死代码」（任务
         # 09-15-gui-dead-code-cleanup 复核时发现）。已有守卫：test/test_menu_wiring.py
         llm_api_action.triggered.connect(self._show_llm_api_manager)
+        agent_action = config_menu.addAction("AI 助手(&A)")
+        agent_action.triggered.connect(self._show_agent_chat)
         update_act = config_menu.addAction("更新设置(&U)...")
         update_act.triggered.connect(self._show_update_settings_dialog)
         # 下载在后台进行时，面板被收起也能从这里叫回来（R8）
@@ -11409,6 +11423,13 @@ class MainWindow(QMainWindow):
         # 回收收发机控制页的发射机/接收机/工装板串口线程与执行定时器
         try:
             self.transceiver_tab.shutdown()
+        except Exception:
+            pass
+        # 停止 AI 助手工作线程并拒绝待确认的写入操作
+        try:
+            agent_widget = getattr(self, "agent_chat_widget", None)
+            if agent_widget is not None:
+                agent_widget.shutdown()
         except Exception:
             pass
         # 统一停止/回收所有后台线程与定时器
@@ -16780,6 +16801,22 @@ class MainWindow(QMainWindow):
         # 关闭后刷新 LLM 预处理面板的模型列表
         if hasattr(self, "llm_preprocess_widget"):
             self.llm_preprocess_widget._refresh_profiles()
+        # 同步刷新 AI 助手工具栏的模型下拉
+        agent_widget = getattr(self, "agent_chat_widget", None)
+        refresh_models = getattr(agent_widget, "refresh_models", None)
+        if callable(refresh_models):
+            refresh_models()
+
+    def _show_agent_chat(self, _checked=False):
+        """切换到 AI 助手标签页并聚焦输入框。"""
+        index = getattr(self, "_agent_chat_tab_index", -1)
+        if 0 <= index < self.tab_widget.count():
+            self.tab_widget.setTabVisible(index, True)
+            self.tab_widget.setCurrentIndex(index)
+        agent_widget = getattr(self, "agent_chat_widget", None)
+        focus = getattr(agent_widget, "focus_input", None)
+        if callable(focus):
+            focus()
 
     def _refresh_serial_ports(self):
         """刷新可用串口列表"""
@@ -16919,6 +16956,35 @@ def main():
         except SystemExit:
             raise
         except Exception:            # noqa: BLE001 - 自检自身失败也要给出非 0
+            sys.exit(2)
+
+    # MCP 服务器模式：`exe --mcp [--transport stdio|sse|http] [--port 8765] [--list-tools] ...`
+    # 不启动 GUI / 不触发单实例 / 不读界面配置；其余参数原样交给 mcp_server.main()。
+    # 放在自检与单实例之前：MCP 客户端拉起的子进程不能弹窗口、也不能被「已有实例」吞掉。
+    # 编译版（console=False）被 MCP 客户端用管道拉起时 stdin/stdout 仍可用（实测），
+    # 从资源管理器直接启动时三者可能为 None，这里兜底到 devnull 避免崩溃。
+    if "--mcp" in sys.argv[1:]:
+        if sys.stdout is None:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        if sys.stderr is None:
+            sys.stderr = open(os.devnull, "w", encoding="utf-8")
+        if sys.stdin is None:
+            sys.stdin = open(os.devnull, "r", encoding="utf-8")
+        try:
+            import mcp_server as _mcp_server
+
+            _mcp_args = [a for a in sys.argv[1:] if a != "--mcp"]
+            sys.exit(_mcp_server.main(_mcp_args))
+        except SystemExit:
+            raise
+        except Exception as _exc:      # noqa: BLE001 - MCP 启动失败写日志，便于排查
+            try:
+                _log_dir = app_data_dir() / "logs"
+                _log_dir.mkdir(parents=True, exist_ok=True)
+                with open(_log_dir / "mcp_startup_error.log", "a", encoding="utf-8") as _f:
+                    _f.write(f"{type(_exc).__name__}: {_exc}\n")
+            except Exception:          # noqa: BLE001
+                pass
             sys.exit(2)
 
     # 修复 Windows 终端中文乱码：将 stdout/stderr 切换为 UTF-8

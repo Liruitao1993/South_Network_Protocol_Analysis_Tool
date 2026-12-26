@@ -1,0 +1,1055 @@
+# -*- coding: utf-8 -*-
+"""agent_core 回归测试（独立脚本）。
+
+覆盖：
+  [1] 公开导出 + 导入卫生（不拖入 PySide6 / fastmcp / mcp_server）
+  [2] Agent 配置：默认值 / 部分合并 / 未知键 / 原子写 / 损坏容错
+  [3] 模型 Profile：active 标记 / 回退第一个 / 空 / 不修改配置文件
+  [4] MemoryStore：增删查、中文检索、持久化、损坏容错、默认路径沙箱
+  [5] SkillRegistry：frontmatter 解析、回退规则、目录优先级去重、get/reload、内置技能
+  [6] 工具：16 MCP + 6 Agent、schema、writes 标记、真实解析/组帧/校验/方案写入、错误兜底
+  [7] build_system_prompt
+  [8] LLMClient（mock 网络）：URL 规范化、tool_calls 归一化、HTTP 错误
+  [9] AgentSession（fake client）：工具循环、事件序列、审批拒绝、最大轮数、会话保存
+  [10] SessionStore
+
+运行: python test/test_agent_core.py
+"""
+
+import sys
+
+import _path_setup  # noqa: E402,F401 —— 路径引导
+
+import copy  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import threading  # noqa: E402
+import urllib.error  # noqa: E402
+from pathlib import Path  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
+import agent_core as AC  # noqa: E402
+from agent_core import config as AC_CONFIG  # noqa: E402
+from agent_core import llm_client as AC_LLM  # noqa: E402
+from agent_core import session as AC_SESSION  # noqa: E402
+
+PASS = 0
+FAIL = 0
+
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  [PASS] {name}")
+    else:
+        FAIL += 1
+        print(f"  [FAIL] {name} {detail}")
+
+
+SOUTH_FRAME = "68 0E 00 00 00 00 01 00 01 E8 00 05 EF 16"
+
+
+class _Sandbox:
+    """重定向 app_paths.data_path 到临时目录。"""
+
+    def __init__(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="nw_agent_")
+        self.dir = Path(self.tmp.name)
+
+    def __enter__(self):
+        import app_paths
+
+        self._patch = patch.object(app_paths, "data_path", lambda name: self.dir / str(name))
+        self._patch.start()
+        return self.dir
+
+    def __exit__(self, *exc):
+        self._patch.stop()
+        self.tmp.cleanup()
+
+
+# ── [1] 导出与导入卫生 ─────────────────────────────────────────────
+def test_exports():
+    print("== [1] 公开导出与导入卫生 ==")
+    expected = {
+        "DEFAULT_AGENT_CONFIG", "load_agent_config", "save_agent_config",
+        "list_model_profiles", "get_active_profile",
+        "LLMClient", "LLMError",
+        "AgentTool", "build_builtin_tools", "build_tool_schemas", "call_tool",
+        "summarize_tool_result", "MemoryStore", "SkillRegistry", "build_system_prompt",
+        "AgentSession", "SessionStore",
+    }
+    check("__all__ 包含契约全部名称", expected.issubset(set(AC.__all__)), str(expected - set(AC.__all__)))
+    missing = [n for n in expected if not hasattr(AC, n)]
+    check("契约名称均可导入", not missing, str(missing))
+    check("DEFAULT_AGENT_CONFIG 字段", AC.DEFAULT_AGENT_CONFIG == {
+        "temperature": 0.3, "max_tokens": 4096, "max_iterations": 8,
+        "max_tool_result_chars": 6000, "memory_enabled": True, "skills_enabled": True,
+        "auto_approve_writes": False, "system_prompt_extra": "",
+        "history_max_messages": 40, "request_timeout": 120,
+    }, str(AC.DEFAULT_AGENT_CONFIG))
+
+    code = (
+        "import sys; "
+        "import agent_core; "
+        "bad=[m for m in ('PySide6','fastmcp','mcp_server','openai','httpx') if m in sys.modules]; "
+        "print('BAD=' + ','.join(bad))"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         cwd=str(Path(__file__).resolve().parent.parent), timeout=60)
+    check("子进程 import agent_core 成功", out.returncode == 0, out.stderr[-300:])
+    check("import agent_core 不拖入 PySide6/fastmcp/mcp_server/openai/httpx",
+          "BAD=\n" in out.stdout or out.stdout.strip() == "BAD=", out.stdout.strip())
+
+
+# ── [2] 配置 ──────────────────────────────────────────────────────
+def test_config():
+    print("== [2] Agent 配置 ==")
+    with tempfile.TemporaryDirectory(prefix="nw_agent_cfg_") as tmp:
+        p = Path(tmp) / "agent_config.json"
+        cfg = AC.load_agent_config(str(p))
+        check("缺失文件 → 默认值", cfg == AC.DEFAULT_AGENT_CONFIG)
+        cfg["temperature"] = 0.7
+        cfg["custom_key"] = {"x": 1}
+        AC.save_agent_config(cfg, str(p))
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        check("保存内容含未知键", raw.get("custom_key") == {"x": 1})
+        text = p.read_text(encoding="utf-8")
+        check("UTF-8 非转义中文/indent=2", "\n  " in text)
+        p.write_text('{"max_tokens": 100, "extra_unknown": true}', encoding="utf-8")
+        cfg2 = AC.load_agent_config(str(p))
+        check("部分字段合并", cfg2["max_tokens"] == 100 and cfg2["temperature"] == 0.3)
+        check("未知键保留", cfg2.get("extra_unknown") is True)
+        p.write_text("{not json", encoding="utf-8")
+        check("损坏文件 → 默认值", AC.load_agent_config(str(p)) == AC.DEFAULT_AGENT_CONFIG)
+        check("默认路径在 app_paths.data_path 下（类型正确）",
+              isinstance(AC.load_agent_config().get("max_iterations"), int))
+
+
+# ── [3] 模型 Profile ──────────────────────────────────────────────
+def test_profiles():
+    print("== [3] 模型 Profile ==")
+    with _Sandbox() as db:
+        check("无 config.json → []", AC.list_model_profiles() == [])
+        check("无 config.json → None", AC.get_active_profile() is None)
+        data = {
+            "llm_profiles": {
+                "profiles": [
+                    {"name": "A", "provider": "自定义", "endpoint": "https://a/v1", "api_key": "k1", "model": "m1"},
+                    {"name": "B", "provider": "DeepSeek", "endpoint": "https://b/v1", "api_key": "k2", "model": "m2"},
+                ],
+                "active": "B",
+            },
+            "other": 1,
+        }
+        cfg_file = db / "config.json"
+        cfg_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        before = cfg_file.read_text(encoding="utf-8")
+        profiles = AC.list_model_profiles()
+        check("返回 2 个 profile", len(profiles) == 2, str(len(profiles)))
+        check("字段齐全", all({"name", "provider", "endpoint", "api_key", "model", "active"} <= set(p)
+                            for p in profiles), str(profiles))
+        check("active 标记正确", [p["active"] for p in profiles] == [False, True])
+        active = AC.get_active_profile()
+        check("get_active_profile 命中 B", active and active["name"] == "B" and active["model"] == "m2")
+        check("读取不修改 config.json", cfg_file.read_text(encoding="utf-8") == before)
+        # 调用方改副本不影响源
+        profiles[1]["model"] = "hacked"
+        check("返回副本可安全修改", AC.get_active_profile()["model"] == "m2")
+
+        data["llm_profiles"]["active"] = "不存在"
+        cfg_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        active = AC.get_active_profile()
+        check("active 不匹配 → 第一个", active and active["name"] == "A" and active["active"] is True)
+
+        data["llm_profiles"]["profiles"] = []
+        data["llm_profiles"]["active"] = ""
+        cfg_file.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        check("空 profiles → None", AC.get_active_profile() is None)
+
+
+# ── [4] MemoryStore ───────────────────────────────────────────────
+def test_memory():
+    print("== [4] MemoryStore ==")
+    with tempfile.TemporaryDirectory(prefix="nw_agent_mem_") as tmp:
+        path = Path(tmp) / "mem.json"
+        m = AC.MemoryStore(str(path))
+        a = m.add("用户常用协议是南网协议，默认按小端解析", tags="协议, 南网 偏好")
+        b = m.add("DLT645 表地址低字节在前", tags=["645"])
+        c = m.add("项目发版前需跑 test_mcp_server.py", tags="测试")
+        check("add 返回完整条目", {"id", "content", "tags", "created"} <= set(a) and len(a["id"]) >= 6)
+        check("tags 逗号/空格解析", a["tags"] == ["协议", "南网", "偏好"], str(a["tags"]))
+        check("count=3", m.count() == 3)
+        hits = m.search("南网协议")
+        check("中文检索命中首条", hits and hits[0]["id"] == a["id"], str([h["content"] for h in hits]))
+        hits2 = m.search("645 地址")
+        check("多词检索命中 645", hits2 and hits2[0]["id"] == b["id"])
+        check("无命中返回空", m.search("zzz不存在的词zzz") == [])
+        check("search 空查询回退 list", len(m.search("")) == 3)
+        check("list 最新在前", [x["id"] for x in m.list()] == [c["id"], b["id"], a["id"]])
+        check("list limit", len(m.list(limit=2)) == 2 and m.list(limit=2)[0]["id"] == c["id"])
+
+        # 持久化
+        m2 = AC.MemoryStore(str(path))
+        check("新实例读取持久化", m2.count() == 3)
+        check("delete 成功", m2.delete(b["id"]) is True)
+        check("delete 不存在 → False", m2.delete("nope") is False)
+        check("delete 后 count=2", m2.count() == 2)
+        m2.clear()
+        check("clear 后 count=0", m2.count() == 0)
+        path.write_text("not-json", encoding="utf-8")
+        m3 = AC.MemoryStore(str(path))
+        check("损坏文件容错", m3.count() == 0)
+        try:
+            m3.add("   ")
+            check("空内容应报错", False)
+        except ValueError:
+            check("空内容报错", True)
+
+    with _Sandbox() as db:
+        md = AC.MemoryStore()
+        md.add("默认路径测试", "a")
+        check("默认路径 = data_path('agent_memory.json')", (db / "agent_memory.json").is_file())
+
+
+# ── [5] SkillRegistry ─────────────────────────────────────────────
+def test_skills():
+    print("== [5] SkillRegistry ==")
+    with tempfile.TemporaryDirectory(prefix="nw_agent_sk_") as tmp:
+        root = Path(tmp)
+        d1 = root / "d1"
+        d2 = root / "d2"
+        (d1 / "alpha").mkdir(parents=True)
+        (d2 / "alpha").mkdir(parents=True)
+        (d1 / "beta").mkdir(parents=True)
+        (d1 / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: 来自 d1 的 alpha\n---\n\n# Alpha\n正文 A1\n", encoding="utf-8")
+        (d2 / "alpha" / "SKILL.md").write_text(
+            "---\nname: alpha\ndescription: 来自 d2 的 alpha\n---\n正文 A2\n", encoding="utf-8")
+        (d1 / "beta" / "SKILL.md").write_text(
+            "# Beta 标题\n这是 beta 的描述行。\n\n更多内容\n", encoding="utf-8")
+        (d1 / "empty").mkdir()
+
+        reg = AC.SkillRegistry([str(d1), str(d2)])
+        skills = reg.list_skills()
+        names = [s["name"] for s in skills]
+        check("发现 2 个技能（忽略无 SKILL.md）", names == ["alpha", "beta"], str(names))
+        alpha = next(s for s in skills if s["name"] == "alpha")
+        check("目录优先级 d1 胜出", alpha["description"] == "来自 d1 的 alpha")
+        beta = next(s for s in skills if s["name"] == "beta")
+        check("无 frontmatter 回退 name=目录名", beta["name"] == "beta")
+        check("无 frontmatter 回退 description=首行非标题", beta["description"] == "这是 beta 的描述行。", beta["description"])
+        g = reg.get("alpha")
+        check("get 返回 body 去掉 frontmatter", g and g["body"].lstrip().startswith("# Alpha") and "---" not in g["body"], str(g))
+        check("get 未知 → None", reg.get("no-such") is None)
+        (d1 / "gamma").mkdir()
+        (d1 / "gamma" / "SKILL.md").write_text("---\nname: gamma\ndescription: g\n---\n正文", encoding="utf-8")
+        check("reload 前缓存", [s["name"] for s in reg.list_skills()] == ["alpha", "beta"])
+        reg.reload()
+        check("reload 后新技能可见", [s["name"] for s in reg.list_skills()] == ["alpha", "beta", "gamma"])
+
+    default_reg = AC.SkillRegistry()
+    names = [s["name"] for s in default_reg.list_skills()]
+    check("默认目录包含 repo agent_skills/nanwang-protocol", "nanwang-protocol" in names, str(names))
+    sk = default_reg.get("nanwang-protocol")
+    check("内置技能正文含 parse_frame / 表格", sk and "parse_frame" in sk["body"] and "Markdown" in sk["body"])
+
+
+# ── [6] 工具注册表 ────────────────────────────────────────────────
+MCP_NAMES = [
+    "list_protocols", "detect_protocol", "parse_frame", "parse_stream", "extract_frames",
+    "validate_frame", "list_frame_commands", "get_frame_command_schema", "generate_frame",
+    "replace_frame_address", "lookup_dictionary", "get_test_plan", "save_test_case",
+    "delete_test_case", "evaluate_verdict", "check_test_step",
+]
+
+
+def test_tools():
+    print("== [6] 工具注册表 ==")
+    with _Sandbox() as db:
+        mem = AC.MemoryStore(str(db / "mem.json"))
+        reg = AC.SkillRegistry([str(Path(__file__).resolve().parent.parent / "agent_skills")])
+        tools = AC.build_builtin_tools(memory=mem, skills=reg)
+        by_name = {t.name: t for t in tools}
+        check("16 MCP + 6 Agent = 22 个工具", len(tools) == 22, str(len(tools)))
+        check("16 个 MCP 工具名与 mcp_server 一致",
+              all(n in by_name for n in MCP_NAMES) and
+              sorted(t.name for t in tools if t.source == "mcp") == sorted(MCP_NAMES),
+              str([t.name for t in tools if t.source == "mcp"]))
+        writes = sorted(t.name for t in tools if t.writes)
+        check("writes 仅 save_test_case/delete_test_case", writes == ["delete_test_case", "save_test_case"], str(writes))
+        check("Agent 工具齐全且 source=agent",
+              sorted(t.name for t in tools if t.source == "agent") ==
+              sorted(["memory_add", "memory_search", "memory_list", "memory_delete", "list_skills", "load_skill"]))
+        only_mcp = AC.build_builtin_tools(include_agent_tools=False)
+        check("include_agent_tools=False → 16 个", len(only_mcp) == 16)
+        no_mem = AC.build_builtin_tools(skills=reg)
+        check("无 memory 不附记忆工具", not any(t.name.startswith("memory_") for t in no_mem))
+
+        # schema
+        schemas = AC.build_tool_schemas(tools)
+        check("schemas 数量一致", len(schemas) == len(tools))
+        sf = next(s for s in schemas if s["function"]["name"] == "parse_frame")
+        check("OpenAI schema 结构", sf["type"] == "function" and sf["function"]["description"] and sf["function"]["parameters"]["type"] == "object")
+        props = sf["function"]["parameters"]["properties"]
+        req = sf["function"]["parameters"]["required"]
+        check("frame_hex 必填 string", props["frame_hex"]["type"] == "string" and "frame_hex" in req)
+        check("protocol 非必填且含 int/str", "protocol" not in req and
+              (props["protocol"].get("anyOf") or props["protocol"].get("type")), str(props.get("protocol")))
+        check("max_rows integer 非必填", props["max_rows"]["type"] == "integer" and "max_rows" not in req)
+        check("include_rows boolean", props["include_rows"]["type"] == "boolean")
+        check("参数描述取自 docstring Args", "十六进制报文" in props["frame_hex"]["description"], props["frame_hex"]["description"])
+        save_schema = next(s for s in schemas if s["function"]["name"] == "save_test_case")
+        sp = save_schema["function"]["parameters"]
+        check("save_test_case.steps 为 array 非必填", sp["properties"]["steps"]["type"] == "array" and "steps" not in sp["required"])
+        check("save_test_case 参数描述来自 Args", "用例名称" in sp["properties"]["name"]["description"])
+        ga = next(s for s in schemas if s["function"]["name"] == "memory_add")
+        check("agent 工具 schema 正确", ga["function"]["parameters"]["required"] == ["content"] and
+              ga["function"]["parameters"]["properties"]["tags"]["type"] == "string")
+
+        # call_tool 真实调用
+        r = AC.call_tool(tools, "list_protocols", {})
+        check("call_tool list_protocols ok", r.get("ok") is True and r.get("protocol_count") == 16)
+        r = AC.call_tool(tools, "parse_frame", {"frame_hex": SOUTH_FRAME, "protocol": 0})
+        check("call_tool parse_frame 成功", r.get("ok") is True and r.get("status") == "成功", str(r)[:200])
+        r = AC.call_tool(tools, "parse_frame", {"frame_hex": SOUTH_FRAME})
+        check("parse_frame 自动识别协议成功", r.get("ok") is True and r.get("status") == "成功")
+        r = AC.call_tool(tools, "validate_frame", {"frame_hex": SOUTH_FRAME, "protocol": 0})
+        check("validate_frame 成功", r.get("ok") is True and "valid" in r)
+        r = AC.call_tool(tools, "generate_frame", {"protocol": 6, "command": "req:11",
+                                                   "params": {"fields": {"数据标识 DI": "00010000"}}})
+        check("generate_frame 生成并自检", r.get("ok") is True and r.get("frame_hex"), str(r)[:200])
+        gen_hex = r.get("frame_hex")
+        if gen_hex:
+            r2 = AC.call_tool(tools, "parse_frame", {"frame_hex": gen_hex, "protocol": 6})
+            check("生成帧可被 parse_frame 再解析", r2.get("ok") is True and r2.get("status") == "成功", str(r2)[:200])
+        r = AC.call_tool(tools, "lookup_dictionary", {"protocol": 6, "keyword": "正向有功"})
+        check("lookup_dictionary 成功", r.get("ok") is True)
+
+        # 测试方案写入（沙箱内）
+        r = AC.call_tool(tools, "save_test_case", {
+            "name": "Agent用例", "active": True,
+            "steps": [{"name": "步骤1", "frame_hex": SOUTH_FRAME, "match_rule": "68", "match_mode": "HEX"}],
+        })
+        check("save_test_case 写入沙箱", r.get("ok") is True and r.get("case_id"), str(r)[:200])
+        check("test_plan.json 落在沙箱", (db / "test_plan.json").is_file())
+        check("真实 test_plan.json 未被改动", not Path("test_plan.json").exists() or
+              "Agent用例" not in Path("test_plan.json").read_text(encoding="utf-8"))
+        case_id = r.get("case_id")
+        r = AC.call_tool(tools, "get_test_plan", {"case_id": case_id})
+        check("get_test_plan 读回", r.get("ok") is True and r.get("case") and r["case"].get("name") == "Agent用例")
+        r = AC.call_tool(tools, "check_test_step", {
+            "response_hex": SOUTH_FRAME, "protocol": 0,
+            "step": {"match_rule": "68", "match_mode": "HEX包含",
+                     "verdict": {"logic": "all", "conditions": [{"group": "", "field": "协议", "op": "exists", "expected": "", "enabled": True}]}},
+        })
+        check("check_test_step 可调用", "passed" in r, str(r)[:200])
+        # 至少保留一个用例：先建第二个再删第一个
+        r_second = AC.call_tool(tools, "save_test_case", {"name": "Agent用例2"})
+        r = AC.call_tool(tools, "delete_test_case", {"case_id": case_id})
+        check("delete_test_case 成功", r.get("ok") is True and r_second.get("ok") is True, str(r)[:200])
+
+        # agent 工具调用
+        r = AC.call_tool(tools, "memory_add", {"content": "记住南网默认小端", "tags": "协议,南网"})
+        check("memory_add 返回 ok", r.get("ok") is True and r.get("item", {}).get("tags") == ["协议", "南网"])
+        mid = r["item"]["id"]
+        r = AC.call_tool(tools, "memory_search", {"query": "南网"})
+        check("memory_search 命中", r.get("ok") is True and r.get("count", 0) >= 1)
+        r = AC.call_tool(tools, "memory_list", {})
+        check("memory_list 返回 1 条", r.get("ok") is True and r.get("count") == 1)
+        r = AC.call_tool(tools, "memory_delete", {"id": mid})
+        check("memory_delete", r.get("ok") is True and r.get("deleted") is True)
+        r = AC.call_tool(tools, "list_skills", {})
+        check("list_skills", r.get("ok") is True and any(s["name"] == "nanwang-protocol" for s in r.get("skills", [])))
+        r = AC.call_tool(tools, "load_skill", {"name": "nanwang-protocol"})
+        check("load_skill 返回正文", r.get("ok") is True and "parse_frame" in r["skill"]["body"])
+        r = AC.call_tool(tools, "load_skill", {"name": "no-such"})
+        check("load_skill 未知 → ok False", r.get("ok") is False and "未知技能" in r.get("error", ""))
+
+        # 错误兜底
+        r = AC.call_tool(tools, "no_such_tool", {})
+        check("未知工具 → ok False + 中文错误", r == {"ok": False, "error": "未知工具: no_such_tool"}, str(r))
+        r = AC.call_tool(tools, "parse_frame", {"frame_hex": SOUTH_FRAME, "bogus_arg": 1})
+        check("多余参数 → TypeError 被捕获", r.get("ok") is False and "bogus_arg" in r.get("error", ""), str(r))
+        r = AC.call_tool(tools, "parse_frame", {"protocol": 0})
+        check("缺必填参数 → ok False", r.get("ok") is False and "frame_hex" in r.get("error", ""), str(r))
+        check("arguments 非 dict → ok False", AC.call_tool(tools, "list_protocols", ["x"]).get("ok") is False)
+
+        from agent_core import AgentTool
+        r = AC.call_tool([AgentTool("plain", "t", {"type": "object", "properties": {}}, lambda: {"a": 1})], "plain", {})
+        check("无 ok 键结果被包装", r == {"ok": True, "result": {"a": 1}}, str(r))
+        r = AC.call_tool([AgentTool("obj", "t", {"type": "object", "properties": {}}, lambda: object())], "obj", {})
+        check("不可序列化结果兜底为 JSON dict", isinstance(r, dict) and r.get("ok") is True, str(r)[:100])
+
+        # summarize
+        s = AC.summarize_tool_result({"ok": True, "text": "你好"})
+        check("summarize 保留中文原样", '"你好"' in s)
+        big = {"ok": True, "data": "x" * 1000}
+        s2 = AC.summarize_tool_result(big, max_chars=100)
+        check("summarize 截断标注", len(s2) == 100 + len("…(已截断)") and s2.endswith("…(已截断)"))
+
+
+# ── [7] 系统提示词 ────────────────────────────────────────────────
+def test_system_prompt():
+    print("== [7] build_system_prompt ==")
+    with _Sandbox() as db:
+        reg = AC.SkillRegistry([str(Path(__file__).resolve().parent.parent / "agent_skills")])
+        cfg = copy.deepcopy(AC.DEFAULT_AGENT_CONFIG)
+        cfg["system_prompt_extra"] = "总是先问用户表号"
+        prompt = AC.build_system_prompt(cfg, skills=reg.list_skills(),
+                                        context={"protocol": "南网协议", "protocol_index": 0, "empty": ""})
+        check("包含基础角色", "南网解析工具" in prompt and "16 种协议" in prompt)
+        check("skills 传 list[dict] 可用", "nanwang-protocol" in prompt)
+        check("context dict 注入界面上下文", "当前界面上下文" in prompt and "南网协议" in prompt and "当前界面协议" in prompt)
+        check("context 空值不注入", "empty" not in prompt)
+        prompt2 = AC.build_system_prompt(cfg, skills=reg, context={"page": "解析"})
+        check("skills 传 SkillRegistry 亦可", "nanwang-protocol" in prompt2)
+        check("包含附加指令", "总是先问用户表号" in prompt2)
+        check("无 context 时无上下文段", "当前界面上下文" not in AC.build_system_prompt(cfg, skills=None))
+        check("无附加指令时无附加段", "## 附加指令" not in AC.build_system_prompt({}, skills=None))
+        check("context 非 dict 容错", isinstance(AC.build_system_prompt(cfg, skills=None, context="bad"), str))
+        check("chat 语气约束", "中文" in prompt and "Markdown" in prompt)
+
+
+# ── [8] LLMClient（mock 网络）────────────────────────────────────
+class _FakeResp:
+    def __init__(self, payload):
+        self._data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _FakeSSEResp:
+    """模拟 SSE 流式响应：逐行产出 data: 行。"""
+
+    def __init__(self, lines):
+        self._lines = list(lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def __iter__(self):
+        for line in self._lines:
+            yield line.encode("utf-8")
+
+    def read(self):
+        return b""
+
+
+def _sse(obj):
+    return "data: " + (obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)) + "\n"
+
+
+def _make_client(**kw):
+    prof = {"name": "T", "endpoint": "https://api.example.com/v1/", "api_key": "sk-secret-key", "model": "m"}
+    return AC.LLMClient(prof, timeout=30, **kw)
+
+
+def test_llm_client():
+    print("== [8] LLMClient（mock 网络）==")
+    c = _make_client(temperature=0.5, max_tokens=256)
+    check("profile 字典构造", c.endpoint == "https://api.example.com/v1/" and c.model == "m")
+    check("timeout/temperature/max_tokens 保存", c.timeout == 30.0 and c.temperature == 0.5 and c.max_tokens == 256)
+    check("_chat_url 去尾斜杠拼接", c._chat_url() == "https://api.example.com/v1/chat/completions", c._chat_url())
+    c2 = AC.LLMClient(endpoint="https://api.example.com/v1/chat/completions", api_key="k", model="m")
+    check("_chat_url 不重复拼接", c2._chat_url() == "https://api.example.com/v1/chat/completions", c2._chat_url())
+    c3 = AC.LLMClient(endpoint="https://api.example.com/v1", api_key="k", model="m")
+    check("关键字参数 endpoint/api_key/model", c3.api_key == "k" and c3.model == "m")
+    try:
+        AC.LLMClient(endpoint="", api_key="k", model="m")._chat_url()
+        check("空 endpoint 应抛 LLMError", False)
+    except AC.LLMError:
+        check("空 endpoint 抛 LLMError", True)
+
+    # ── SSE 流式：content 分片 + on_delta ────────────────
+    sse_lines = [
+        _sse({"choices": [{"delta": {"content": "你好"}, "finish_reason": None}]}),
+        ": keep-alive\n",
+        _sse({"choices": [{"delta": {"content": "，南网"}, "finish_reason": None}]}),
+        _sse({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        _sse("[DONE]"),
+    ]
+    captured = {}
+
+    def fake_stream_urlopen(req, timeout=None):
+        captured["url"] = req.full_url
+        captured["headers"] = dict(req.header_items())
+        captured["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeSSEResp(sse_lines)
+
+    deltas = []
+    tools_schema = AC.build_tool_schemas(AC.build_builtin_tools(include_agent_tools=False))
+    with patch.object(AC_LLM.urllib.request, "urlopen", fake_stream_urlopen):
+        res = c.chat([{"role": "user", "content": "hi"}], tools=tools_schema,
+                     stream=True, on_delta=deltas.append)
+    check("SSE 请求 URL 正确", captured["url"] == "https://api.example.com/v1/chat/completions")
+    check("带 Bearer 头", captured["headers"].get("Authorization") == "Bearer sk-secret-key", str(captured["headers"]))
+    check("流式 payload: stream=True、带 tools、不发 stream_options",
+          captured["body"].get("stream") is True and "tools" in captured["body"]
+          and "stream_options" not in captured["body"])
+    check("payload 采用构造器 temperature/max_tokens",
+          captured["body"].get("temperature") == 0.5 and captured["body"].get("max_tokens") == 256)
+    check("SSE content 拼接", res["content"] == "你好，南网", str(res))
+    check("on_delta 逐片回调", deltas == ["你好", "，南网"], str(deltas))
+    check("finish_reason 提取", res["finish_reason"] == "stop")
+    check("返回契约键", set(res) >= {"content", "tool_calls", "finish_reason"} and res["tool_calls"] == [])
+
+    # ── SSE tool_call 增量聚合 ───────────────────────────
+    tc_lines = [
+        _sse({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "id": "call_a", "type": "function", "function": {"name": "parse_frame", "arguments": "{\"frame_hex\":"}}]}}]}),
+        _sse({"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": " \"68 0E\"}"}}]}}]}),
+        _sse({"choices": [{"delta": {"tool_calls": [
+            {"index": 1, "id": "call_b", "type": "function", "function": {"name": "validate_frame", "arguments": "{bad"}}]}}]}),
+        _sse({"choices": [{"delta": {}, "finish_reason": "tool_calls"}]}),
+        _sse("[DONE]"),
+    ]
+    with patch.object(AC_LLM.urllib.request, "urlopen", lambda req, timeout=None: _FakeSSEResp(tc_lines)):
+        res = c.chat([{"role": "user", "content": "x"}], stream=True)
+    tcs = res["tool_calls"]
+    check("聚合 2 个 tool_call", len(tcs) == 2, str(tcs))
+    check("按 index 聚合 arguments 为 dict", tcs[0]["id"] == "call_a" and tcs[0]["name"] == "parse_frame"
+          and tcs[0]["arguments"] == {"frame_hex": "68 0E"}, str(tcs[0]))
+    check("坏 JSON arguments → {'_raw': 串}", tcs[1]["arguments"] == {"_raw": "{bad"}, str(tcs[1]))
+    check("finish_reason=tool_calls", res["finish_reason"] == "tool_calls")
+
+    # ── tools 为空不传 tools 字段 ────────────────────────
+    cap2 = {}
+
+    def cap_urlopen(req, timeout=None):
+        cap2["body"] = json.loads(req.data.decode("utf-8"))
+        return _FakeSSEResp([_sse({"choices": [{"delta": {"content": "ok"}}]}), _sse("[DONE]")])
+
+    with patch.object(AC_LLM.urllib.request, "urlopen", cap_urlopen):
+        c.chat([{"role": "user", "content": "hi"}], tools=[], stream=True)
+    check("tools 空列表不传 tools 字段", "tools" not in cap2["body"] and "tool_choice" not in cap2["body"])
+
+    # ── stop_event 调用前置位 → 不发请求直接取消 ─────────
+    ev = threading.Event()
+    ev.set()
+    called = []
+    with patch.object(AC_LLM.urllib.request, "urlopen", lambda req, timeout=None: called.append(1) or _FakeResp({})):
+        res = c.chat([{"role": "user", "content": "x"}], stream=True, stop_event=ev)
+    check("stop_event 前置位 → cancelled 且不发请求",
+          res.get("cancelled") is True and res["content"] == "" and not called, str(res))
+
+    # ── stop_event 流式中置位 → 保留已收内容并 cancelled ─
+    ev2 = threading.Event()
+
+    def on_delta_stop(text):
+        deltas2.append(text)
+        ev2.set()
+
+    deltas2 = []
+    with patch.object(AC_LLM.urllib.request, "urlopen",
+                      lambda req, timeout=None: _FakeSSEResp(sse_lines)):
+        res = c.chat([{"role": "user", "content": "x"}], stream=True,
+                     on_delta=on_delta_stop, stop_event=ev2)
+    check("流式中 stop_event → cancelled 带已收内容",
+          res.get("cancelled") is True and res["content"] == "你好" and deltas2 == ["你好"], str(res))
+
+    # ── 流式 400 → 回退非流式一次 ────────────────────────
+    attempts = []
+
+    def urlopen_400_then_ok(req, timeout=None):
+        attempts.append(json.loads(req.data.decode("utf-8")))
+        if len(attempts) == 1:
+            raise urllib.error.HTTPError(req.full_url, 400, "Bad Request", {},
+                                         io.BytesIO(b'{"error":"stream not supported"}'))
+        return _FakeResp({"choices": [{"message": {"role": "assistant", "content": "非流式回复",
+                                                   "tool_calls": [{"id": "t1", "type": "function",
+                                                                   "function": {"name": "list_protocols",
+                                                                                "arguments": "{}"}}]},
+                                      "finish_reason": "tool_calls"}]})
+
+    with patch.object(AC_LLM.urllib.request, "urlopen", urlopen_400_then_ok):
+        res = c.chat([{"role": "user", "content": "x"}], tools=tools_schema, stream=True)
+    check("流式 400 回退非流式（请求 2 次）", len(attempts) == 2, str(len(attempts)))
+    check("第一次带 stream=True，回退不带 stream",
+          attempts[0].get("stream") is True and "stream" not in attempts[1])
+    check("回退结果正确解析", res["content"] == "非流式回复" and res["tool_calls"][0]["name"] == "list_protocols"
+          and res["tool_calls"][0]["arguments"] == {} and res["finish_reason"] == "tool_calls", str(res))
+
+    # ── 非流式直调（stream=False）────────────────────────
+    cap3 = {}
+    with patch.object(AC_LLM.urllib.request, "urlopen", lambda req, timeout=None: (
+            cap3.setdefault("body", json.loads(req.data.decode("utf-8"))) and None
+            or _FakeResp({"choices": [{"message": {"role": "assistant", "content": "直连"}, "finish_reason": "stop"}]}))):
+        res = c.chat([{"role": "user", "content": "x"}], stream=False)
+    check("stream=False 不带 stream 字段", "stream" not in cap3.get("body", {}))
+    check("非流式结果", res["content"] == "直连" and res["tool_calls"] == [] and res["finish_reason"] == "stop")
+
+    # ── list_models ──────────────────────────────────────
+    lcap = {}
+
+    def fake_models(req, timeout=None):
+        lcap["url"] = req.full_url
+        lcap["method"] = req.get_method()
+        lcap["headers"] = dict(req.header_items())
+        return _FakeResp({"data": [{"id": "m-b"}, {"id": "m-a"}, {"id": "m-b"}]})
+
+    with patch.object(AC_LLM.urllib.request, "urlopen", fake_models):
+        models = c.list_models()
+    check("list_models GET {base}/models", lcap.get("method") == "GET" and lcap.get("url") == "https://api.example.com/v1/models", str(lcap))
+    check("list_models 带 Bearer", lcap["headers"].get("Authorization") == "Bearer sk-secret-key")
+    check("list_models 排序去重", models == ["m-a", "m-b"], str(models))
+
+    def models_fail(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"{}"))
+
+    with patch.object(AC_LLM.urllib.request, "urlopen", models_fail):
+        try:
+            c.list_models()
+            check("list_models 失败抛 LLMError", False)
+        except AC.LLMError as exc:
+            check("list_models 失败抛 LLMError", True)
+            check("错误信息不泄露 key", "sk-secret-key" not in str(exc), str(exc))
+
+    # ── test_connection → (bool, str) ───────────────────
+    with patch.object(AC_LLM.urllib.request, "urlopen", lambda req, timeout=None: _FakeResp(
+            {"model": "m2", "choices": [{"message": {"role": "assistant", "content": "hi"}}]})):
+        ok, msg = c.test_connection()
+    check("test_connection 成功 → (True, msg)", ok is True and "m2" in msg, f"{ok} {msg}")
+
+    def raise_401(req, timeout=None):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b'{"error":"bad key"}'))
+
+    with patch.object(AC_LLM.urllib.request, "urlopen", raise_401):
+        ok, msg = c.test_connection()
+    check("test_connection 401 → (False, msg) 不抛", ok is False and "401" in msg, f"{ok} {msg}")
+    check("test_connection 错误不含 key", "sk-secret-key" not in msg)
+    ok, msg = AC.LLMClient(endpoint="", api_key="k", model="m").test_connection()
+    check("test_connection 空 endpoint → (False, msg)", ok is False and "Endpoint" in msg)
+
+    # ── 错误处理 ────────────────────────────────────────
+    def raise_urlerr(req, timeout=None):
+        raise urllib.error.URLError("connection refused")
+
+    with patch.object(AC_LLM.urllib.request, "urlopen", raise_urlerr):
+        try:
+            c.chat([{"role": "user", "content": "hi"}], stream=False)
+            check("网络错误抛 LLMError", False)
+        except AC.LLMError as exc:
+            check("网络错误抛 LLMError", "refused" in str(exc))
+            check("网络错误信息不泄露 key", "sk-secret-key" not in str(exc))
+
+    with patch.object(AC_LLM.urllib.request, "urlopen", raise_401):
+        try:
+            c.chat([{"role": "user", "content": "hi"}], stream=False)
+            check("401 抛 LLMError", False)
+        except AC.LLMError as exc:
+            check("401 抛 LLMError 且中文可读", "401" in str(exc) and "API key" in str(exc), str(exc))
+            check("401 错误信息不泄露 key", "sk-secret-key" not in str(exc))
+
+    try:
+        AC.LLMClient(endpoint="https://x/v1", api_key="k", model="").chat([{"role": "user", "content": "x"}])
+        check("缺 model 应抛 LLMError", False)
+    except AC.LLMError:
+        check("缺 model 抛 LLMError", True)
+
+
+# ── [9] AgentSession（fake llm）──────────────────────────────────
+class _FakeLLM:
+    """符合新契约的 fake LLMClient。"""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def chat(self, messages, tools=None, stream=True, on_delta=None, stop_event=None):
+        self.calls.append({"messages": copy.deepcopy(messages), "tools": tools,
+                           "stream": stream, "stop_event": stop_event})
+        if not self.replies:
+            raise AC.LLMError("no more scripted replies")
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        if callable(reply):
+            return reply(messages, on_delta, stop_event)
+        if on_delta is not None and reply.get("content"):
+            piece = reply["content"]
+            # 模拟流式分片回调
+            for i in range(0, len(piece), max(1, len(piece) // 2 or 1)):
+                on_delta(piece[i:i + max(1, len(piece) // 2 or 1)])
+        return reply
+
+
+def _reply(content="", tool_calls=None, finish_reason="stop", **extra):
+    return {"content": content, "tool_calls": list(tool_calls or []),
+            "finish_reason": finish_reason, **extra}
+
+
+def _tc(call_id, name, args):
+    return {"id": call_id, "name": name, "arguments": args}
+
+
+def test_agent_session():
+    print("== [9] AgentSession（fake llm / 契约 API）==")
+    with _Sandbox() as db:
+        mem = AC.MemoryStore(str(db / "m.json"))
+        reg = AC.SkillRegistry([str(Path(__file__).resolve().parent.parent / "agent_skills")])
+        cfg = copy.deepcopy(AC.DEFAULT_AGENT_CONFIG)
+        cfg["system_prompt_extra"] = "测试附加指令"
+        cfg["max_iterations"] = 5
+
+        # 无 profile 且无 llm → 不崩，ok False error "未配置模型"
+        events0 = []
+        s0 = AC.AgentSession(profile=None, config=cfg, tools=[], memory=mem, skills=reg,
+                             on_event=events0.append)
+        r0 = s0.run("你好")
+        check("无模型 → 返回键完整", set(r0) >= {"ok", "content", "messages", "error", "tool_calls"}, str(r0))
+        check("无模型 → ok False error 未配置模型", r0["ok"] is False and r0["error"] == "未配置模型")
+        check("无模型 → error 事件", events0 and events0[-1] == {"type": "error", "message": "未配置模型"})
+
+        # profile 非空且 llm None → 自动构造 LLMClient
+        with patch.object(AC_SESSION, "LLMClient", lambda *a, **kw: ("client", a, kw)):
+            s1 = AC.AgentSession(profile={"name": "P", "endpoint": "https://x/v1", "api_key": "k", "model": "m"},
+                                 config=cfg, tools=[], memory=mem, skills=reg)
+        check("profile 非空自动构造 LLMClient", isinstance(s1.llm, tuple) and s1.llm[0] == "client"
+              and s1.llm[2]["timeout"] == cfg["request_timeout"] and s1.llm[2]["temperature"] == cfg["temperature"], str(s1.llm))
+
+        # ── 工具调用闭环 + 事件 + 返回值 ───────────────────
+        events = []
+        llm = _FakeLLM([
+            _reply("", [_tc("c1", "parse_frame", {"frame_hex": SOUTH_FRAME, "protocol": 0}),
+                        _tc("c2", "memory_add", {"content": "用户关注南网帧", "tags": "南网"})],
+                   finish_reason="tool_calls"),
+            _reply("解析完成：南网协议，链路层帧。"),
+        ])
+        sess = AC.AgentSession(profile=None, config=cfg, llm=llm, tools=None, memory=mem, skills=reg,
+                               on_event=events.append, history=[])
+        check("默认工具 22 个", len(sess.tools) == 22)
+
+        res = sess.run("帮我解析 " + SOUTH_FRAME)
+        check("run 返回键完整", set(res) == {"ok", "content", "messages", "error", "tool_calls"}, str(set(res)))
+        check("run 成功", res["ok"] is True and res["content"] == "解析完成：南网协议，链路层帧。" and res["error"] is None)
+        check("llm 调用 2 次", len(llm.calls) == 2)
+        check("chat 以 stream=True 调用", all(c["stream"] is True for c in llm.calls))
+        check("请求携带全部工具 schema", llm.calls[0]["tools"] and len(llm.calls[0]["tools"]) == 22)
+        first_msgs = llm.calls[0]["messages"]
+        check("首条 system 含技能/附加指令/上下文段无 context",
+              first_msgs[0]["role"] == "system" and "nanwang-protocol" in first_msgs[0]["content"]
+              and "测试附加指令" in first_msgs[0]["content"])
+        check("system 不带 tools 列表（按契约调用 build_system_prompt(config, skills, context)）",
+              "## 可用工具" not in first_msgs[0]["content"])
+        check("首轮 msgs = [system, user]", [m["role"] for m in first_msgs] == ["system", "user"]
+              and first_msgs[1]["content"] == "帮我解析 " + SOUTH_FRAME)
+
+        second_msgs = llm.calls[1]["messages"]
+        check("第二轮消息结构 [system,user,assistant,tool,tool]",
+              [m["role"] for m in second_msgs] == ["system", "user", "assistant", "tool", "tool"],
+              str([m["role"] for m in second_msgs]))
+        asst_tc = second_msgs[2]["tool_calls"]
+        check("assistant tool_calls 结构", len(asst_tc) == 2 and asst_tc[0]["type"] == "function"
+              and asst_tc[0]["function"]["name"] == "parse_frame"
+              and json.loads(asst_tc[0]["function"]["arguments"]) == {"frame_hex": SOUTH_FRAME, "protocol": 0}, str(asst_tc[0]))
+        tool_msgs = [m for m in second_msgs if m["role"] == "tool"]
+        parsed_tool = json.loads(tool_msgs[0]["content"])
+        check("parse_frame 结果回填成功", parsed_tool.get("ok") is True and parsed_tool.get("status") == "成功")
+        check("tool 消息 tool_call_id/name 正确", tool_msgs[0]["tool_call_id"] == "c1" and tool_msgs[0]["name"] == "parse_frame")
+        check("memory_add 结果回填 + 记忆落盘", json.loads(tool_msgs[1]["content"]).get("ok") is True and mem.count() == 1)
+
+        types = [e["type"] for e in events]
+        check("事件序列含 delta/complete/tool/final",
+              types[0] == "assistant_complete" and "tool_call" in types and "tool_result" in types
+              and types[-1] == "final" and types[-2] == "assistant_complete", str(types))
+        check("assistant_delta 事件在首轮出现", types.count("assistant_delta") >= 2, str(types[:6]))
+        ev_tc = next(e for e in events if e["type"] == "tool_call")
+        check("tool_call 事件字段", ev_tc == {"type": "tool_call", "id": "c1", "name": "parse_frame",
+                                          "arguments": {"frame_hex": SOUTH_FRAME, "protocol": 0}})
+        ev_tr = [e for e in events if e["type"] == "tool_result"]
+        check("tool_result 事件字段", ev_tr[0]["id"] == "c1" and ev_tr[0]["name"] == "parse_frame"
+              and ev_tr[0]["ok"] is True and isinstance(ev_tr[0]["summary"], str)
+              and isinstance(ev_tr[0]["result"], dict))
+        check("tool_result summary 截断上限 1500", len(ev_tr[0]["summary"]) <= 1500 + len("…(已截断)"))
+        final_ev = events[-1]
+        check("final 事件", final_ev == {"type": "final", "content": "解析完成：南网协议，链路层帧。"})
+        comp = [e for e in events if e["type"] == "assistant_complete"]
+        check("assistant_complete 每轮全文", len(comp) == 2 and comp[-1]["content"] == "解析完成：南网协议，链路层帧。")
+
+        # messages：history + user + assistant(tool_calls) + tool + tool + assistant
+        new_msgs = res["messages"]
+        check("messages 结构 [user,assistant,tool,tool,assistant]",
+              [m["role"] for m in new_msgs] == ["user", "assistant", "tool", "tool", "assistant"], str([m["role"] for m in new_msgs]))
+        check("messages 以 assistant 文本结尾", new_msgs[-1] == {"role": "assistant", "content": "解析完成：南网协议，链路层帧。"})
+        check("run.tool_calls 记录", res["tool_calls"] == [
+            {"name": "parse_frame", "arguments": {"frame_hex": SOUTH_FRAME, "protocol": 0}, "ok": True},
+            {"name": "memory_add", "arguments": {"content": "用户关注南网帧", "tags": "南网"}, "ok": True},
+        ], str(res["tool_calls"]))
+        check("sess.messages 已更新", len(sess.messages) == 5)
+
+        # ── 二次 run：传回 messages 作为 history 往返 ────────
+        llm2 = _FakeLLM([_reply("继续回答")])
+        sess.llm = llm2
+        res2 = sess.run("继续", history=new_msgs)
+        check("二次 run 请求 = system + 5 历史 + 新 user", len(llm2.calls[0]["messages"]) == 7
+              and [m["role"] for m in llm2.calls[0]["messages"][:6]] == ["system", "user", "assistant", "tool", "tool", "assistant"]
+              and llm2.calls[0]["messages"][-1] == {"role": "user", "content": "继续"},
+              str([m["role"] for m in llm2.calls[0]["messages"]]))
+        check("二次 run messages = 历史 + 新 user + 新 assistant", len(res2["messages"]) == 7 and res2["messages"][-1]["content"] == "继续回答")
+        # 不传 history 时沿用内部 messages（sess 已在首次 run 末尾更新；这次 run 用 res["messages"] 覆盖）
+        llm3 = _FakeLLM([_reply("第三轮")])
+        sess.llm = llm3
+        res3 = sess.run("再来")
+        check("不传 history 沿用 sess.messages", len(llm3.calls[0]["messages"]) == 1 + len(res2["messages"]) + 1)
+        check("三轮后 messages 继续增长", len(res3["messages"]) == len(res2["messages"]) + 2)
+
+        # ── context_provider 注入 ─────────────────────────
+        llm4 = _FakeLLM([_reply("好")])
+        s_ctx = AC.AgentSession(profile=None, config=cfg, llm=llm4, tools=[], memory=mem, skills=reg,
+                                context_provider=lambda: {"protocol": "南网协议", "protocol_index": 0})
+        r_ctx = s_ctx.run("这条报文是什么协议")
+        sys_content = llm4.calls[0]["messages"][0]["content"]
+        check("context_provider 注入系统提示词", "当前界面上下文" in sys_content and "南网协议" in sys_content
+              and r_ctx["ok"] is True, sys_content[-200:])
+        llm5 = _FakeLLM([_reply("ok")])
+
+        def bad_ctx():
+            raise RuntimeError("ctx boom")
+
+        s_ctx2 = AC.AgentSession(profile=None, config=cfg, llm=llm5, tools=[], memory=mem, skills=reg,
+                                 context_provider=bad_ctx)
+        r_ctx2 = s_ctx2.run("hi")
+        check("context_provider 异常 → {} 不崩", r_ctx2["ok"] is True and "当前界面上下文" not in llm5.calls[0]["messages"][0]["content"])
+
+        # ── 写入确认拒绝 → tool_denied ────────────────────
+        approvals = []
+
+        def deny(name, args):
+            approvals.append((name, args))
+            return False
+
+        llm6 = _FakeLLM([
+            _reply("", [_tc("w1", "list_protocols", {})], finish_reason="tool_calls"),
+            _reply("", [_tc("w2", "delete_test_case", {"case_id": "x"})], finish_reason="tool_calls"),
+            _reply("好的，已取消。"),
+        ])
+        events6 = []
+        s_deny = AC.AgentSession(profile=None, config=cfg, llm=llm6, tools=None, memory=mem, skills=reg,
+                                 confirm_write=deny, on_event=events6.append, history=[])
+        r6 = s_deny.run("删掉用例 x")
+        check("只读工具不触发 confirm_write", approvals == [("delete_test_case", {"case_id": "x"})], str(approvals))
+        check("拒绝后 tool_denied 事件", any(e == {"type": "tool_denied", "name": "delete_test_case",
+                                                   "arguments": {"case_id": "x"}} for e in events6), str([e["type"] for e in events6]))
+        tool_msgs6 = [m for m in r6["messages"] if m["role"] == "tool"]
+        denied_res = json.loads(tool_msgs6[1]["content"])
+        check("拒绝结果 = ok False 用户拒绝了该操作", denied_res == {"ok": False, "error": "用户拒绝了该操作"}, str(denied_res))
+        check("拒绝后 run 仍成功完成", r6["ok"] is True and r6["content"] == "好的，已取消。")
+        check("run.tool_calls ok 标记", r6["tool_calls"][0]["ok"] is True and r6["tool_calls"][1]["ok"] is False)
+
+        # confirm_write 抛异常 → 视为拒绝
+        def explode(name, args):
+            raise RuntimeError("boom")
+
+        llm6b = _FakeLLM([
+            _reply("", [_tc("w3", "delete_test_case", {"case_id": "x"})], finish_reason="tool_calls"),
+            _reply("已取消"),
+        ])
+        s_ex = AC.AgentSession(profile=None, config=cfg, llm=llm6b, tools=None, memory=mem, skills=reg,
+                               confirm_write=explode, history=[])
+        r6b = s_ex.run("删")
+        check("confirm_write 异常视为拒绝", r6b["ok"] is True and r6b["tool_calls"][0]["ok"] is False)
+
+        # confirm_write 批准 → 真正执行写入（沙箱内）
+        llm6c = _FakeLLM([
+            _reply("", [_tc("w4", "save_test_case", {"name": "ApprovedCase",
+                                                     "steps": [{"name": "s1", "frame_hex": SOUTH_FRAME, "match_rule": "68"}]})],
+                   finish_reason="tool_calls"),
+            _reply("已保存"),
+        ])
+        s_ok = AC.AgentSession(profile=None, config=cfg, llm=llm6c, tools=None, memory=mem, skills=reg,
+                               confirm_write=lambda n, a: True, history=[])
+        r6c = s_ok.run("保存用例")
+        tool_msgs6c = [m for m in r6c["messages"] if m["role"] == "tool"]
+        check("confirm_write 批准后执行写入", json.loads(tool_msgs6c[0]["content"]).get("ok") is True
+              and (db / "test_plan.json").is_file() and r6c["tool_calls"][0]["ok"] is True, r6c["messages"][-1])
+
+        # auto_approve_writes=True 跳过 confirm_write
+        cfg_a = copy.deepcopy(cfg)
+        cfg_a["auto_approve_writes"] = True
+        called_a = []
+        llm6d = _FakeLLM([
+            _reply("", [_tc("w5", "list_protocols", {})], finish_reason="tool_calls"),
+            _reply("完成"),
+        ])
+        s_auto = AC.AgentSession(profile=None, config=cfg_a, llm=llm6d, tools=None, memory=mem, skills=reg,
+                                 confirm_write=lambda n, a: called_a.append(n) or False, history=[])
+        r6d = s_auto.run("hi")
+        check("auto_approve_writes=True 跳过 confirm_write", called_a == [] and r6d["tool_calls"][0]["ok"] is True)
+
+        # ── stop_event：调用前 / 调用后 / 流式中 ────────────
+        ev_before = threading.Event()
+        ev_before.set()
+        events_c = []
+        llm7 = _FakeLLM([_reply("不应调用")])
+        s_c = AC.AgentSession(profile=None, config=cfg, llm=llm7, tools=[], memory=mem, skills=reg,
+                              on_event=events_c.append, history=[{"role": "user", "content": "旧"}])
+        r_c = s_c.run("新问题", stop_event=ev_before)
+        check("stop_event 调用前 → cancelled", r_c["ok"] is False and r_c["error"] == "cancelled"
+              and r_c["content"] == "" and len(llm7.calls) == 0, str(r_c))
+        check("stop_event 调用前 → messages=history", r_c["messages"] == [{"role": "user", "content": "旧"}])
+        check("stop_event → cancelled 事件", events_c == [{"type": "cancelled"}], str(events_c))
+
+        ev_after = threading.Event()
+
+        def reply_sets_stop(messages, on_delta, stop_event):
+            if on_delta:
+                on_delta("部分")
+            ev_after.set()
+            return {"content": "部分内容", "tool_calls": [], "finish_reason": "stop"}
+
+        llm8 = _FakeLLM([reply_sets_stop])
+        events_c2 = []
+        s_c2 = AC.AgentSession(profile=None, config=cfg, llm=llm8, tools=[], memory=mem, skills=reg,
+                               on_event=events_c2.append, history=[{"role": "user", "content": "旧"}])
+        r_c2 = s_c2.run("问题", stop_event=ev_after)
+        check("stop_event 调用后置位 → cancelled", r_c2["ok"] is False and r_c2["error"] == "cancelled"
+              and r_c2["content"] == "" and r_c2["messages"] == [{"role": "user", "content": "旧"}], str(r_c2))
+        check("stop_event 后置位 → cancelled 事件为最后一条", events_c2[-1] == {"type": "cancelled"})
+
+        ev_mid = threading.Event()
+        llm9 = _FakeLLM([_reply("ab", cancelled=True)])
+        s_c3 = AC.AgentSession(profile=None, config=cfg, llm=llm9, tools=[], memory=mem, skills=reg, history=[])
+        r_c3 = s_c3.run("x", stop_event=ev_mid)
+        check("llm 返回 cancelled=True → cancelled", r_c3["ok"] is False and r_c3["error"] == "cancelled")
+
+        # ── max_iterations ────────────────────────────────
+        cfg_m = copy.deepcopy(cfg)
+        cfg_m["max_iterations"] = 2
+        llm_loop = _FakeLLM([
+            _reply("", [_tc("l1", "list_protocols", {})], finish_reason="tool_calls"),
+            _reply("", [_tc("l2", "list_protocols", {})], finish_reason="tool_calls"),
+            _reply("", [_tc("l3", "list_protocols", {})], finish_reason="tool_calls"),
+        ])
+        events_m = []
+        s_m = AC.AgentSession(profile=None, config=cfg_m, llm=llm_loop, tools=None, memory=mem, skills=reg,
+                              on_event=events_m.append, history=[])
+        r_m = s_m.run("loop")
+        check("max_iterations → 调用 2 次后停止", len(llm_loop.calls) == 2)
+        check("max_iterations 返回", r_m["ok"] is False and r_m["error"] == "max_iterations", str(r_m))
+        check("max_iterations error 事件文案", events_m[-1] == {"type": "error", "message": "已达到最大工具调用轮数(2)"},
+              str(events_m[-1]))
+
+        # ── 异常兜底：绝不抛 ──────────────────────────────
+        events_e = []
+        llm_err = _FakeLLM([AC.LLMError("boom 网络错误")])
+        s_e = AC.AgentSession(profile=None, config=cfg, llm=llm_err, tools=[], memory=mem, skills=reg,
+                              on_event=events_e.append, history=[{"role": "user", "content": "旧"}])
+        r_e = s_e.run("x")
+        check("llm 异常 → ok False error=str", r_e["ok"] is False and r_e["error"] == "boom 网络错误"
+              and r_e["content"] == "" and r_e["messages"] == [{"role": "user", "content": "旧"}], str(r_e))
+        check("llm 异常 → error 事件", events_e[-1] == {"type": "error", "message": "boom 网络错误"})
+
+        # on_event 可替换 + 回调异常被吞
+        seen_after = []
+        s_e.llm = _FakeLLM([AC.LLMError("boom 网络错误")])
+        s_e.on_event = seen_after.append
+        s_e.run("again")
+        check("构造后替换 on_event 生效", len(seen_after) >= 1 and seen_after[-1] == {"type": "error", "message": "boom 网络错误"},
+              str(seen_after))
+
+        def bad_cb(ev):
+            raise RuntimeError("callback boom")
+
+        s_e.llm = _FakeLLM([AC.LLMError("boom 网络错误")])
+        s_e.on_event = bad_cb
+        r_bad_cb = s_e.run("again")
+        check("on_event 异常被吞掉不崩", r_bad_cb["ok"] is False and r_bad_cb["error"] == "boom 网络错误")
+
+        # ── session_store 自动保存 + 标题前 40 字 ──────────
+        store = AC.SessionStore(str(db / "sessions.json"))
+        llm_s = _FakeLLM([_reply("好的")])
+        s_store = AC.AgentSession(profile=None, config=cfg, llm=llm_s, tools=[], memory=mem, skills=reg,
+                                  session_store=store, history=[])
+        long_q = "请帮我把这条南网报文的地址改成新的表号并重新计算校验和然后再解析一次看看字段对不对"
+        r_s = s_store.run(long_q)
+        check("session_store → 自动生成 session_id", bool(s_store.session_id))
+        loaded = store.load_session(s_store.session_id)
+        check("run 后已保存会话", loaded is not None and len(loaded["messages"]) == 2)
+        check("标题 = 首条用户消息前 40 字", loaded["title"] == long_q[:40] and len(loaded["title"]) == 40, loaded.get("title"))
+        llm_s.replies.append(_reply("第二轮回复"))
+        s_store.run("第二轮")
+        loaded2 = store.load_session(s_store.session_id)
+        check("同 session 第二次 run 更新而非新建", len(store.list_sessions()) == 1 and len(loaded2["messages"]) == 4)
+        # 指定 session_id
+        s_named = AC.AgentSession(profile=None, config=cfg, llm=_FakeLLM([_reply("x")]), tools=[],
+                                  memory=mem, skills=reg, session_store=store, session_id="fixed-id")
+        s_named.run("标题")
+        check("指定 session_id 被使用", store.load_session("fixed-id") is not None and s_named.session_id == "fixed-id")
+
+
+# ── [10] SessionStore ─────────────────────────────────────────────
+def test_session_store():
+    print("== [10] SessionStore ==")
+    with tempfile.TemporaryDirectory(prefix="nw_agent_ss_") as tmp:
+        path = Path(tmp) / "sessions.json"
+        st = AC.SessionStore(str(path))
+        check("初始为空", st.list_sessions() == [] and st.active() is None)
+        a = st.create("会话A")
+        b = st.create("会话B")
+        check("create 持久化", path.is_file() and len(st.list_sessions()) == 2)
+        check("active 指向最新", st.active()["id"] == b["id"])
+        a["messages"] = [{"role": "user", "content": "hi"}]
+        st.save(a)
+        check("save 更新消息", st.load(a["id"])["messages"][0]["content"] == "hi")
+        check("save 设为 active", st.active()["id"] == a["id"])
+        check("list 最近更新在前", st.list_sessions()[0]["id"] == a["id"])
+        check("list 含 message_count", st.list_sessions()[0]["message_count"] == 1)
+        check("delete 成功", st.delete(b["id"]) is True)
+        check("delete 不存在 → False", st.delete(b["id"]) is False)
+        check("delete 后剩 1 个", len(st.list_sessions()) == 1)
+
+        # 契约别名
+        saved = st.save_session("s1", "标题1", [{"role": "user", "content": "q"}])
+        check("save_session 返回会话", saved["id"] == "s1" and saved["title"] == "标题1" and len(saved["messages"]) == 1)
+        loaded = st.load_session("s1")
+        check("load_session 读回", loaded and loaded["title"] == "标题1" and loaded["messages"][0]["content"] == "q")
+        saved2 = st.save_session("s1", "标题1改", [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}])
+        check("同 id save_session 更新", len(st.load_session("s1")["messages"]) == 2 and saved2["title"] == "标题1改"
+              and saved2["created"] == saved["created"])
+        saved_new = st.save_session(None, "自动ID", [])
+        check("save_session id 为空自动生成", saved_new["id"] and st.load_session(saved_new["id"]) is not None)
+        check("load_session 未知 → None", st.load_session("nope") is None)
+        check("delete_session 成功", st.delete_session("s1") is True and st.load_session("s1") is None)
+        check("delete_session 不存在 → False", st.delete_session("s1") is False)
+        path.write_text("broken", encoding="utf-8")
+        check("损坏文件容错", st.list_sessions() == [])
+
+    with _Sandbox() as db:
+        st = AC.SessionStore()
+        st.create("默认路径")
+        check("默认路径 = data_path('agent_sessions.json')", (db / "agent_sessions.json").is_file())
+
+
+def main():
+    test_exports()
+    test_config()
+    test_profiles()
+    test_memory()
+    test_skills()
+    test_tools()
+    test_system_prompt()
+    test_llm_client()
+    test_agent_session()
+    test_session_store()
+    print(f"\n==== 结果: PASS={PASS} FAIL={FAIL} ====")
+    return 0 if FAIL == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

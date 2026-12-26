@@ -109,8 +109,20 @@ python main_gui.py --minimized
 | 查询与档案 | DI、AFN、645 DI、依瓦 DI、OBIS、PLC RF 命令字、Modbus 寄存器、南网上行 DI、新一代业务标识、HDC 报文 ID、拓扑组网统计；档案页按点抄 / 并发抄表 + 可选抄读数据项（645 DI / 698 OAD / STA 模块） |
 | 系统集成 | 托盘、全局热键、剪贴板自动识别、单实例、右键菜单、开机自启、自动更新 |
 | 多端 | PySide6 桌面端（功能全集）、Reflex Web（在线工具 + 产品首页，索引 0–11、13） |
+| MCP 接入 | 自带 MCP 服务器（`mcp_server.py`，stdio / SSE / Streamable HTTP），AI Agent 可直接调用报文解析、组帧、校验、帧提取、地址替换、字典查询、测试方案读写与离线判决等 16 个工具；编译版 exe 加 `--mcp` 即 MCP 服务器（用户无需 Python），`scripts/install_mcp.py` 可一键写入开发机客户端配置；内置技能 [SKILL.md](.agents/skills/nanwang-mcp/SKILL.md) 教 Agent 安装与使用，见 [docs/MCP接入说明.md](docs/MCP接入说明.md) |
 
 完整清单与逐模块用法见 **[docs/使用说明.md](docs/使用说明.md)**。
+
+## AI 助手
+
+桌面端内置「AI 助手」标签页（`agent_chat_widget.py` + `agent_core/`），在「配置 → 模型API管理」中配置任意 OpenAI 兼容模型即可使用：
+
+- **对话式操作**：流式回复，支持 Markdown 表格、代码块与工具调用卡片；当前协议等界面上下文自动注入提示词。
+- **工具能力**：复用内置 16 个 MCP 工具及记忆/技能工具，可解析、组帧、校验、查询字典、读写测试方案。
+- **写入保护**：保存/删除测试用例默认弹窗确认，可在「AI 助手 → 设置…」调整温度、最大工具轮数、记忆、技能及自动批准策略。
+- **桌面端专属**：所有模型与工具调用在后台线程执行，不阻塞界面；关闭程序时自动停止并回收。
+
+详细接口与扩展方式见 [docs/Agent助手说明.md](docs/Agent助手说明.md)。
 
 ## 截图
 
@@ -172,6 +184,8 @@ PyInstaller 单文件打包的程序常被启发式误报（不是本工具特�
 | [docs/使用说明.md](docs/使用说明.md) | 完整功能清单 + 逐模块使用说明（含截图） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本更新记录 |
 | [docs/开发与测试.md](docs/开发与测试.md) | 项目结构、测试脚本、开发文档 |
+| [docs/MCP接入说明.md](docs/MCP接入说明.md) | MCP 服务器接入：客户端配置、16 个工具、组帧参数速查、测试方案读写与离线判决（让 AI Agent 解析/组帧/核对测试方案） |
+| [.agents/skills/nanwang-mcp/SKILL.md](.agents/skills/nanwang-mcp/SKILL.md) | Agent 技能：MCP 安装/客户端配置、16 个工具速查、解析/组帧/测试方案工作流 |
 | [docs/Lua脚本使用说明.md](docs/Lua脚本使用说明.md) | Lua 脚本 API 参考 |
 | [docs/Web版局域网部署教程.md](docs/Web版局域网部署教程.md) | Web 版零安装部署 |
 | [docs/推广/00-推广总案与30天节奏.md](docs/推广/00-推广总案与30天节奏.md) | 传播渠道与内容节奏（含素材规范） |

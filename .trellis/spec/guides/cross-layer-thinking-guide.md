@@ -116,6 +116,21 @@ L/HCS/FCS 是小端**，而 **APDU 内 A-XDR 数据是多字节大端**（DL/T 7
 **Rule**: 改任何协议的多字节字段前，先在 `AGENTS.md` 查该协议的「字节序」列与陷阱清单
 （协议8 → §5.6「两层字节序」条 + 陷阱 64；协议12 → 陷阱 61）。这是本项目最高频的跨层陷阱。
 
+### Mistake 6: 新增扩展头后只改主解析路径，漏掉其它入口的偏移
+
+**Bad**: 协议新增一个固定长度的扩展头（如协议10 的 eFC 16B）后，只在 `parse_to_table` 的
+主路径把 PB 起点从 16 改成 32，却让 `_parse_msdu_from_frame`、前缀剥离、`fc_pb/fc_mac/app`
+等入口继续硬编码 16；或在全量模式下解析扩展头，却在 `fc_only` 里顺手改变输出契约。
+
+**Why it's bad**: 同一帧会被不同入口按不同偏移切片，主路径测试全绿而 `mac_only`/`app`/
+批量摘要等路径静默错位；截断帧（扩展头只到一半）还容易在坐标计算处越界。
+
+**Good**: 把偏移作为参数贯穿所有调用点（`FC_end = 32` 的唯一计算结果），为每个入口补
+「扩展头前/整/截断/不存在」的边界测试，并保持 `fc_only` 等既有契约不变。
+
+**Rule**: 任何变长/可选协议头的改动，必须列出全部入口点并逐个核对偏移与截断；测试至少覆盖
+`header_len-1`、`header_len`、`header_len+1` 与「该头不应出现」的帧类型。
+
 ---
 
 ## Checklist for Cross-Layer Features
@@ -127,6 +142,7 @@ Before implementation:
 - [ ] Defined format at each boundary
 - [ ] Decided where validation happens
 - [ ] 若字段属「两层不同端序」的协议（协议8 链路层小端 / A-XDR 大端等），已分别按层判明端序，未一刀切
+- [ ] 若新增/改变可选协议头，已把新偏移贯穿全部解析入口，并测试边界长度与不适用帧型
 
 After implementation:
 

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "nanwang-frame-tool": {
+      "command": "python",
+      "args": ["E:\\python\\南网解析工具\\mcp_server.py"],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      }
+    }
+  }
+}

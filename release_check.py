@@ -218,6 +218,8 @@ CORE_TESTS = [
     "test/test_update_notes_gui.py",
     # 测试方案页：Python 脚本引擎（沙箱/收发/解析/判决/看门狗打断）
     "test/test_python_script_engine.py",
+    # AI 助手内核（配置/记忆/技能/工具/会话循环，纯逻辑无 Qt）
+    "test/test_agent_core.py",
 ]
 
 # 可选 offscreen GUI（慢；主题套件本机既有 12 项失败，仅报告不阻断默认）
@@ -298,6 +300,8 @@ GUI_TESTS = [
     "test/test_dlt645_batch_log_extract.py",
     # 协议0 事件分组/扩展深解 + 业务深度摘要/类型列 + 多关键词搜索与业务过滤下拉
     "test/test_south_deep_summary_filter.py",
+    # AI 助手面板（Markdown 渲染 / 假会话流式收发 / 停止与回收 / 确认写入 / 真实 AgentSession 集成）
+    "test/test_agent_gui.py",
 ]
 
 # 已知环境失败：不因它挡发布，但会标 WARN

@@ -177,6 +177,7 @@ DATAS = [
     ('gdw_custom_afn.json', '.'),
     ('meter_sim_data.json', '.'),  # 虚拟表（698.45 从站模拟器）档案种子数据
     ('icons', 'icons'),
+    ('agent_skills', 'agent_skills'),  # 内置 Agent 技能（SKILL.md）
     ('app_icon.ico', '.'),  # 运行时窗口/托盘图标（frozen 下 _MEIPASS 必备，否则静默无图标）
     ('enhanced_export.py', '.'),  # 增强导出模块
     ('scripts', 'scripts'),  # Python 脚本预处理示例脚本
@@ -251,6 +252,16 @@ HIDDENIMPORTS = [
     'auto_updater',  # 自动升级检查（main_gui 函数体内运行时 import）
     'update_dialogs',  # 升级对话框：版本列表+更新说明 / 发现新版本（main_gui 函数体内运行时 import）
     'thread_registry',  # QThread 注册中心（main_gui 顶层 import，显式声明保险）
+    # AI 助手面板与内核（agent_chat_widget 在 runtime 懒导入 agent_core，纯标准库 urllib）
+    'agent_chat_widget',
+    'agent_core',
+    'agent_core.config',
+    'agent_core.llm_client',
+    'agent_core.memory',
+    'agent_core.session',
+    'agent_core.skills',
+    'agent_core.system_prompt',
+    'agent_core.tool_registry',
     'proc_stats',  # 状态栏 CPU/内存采样（main_gui 顶层 import，纯标准库，显式声明保险）
     'frame_gen_widget',
     # 协议9（南网新一代载波）组帧家族（frame_gen_widget → csg_test_frame_gen_widget 顶层 import）
@@ -336,7 +347,38 @@ HIDDENIMPORTS = [
     'serial',
     'serial.tools',
     'serial.tools.list_ports',
+    # MCP 服务器（main_gui.main() 里 `--mcp` 函数级 import，静态分析扫不到）
+    'mcp_server',
+    'mcp_service',
 ]
+
+# MCP 服务器（FastMCP）依赖：fastmcp.__init__ 运行时读 importlib.metadata.version
+# （必须 copy_metadata，否则打包后 import fastmcp 直接 PackageNotFoundError），
+# 且部分子模块是动态 import（collect_submodules 兜底）。
+try:
+    from PyInstaller.utils.hooks import collect_submodules as _collect_submodules
+    from PyInstaller.utils.hooks import copy_metadata as _copy_metadata
+
+    from PyInstaller.utils.hooks import collect_data_files as _collect_data_files
+
+    HIDDENIMPORTS += _collect_submodules('fastmcp') + _collect_submodules('mcp')
+    # anyio 后端是动态 import（anyio._backends._asyncio），静态分析扫不到；漏掉会
+    # LookupError: No such backend: asyncio（FastMCP stdio 启动失败）
+    HIDDENIMPORTS += _collect_submodules('anyio')
+    # rich 的 unicode 宽度表是动态 import（rich._unicode_data.unicodeX-Y-Z），不收集会在
+    # 启动日志里刷 Logging error（不致命但很吵）
+    HIDDENIMPORTS += _collect_submodules('rich')
+    # HTTP/SSE 传输走 uvicorn：它按字符串动态 import 协议/生命周期模块
+    # （uvicorn.protocols.http.auto 等），不 collect 会启动即失败
+    HIDDENIMPORTS += (_collect_submodules('uvicorn')
+                      + _collect_submodules('starlette')
+                      + _collect_submodules('sse_starlette'))
+    DATAS += _copy_metadata('fastmcp') + _copy_metadata('mcp')
+    # jsonschema_specifications 的 schemas/*.json 是运行时数据（importlib.resources 读取），
+    # 漏掉会在 `from fastmcp import FastMCP` → mcp → jsonschema 时报 FileNotFoundError
+    DATAS += _collect_data_files('jsonschema_specifications') + _collect_data_files('fastmcp')
+except Exception:  # pragma: no cover - 没装 PyInstaller 的普通运行时/测试环境
+    pass
 
 EXCLUDES = [
     'PyQt5',
@@ -353,10 +395,10 @@ EXCLUDES = [
     'unittest',
     # 以下为未使用的库，排除以减小体积
     'sympy',
-    'pygments',
+    # 'pygments' 不能排除：fastmcp → rich → pygments（MCP 服务器 --mcp 模式需要）
     'xlsxwriter',
     'jinja2',
-    'cryptography',
+    # 'cryptography' 不能排除：fastmcp 顶层 import authlib → cryptography
     'chardet',
     'mpmath',
     '_pytest',

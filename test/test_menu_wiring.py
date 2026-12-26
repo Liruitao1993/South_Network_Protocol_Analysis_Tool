@@ -48,6 +48,7 @@ EXPECTED = {
     "主题与字体(&T)...": "_show_theme_settings_dialog",
     "系统集成设置(&S)...": "_show_system_settings_dialog",
     "模型API管理(&M)...": "_show_llm_api_manager",  # ← 曾因 connect 被误删而失效
+    "AI 助手(&A)": "_show_agent_chat",
     "更新设置(&U)...": "_show_update_settings_dialog",
     "下载进度(&D)...": "_show_download_panel",
     "恢复默认窗口布局(&W)": "_reset_window_layout",
