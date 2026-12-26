@@ -1,15 +1,54 @@
 [
   {
-    "meter_id": "000006881138",
-    "module_id": "000006881138",
+    "meter_id": "001020108633",
+    "module_id": "001020108633",
     "comm_type": "电力载波",
-    "protocol": "DL/T 645-2007",
-    "phase": "无",
+    "protocol": "-",
+    "phase": "-",
     "meter_type": "电能表",
     "remark": "",
     "status": "在线",
-    "relay": "0",
-    "signal": "3",
-    "extra": "中继级别=0，侦听信号品质=3"
+    "relay": null,
+    "signal": null,
+    "extra": ""
+  },
+  {
+    "meter_id": "000000000021",
+    "module_id": "000000000021",
+    "comm_type": "电力载波",
+    "protocol": "-",
+    "phase": "-",
+    "meter_type": "电能表",
+    "remark": "",
+    "status": "在线",
+    "relay": null,
+    "signal": null,
+    "extra": ""
+  },
+  {
+    "meter_id": "042111990943",
+    "module_id": "042111990943",
+    "comm_type": "电力载波",
+    "protocol": "-",
+    "phase": "-",
+    "meter_type": "电能表",
+    "remark": "",
+    "status": "在线",
+    "relay": null,
+    "signal": null,
+    "extra": ""
+  },
+  {
+    "meter_id": "211101894647",
+    "module_id": "211101894647",
+    "comm_type": "电力载波",
+    "protocol": "-",
+    "phase": "-",
+    "meter_type": "电能表",
+    "remark": "",
+    "status": "在线",
+    "relay": null,
+    "signal": null,
+    "extra": ""
   }
 ]
