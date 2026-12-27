@@ -125,8 +125,8 @@ from theme_settings import ThemeManager, ThemeSettingsDialog
 #: 目前只有 698.45（协议8）实现了 parse_to_table(..., verify=False)。
 TOLERANT_PARSE_PROTOCOLS = {8}
 
-APP_VERSION = "1.26.48"
-BUILD_DATE = "2026-12-24"  # 编译日期，每次打包前更新
+APP_VERSION = "1.26.49"
+BUILD_DATE = "2026-12-28"  # 编译日期，每次打包前更新
 
 # 作者 GitHub 仓库地址 —— 「关于」对话框 Star 按钮的**唯一来源**。
 # 改地址只改这一处（按钮文案/提示/跳转都读它，不要在别处再写死一份）。
@@ -167,6 +167,31 @@ _WINDOW_STATE_TABLES = (
 )
 
 CHANGELOG = [
+    (
+        "1.26.49",
+        "2026-12-28",
+        [
+            "**AI 助手聊天界面升级（圆角卡片 + 上下文展示 + 思考等级 + 权限控制）**：`agent_chat_widget.py` 改为圆角卡片式布局"
+            "（顶部模型栏、上下文栏、聊天气泡/工具卡片、附件栏、斜杠命令弹层）；新增上下文栏实时显示 token 估算 / 模型窗口 / 占用进度与当前协议·报文摘要，"
+            "点击「上下文」查看模型、窗口预算、历史消息数、工具数、思考/权限、最近请求 usage、界面上下文与系统提示词。",
+            "**思考等级与权限模式**：`agent_core/config.py` 新增 `thinking_enabled` / `thinking_level`（low/medium/high）与 `permission_mode`（ask/auto/readonly），"
+            "`AgentSession` 将等级映射为 `LLMClient` 的 `reasoning_effort`（OpenAI 兼容 / Azure），写工具按模式分别执行确认 / 直接执行 / 只读拒绝（`tool_denied` 带 `reason=readonly`）；"
+            "上下文栏与设置对话框均可切换并落盘，旧 `auto_approve_writes` 作为缺省回落键保留；`AgentSession` 透传 LLM 响应 `usage` 为 `usage` 事件并记录 `last_usage`。",
+            "**内置斜杠命令**：输入 `/` 弹出候选弹层（↑/↓ 选择、Enter 执行/补全、Tab 补全、Esc 关闭），支持 `/help` `/context` `/model [名称|序号]` "
+            "`/think [on|off|low|medium|high]` `/permission [ask|auto|readonly]` `/file <路径>` `/skill [list|<名称> [问题]]` "
+            "`/tool [list|<名称> [JSON]|--schema]` `/new` `/stop`；`/tool` 在后台线程直接调用工具并复用权限/写确认，结果以工具卡片展示。",
+            "**附件 / 文件引用**：支持文件选择、拖入输入框与 `/file`，仅加载文本/日志（UTF-8/GBK，单文件约 256KB，二进制拒绝），发送时注入「【附件：名称】」块并记录在用户气泡，发送后清空；"
+            "`/skill` 可指定待发送技能或带问题立即发送，技能说明随消息注入。",
+            "**微信风格气泡 + 图标化输入区**：用户消息右侧绿色气泡 + 头像、AI 消息左侧白色气泡 + 头像（带小尾巴），字体缩小到 12px、间距紧凑；附件/发送/停止/思考/日志/上下文/头部管理按钮与权限下拉全部改用 Lucide 图标（小尺寸、主题感知），输入框聚焦高亮；停止/发送图标随运行状态切换。",
+            "**持久化交互日志**：新增 `agent_chat_log.jsonl`（`app_paths.data_path`，JSONL 追加），自动记录斜杠命令、用户消息（含附件/技能）、助手回复、工具调用/拒绝/结果、报错、取消与新建对话（ISO 时间戳 + run 编号）；标题栏日志图标一键打开文件，上下文详情显示路径；`.gitignore` 已忽略该运行时文件。",
+            "**输入框布局修正**：移除聊天区上方的独立上下文栏，上下文估算/进度/当前协议摘要与思考、权限、附件、发送/停止全部移入圆角输入框容器底部工具条；输入框改为全宽独立一行（文本从最左侧开始，不再被附件图标挤占）；「就绪/正在思考」等状态与快捷键提示移到输入框下方显示；模型选择与模型管理图标一并移入底部工具条；用户/AI 头像改为透明圆底 + 文字位图资源（`我` / `AI`）。",
+            "**流式平滑渲染与工具折叠（修复聊天空屏/跳动）**：`assistant_delta` 由逐块 `setHtml` 改为 33ms 合并刷新（约 30fps），刷新期间 `setUpdatesEnabled(False)` 防闪空；新增缓出曲线自动滚动（每帧靠近目标、用户上滚后暂停、回到底部恢复），流式内容递增时页面顺滑上移；工具卡片默认折叠为 `▸ 🔧 名称 状态 + 摘要预览`，点击工具卡片展开参数/完整结果（`▾`），再次点击收起且保持滚动位置。",
+            "**模型管理显示上下文窗口**：`agent_core.llm_client` 新增单一来源 `guess_context_window()` / `format_context_window()`（GPT-4.1 1M、Claude 200K、Gemini 1M、GPT-4o/DeepSeek 128K、GPT-3.5 16K 等，未知回落 128K）；`配置 → 模型API管理` 表格新增「上下文窗口」列并显示精确 tokens tooltip；编辑配置新增上下文窗口输入框（0=自动估算，可填自定义 `context_window` 覆盖并落盘），Agent 上下文栏、模型下拉 tooltip 与模型管理共用同一估算结果。",
+            "**真实圆角气泡 / 卡片展示交互过程**：QTextDocument 不支持 `border-radius`，原 HTML 气泡/卡片实际为直角；`agent_chat_widget.py` 改为 `ChatTranscriptView`（`QScrollArea` + 每条消息独立控件）：用户消息为右侧 14px 圆角绿色气泡、助手消息为左侧 16px 圆角白色气泡（内部透明 `_BubbleTextView` 渲染 Markdown/表格/链接）、工具调用为 14px 圆角卡片（整卡点击展开/收起参数与结果）、错误为圆角错误卡片、系统提示为圆角胶囊、空态建议为圆角按钮；头像改为透明圆底位图，滚轮事件交还外层滚动区，自动滚动绑定滚动范围变化；CUA 截图实测用户气泡四角为背景色且圆角抗锯齿生效，工具卡片点击展开后 UIA 可见参数内容。",
+            "**修复助手长消息末行被裁**：`_BubbleTextView._sync_geometry()` 只加 2px 余量时，QTextBrowser 视口会把最后一行底部裁掉约 4px（用户截图红框标出的「直接把十六进制报文…」末段实测字形高度仅 12px，其余行 16–17px）；改为 +12px 余量，并显式把 QTextBrowser 调色板 Text/WindowText 绑定主题文字色（不依赖系统调色板，避免系统深色下正文变白）；CUA 原生分辨率截图 + OCR 复核末段完整可读、各行字形高度一致。",
+            "回归：`test/test_agent_core.py` 新增权限模式/思考等级/usage/上下文窗口估算与格式化用例（241 项全过）；`test/test_agent_gui.py` 新增上下文栏、偏好写回、斜杠命令、附件、技能、`/tool`、图标、交互日志、输入框布局、流式合并/不清空、平滑滚动、工具折叠、真实圆角卡片、气泡底边余量/文字主题色与模型管理上下文窗口用例（143 项全过）；CUA 实测最新实例：模型下拉/管理位于输入框工具条、状态在输入框下方、`/help` 可执行并记录日志、圆角气泡/工具卡片交互正常、长消息末行不再被裁。",
+        ],
+    ),
     (
         "1.26.48",
         "2026-12-24",
@@ -4888,6 +4913,7 @@ class MainWindow(QMainWindow):
         self.agent_chat_widget = AgentChatWidget(
             get_context=lambda: {"protocol": self.protocol_combo.currentText()}
         )
+        self.agent_chat_widget.restyle_for_theme(self._is_dark_theme())
         self._agent_chat_tab_index = self.tab_widget.addTab(
             self.agent_chat_widget, app_icons.load_icon("bot"), "AI 助手"
         )
@@ -16735,6 +16761,11 @@ class MainWindow(QMainWindow):
         if getattr(self, "testbench_tab", None) is not None:
             try:
                 self.testbench_tab.restyle_for_theme(self._is_dark_theme())
+            except RuntimeError:
+                pass
+        if getattr(self, "agent_chat_widget", None) is not None:
+            try:
+                self.agent_chat_widget.restyle_for_theme(self._is_dark_theme())
             except RuntimeError:
                 pass
         # 字段树与解析结果表同字号（主题 QSS 已含 QTreeWidget）

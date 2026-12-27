@@ -64,6 +64,8 @@ upx-5.0.0-win64/
 /test_*.py
 # 例外：test_plan_widget.py 是 GUI 组件（main_gui.py 依赖），非测试脚本
 !/test_plan_widget.py
+!/test_plan_flow_dialogs.py
+!/test_plan_flow_view.py
 /_ocr_paddle_test.py
 # 测试运行输出产物
 /docx_tables_out.txt
@@ -161,6 +163,13 @@ build*.zip
 /reflex_web/reflex_web/data/
 /reflex_web/reflex_web/data
 /dlt645_sim_data.json
+# 协议自进化运行时数据（文档索引 / overlay 规则 / 本地解析脚本，均不入库）
+/protocol_docs_index.sqlite
+/protocol_overlays/
+/protocol_plugins/
+/agent_config.json
+/agent_chat_log.jsonl
+/skills/
 
 # ── 本地产物（工具/备份/临时脚本）────────────────────────────────────────
 /AGENTS.md.backup.*

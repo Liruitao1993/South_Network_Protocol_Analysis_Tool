@@ -38,14 +38,11 @@ import mcp_service as svc  # noqa: E402
 
 try:
     from fastmcp import FastMCP
-except ImportError as _fastmcp_exc:  # pragma: no cover - 给出清晰安装提示
-    sys.stderr.write(
-        "缺少依赖 fastmcp（MCP 服务器框架）。请先安装：\n"
-        "    pip install \"fastmcp>=2.0\"\n"
-        "（或 pip install mcp 后自行接入）\n"
-        f"导入失败原因：{type(_fastmcp_exc).__name__}: {_fastmcp_exc}\n"
-    )
-    raise SystemExit(1)
+except ImportError as _fastmcp_exc:  # pragma: no cover - 仅在真正启动 MCP 服务器时需要
+    FastMCP = None  # type: ignore[assignment]
+    _FASTMCP_IMPORT_ERROR = _fastmcp_exc
+else:
+    _FASTMCP_IMPORT_ERROR = None
 
 
 SERVER_NAME = "南网解析工具"
@@ -58,15 +55,20 @@ SERVER_INSTRUCTIONS = (
     "   只取报文帧用 extract_frames；结构/校验和核对用 validate_frame；\n"
     "3) 组帧：先 list_frame_commands 找命令，再 get_frame_command_schema 看字段名/默认值，\n"
     "   最后 generate_frame(protocol, command, params) 生成帧（返回 frame_hex 并自动回读自检）；\n"
-    "4) 改表地址并重算校验用 replace_frame_address；查 DI/OI/AFN 等字典用 lookup_dictionary。\n"
+    "4) 改表地址并重算校验用 replace_frame_address；查 DI/OI/AFN 等字典用 lookup_dictionary；\n"
+    "5) 解析失败/字段看不懂：先 diagnose_frame，再 search_protocol_docs / get_doc_section 查文档依据；\n"
+    "   能声明式补充时 propose_overlay，结构/校验复杂时 propose_parser_plugin 写本地解析脚本；\n"
+    "   必须 validate_overlay / validate_parser_plugin 通过后再 promote_*，失败保持 candidate，可用 rollback_evolution_asset 回滚。\n"
     "所有工具失败时返回 {ok: false, error: ...}，不会抛异常。"
 )
 
-mcp = FastMCP(
-    name=SERVER_NAME,
-    version=SERVER_VERSION,
-    instructions=SERVER_INSTRUCTIONS,
-)
+mcp = None
+if FastMCP is not None:
+    mcp = FastMCP(
+        name=SERVER_NAME,
+        version=SERVER_VERSION,
+        instructions=SERVER_INSTRUCTIONS,
+    )
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -382,6 +384,192 @@ def check_test_step(
 
 
 # ══════════════════════════════════════════════════════════════════════
+# 协议自进化：诊断 / 文档检索 / overlay / 本地解析脚本插件
+# ══════════════════════════════════════════════════════════════════════
+
+def diagnose_frame(
+    frame_hex: str,
+    protocol: ProtocolArg = None,
+    parse_level: Optional[str] = None,
+    include_rows: bool = True,
+    max_rows: int = 200,
+) -> Dict[str, Any]:
+    """诊断单帧：解析结果、校验失败项、未解析字节区间、相关协议文档与现有 overlay/plugin。
+
+    解析失败或字段看不懂时先调本工具，再决定补 overlay、写本地解析脚本，还是核对协议/级别。
+    Args:
+        frame_hex: 十六进制报文。
+        protocol: 协议索引/名称/别名；留空自动识别。
+        parse_level: 解析级别（仅 8/9/10/11 有效）。
+        include_rows: 是否返回逐字段 rows（默认 True）。
+        max_rows: rows 最大行数。
+    """
+    return svc.diagnose_frame(
+        frame_hex, protocol=protocol, parse_level=parse_level,
+        include_rows=include_rows, max_rows=max_rows,
+    )
+
+
+def search_protocol_docs(
+    query: str,
+    protocol: ProtocolArg = None,
+    limit: int = 5,
+    rebuild: bool = False,
+    strict_protocol: bool = False,
+) -> Dict[str, Any]:
+    """检索本地协议文档（协议文档/ docs/ 等），返回章节、行号、分数与原文片段。
+
+    Args:
+        query: 检索词（协议名、字段名、DI/OI/AFN、报文特征等）。
+        protocol: 协议索引/名称/别名（可选，用于加权/过滤）。
+        limit: 最多返回条数（默认 5）。
+        rebuild: 是否重建索引（默认 False，索引缺失时自动构建）。
+        strict_protocol: True 时只返回命中该协议关键词的文档。
+    """
+    return svc.search_protocol_docs(
+        query, protocol=protocol, limit=limit, rebuild=rebuild,
+        strict_protocol=strict_protocol,
+    )
+
+
+def get_doc_section(doc_path: str, heading: Optional[str] = None,
+                    max_chars: int = 8000) -> Dict[str, Any]:
+    """读取协议文档的指定章节（不传 heading 返回整篇，最多 max_chars 字符）。
+
+    Args:
+        doc_path: 文档相对路径（来自 search_protocol_docs 的 doc_path）。
+        heading: 章节标题关键词（可选）。
+        max_chars: 返回文本最大字符数（默认 8000）。
+    """
+    return svc.get_doc_section(doc_path, heading=heading, max_chars=max_chars)
+
+
+def list_evolution_assets(kind: str = "all", protocol: ProtocolArg = None,
+                          status: Optional[str] = None) -> Dict[str, Any]:
+    """列出协议自进化资产：overlay 规则与本地解析脚本插件（可按协议/状态过滤）。
+
+    Args:
+        kind: all / overlay / plugin。
+        protocol: 协议索引/名称/别名（可选）。
+        status: candidate / active / deprecated（可选）。
+    """
+    return svc.list_evolution_assets(kind=kind, protocol=protocol, status=status)
+
+
+def propose_overlay(
+    protocol: ProtocolArg,
+    name: str,
+    fields: Any = None,
+    dictionary: Any = None,
+    examples: Any = None,
+    match: Any = None,
+    apply_mode: str = "append",
+    detect: Any = None,
+    description: str = "",
+    source_docs: Any = None,
+    confidence: Any = None,
+    id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """生成候选 overlay 规则（只写 candidate，不生效；验证通过后 promote_overlay 才生效）。
+
+    适合补充：字段偏移/长度/字节序/类型/枚举、字典条目、识别提示、样例。
+    Args:
+        protocol: 协议索引/名称/别名。
+        name: 规则名称。
+        fields: 字段规则数组（对象或 JSON 字符串），每项含 name/offset/length/dtype/endian 等。
+        dictionary: 字典条目数组（code/name/description 等）。
+        examples: 验证样例数组（frame_hex + expect_rows）。
+        match: 匹配条件对象（prefix/contains/regex/min_len/max_len/offset/equals）。
+        apply_mode: append（只补不重叠字段）或 replace（替换重叠字段）。
+        detect: 识别提示（match 对象或数组）。
+        description: 说明。
+        source_docs: 文档依据路径数组。
+        confidence: 置信度 0~1。
+        id: 可选资产 id。
+    """
+    return svc.propose_overlay(
+        protocol, name, fields=fields, dictionary=dictionary, examples=examples,
+        match=match, apply_mode=apply_mode, detect=detect, description=description,
+        source_docs=source_docs, confidence=confidence, id=id,
+    )
+
+
+def validate_overlay(overlay_id: Optional[str] = None, overlay: Any = None,
+                     include_regression: bool = True) -> Dict[str, Any]:
+    """验证候选 overlay：schema、样例 expect_rows、回归语料（不激活）。
+
+    Args:
+        overlay_id: 候选 overlay id（propose_overlay 返回）。
+        overlay: 也可直接传 overlay 对象/JSON 字符串做离线验证。
+        include_regression: 是否跑 test/frames 回归（默认 True）。
+    """
+    return svc.validate_overlay(
+        overlay_id=overlay_id, overlay=overlay, include_regression=include_regression
+    )
+
+
+def promote_overlay(overlay_id: str) -> Dict[str, Any]:
+    """验证并提升 overlay 为 active；验证不通过会拒绝并返回 validation 明细。"""
+    return svc.promote_overlay(overlay_id)
+
+
+def propose_parser_plugin(
+    protocol: ProtocolArg,
+    name: str,
+    code: str,
+    mode: str = "post",
+    match: Any = None,
+    examples: Any = None,
+    description: str = "",
+    source_docs: Any = None,
+    timeout_s: float = 5.0,
+    id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """生成候选本地解析脚本（只写 candidate，不生效；验证通过后 promote 才生效）。
+
+    脚本必须定义顶层 ``parse(frame_hex, protocol=0, parse_level=None, context=None)``，
+    返回 dict（rows/status/summary/frame_type）或 rows 列表。脚本在独立子进程、受限导入、
+    超时环境下运行；适合核心解析器覆盖不到的帧（mode=replace）或补充字段（mode=post）。
+    Args:
+        protocol: 协议索引/名称/别名。
+        name: 插件名称。
+        code: Python 脚本源码。
+        mode: post（核心解析后追加）或 replace（替换核心解析结果）。
+        match: 匹配条件对象（仅命中帧执行）。
+        examples: 验证样例数组（frame_hex + expect_rows）。
+        description: 说明。
+        source_docs: 文档依据路径数组。
+        timeout_s: 执行超时秒数（0.1~10，默认 5）。
+        id: 可选插件 id。
+    """
+    return svc.propose_parser_plugin(
+        protocol, name, code, mode=mode, match=match, examples=examples,
+        description=description, source_docs=source_docs, timeout_s=timeout_s, id=id,
+    )
+
+
+def validate_parser_plugin(plugin_id: str,
+                           include_regression: bool = True) -> Dict[str, Any]:
+    """验证候选本地解析脚本：AST 安全、元数据、样例、回归语料（不激活）。"""
+    return svc.validate_parser_plugin(plugin_id, include_regression=include_regression)
+
+
+def promote_parser_plugin(plugin_id: str) -> Dict[str, Any]:
+    """验证并提升本地解析脚本为 active；验证不通过会拒绝并返回 validation 明细。"""
+    return svc.promote_parser_plugin(plugin_id)
+
+
+def rollback_evolution_asset(kind: str, asset_id: str) -> Dict[str, Any]:
+    """回滚 overlay 或本地解析脚本到上一历史版本。
+
+    Args:
+        kind: overlay 或 plugin。
+        asset_id: 资产 id。
+    """
+    return svc.rollback_evolution_asset(kind, asset_id)
+
+
+# ══════════════════════════════════════════════════════════════════════
 # 注册为 MCP 工具（保留上面的普通函数供 --call 直接调用）
 # ══════════════════════════════════════════════════════════════════════
 
@@ -390,9 +578,14 @@ _TOOLS = (
     validate_frame, list_frame_commands, get_frame_command_schema, generate_frame,
     replace_frame_address, lookup_dictionary,
     get_test_plan, save_test_case, delete_test_case, evaluate_verdict, check_test_step,
+    diagnose_frame, search_protocol_docs, get_doc_section, list_evolution_assets,
+    propose_overlay, validate_overlay, promote_overlay,
+    propose_parser_plugin, validate_parser_plugin, promote_parser_plugin,
+    rollback_evolution_asset,
 )
-for _fn in _TOOLS:
-    mcp.tool()(_fn)
+if mcp is not None:
+    for _fn in _TOOLS:
+        mcp.tool()(_fn)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -416,10 +609,23 @@ _DIRECT_CALLS = {
     "delete_test_case": delete_test_case,
     "evaluate_verdict": evaluate_verdict,
     "check_test_step": check_test_step,
+    "diagnose_frame": diagnose_frame,
+    "search_protocol_docs": search_protocol_docs,
+    "get_doc_section": get_doc_section,
+    "list_evolution_assets": list_evolution_assets,
+    "propose_overlay": propose_overlay,
+    "validate_overlay": validate_overlay,
+    "promote_overlay": promote_overlay,
+    "propose_parser_plugin": propose_parser_plugin,
+    "validate_parser_plugin": validate_parser_plugin,
+    "promote_parser_plugin": promote_parser_plugin,
+    "rollback_evolution_asset": rollback_evolution_asset,
 }
 
 
 def _list_tool_names() -> list:
+    if mcp is None:
+        return sorted(_DIRECT_CALLS.keys())
     try:
         tools = asyncio.run(mcp.get_tools())
         if isinstance(tools, dict):
@@ -473,6 +679,15 @@ def main(argv: Optional[list] = None) -> int:
             pass
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+
+    if mcp is None:
+        sys.stderr.write(
+            "缺少依赖 fastmcp（MCP 服务器框架）。请先安装：\n"
+            "    pip install \"fastmcp>=2.0\"\n"
+            "（或 pip install mcp 后自行接入）\n"
+            f"导入失败原因：{type(_FASTMCP_IMPORT_ERROR).__name__}: {_FASTMCP_IMPORT_ERROR}\n"
+        )
+        return 1
 
     transport = args.transport
     if transport == "stdio":

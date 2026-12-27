@@ -22,6 +22,11 @@ from llm_preprocess import (
     DEFAULT_PROMPT_TEMPLATES,
 )
 from llm_api_manager import get_active_profile, load_profiles
+from agent_core.llm_client import (
+    PROTOCOL_LABELS,
+    is_local_endpoint,
+    normalize_protocol,
+)
 
 
 class LLMPreprocessWidget(QWidget):
@@ -246,8 +251,10 @@ class LLMPreprocessWidget(QWidget):
         """更新模型信息标签"""
         profile = self._get_selected_profile()
         if profile:
+            protocol = normalize_protocol(profile.get("protocol"))
+            proto_label = PROTOCOL_LABELS.get(protocol, protocol)
             self.model_info_label.setText(
-                f"{profile.get('endpoint', '')} / {profile.get('model', '')}"
+                f"[{proto_label}] {profile.get('endpoint', '')} / {profile.get('model', '')}"
             )
         else:
             self.model_info_label.setText("请通过「配置→模型API管理」添加 API 配置")
@@ -342,10 +349,15 @@ class LLMPreprocessWidget(QWidget):
         endpoint = profile.get("endpoint", "")
         api_key = profile.get("api_key", "")
         model = profile.get("model", "")
+        protocol = normalize_protocol(profile.get("protocol"))
+        api_version = str(profile.get("api_version") or "")
         prompt = self.prompt_edit.toPlainText().strip()
 
-        if not endpoint or not api_key:
-            QMessageBox.warning(self, "配置不完整", "当前选中的模型配置缺少 Endpoint 或 API Key")
+        if not endpoint or not model:
+            QMessageBox.warning(self, "配置不完整", "当前选中的模型配置缺少 Endpoint 或模型名称")
+            return
+        if not api_key and not is_local_endpoint(endpoint, protocol):
+            QMessageBox.warning(self, "配置不完整", "当前选中的模型配置缺少 API Key")
             return
         if not prompt:
             QMessageBox.warning(self, "Prompt 为空", "请输入预处理指令")
@@ -365,7 +377,10 @@ class LLMPreprocessWidget(QWidget):
         except ValueError:
             chunk_lines = 200
 
-        client = LLMAPIClient(endpoint, api_key, model, timeout=120)
+        client = LLMAPIClient(
+            endpoint, api_key, model, timeout=120,
+            protocol=protocol, api_version=api_version,
+        )
         chunker = LLMChunker(chunk_lines)
 
         self._worker = LLMWorker(client, chunker, prompt, content)

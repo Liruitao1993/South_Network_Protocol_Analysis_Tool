@@ -20,15 +20,38 @@ from atomic_io import atomic_write_json, read_json
 DEFAULT_AGENT_CONFIG: Dict[str, Any] = {
     "temperature": 0.3,
     "max_tokens": 4096,
-    "max_iterations": 8,
     "max_tool_result_chars": 6000,
     "memory_enabled": True,
     "skills_enabled": True,
-    "auto_approve_writes": False,
+    "auto_approve_writes": False,  # 兼容旧配置：permission_mode 缺省时回退
+    "permission_mode": "ask",      # ask | auto | readonly
+    "thinking_enabled": False,
+    "thinking_level": "medium",    # low | medium | high
     "system_prompt_extra": "",
     "history_max_messages": 40,
     "request_timeout": 120,
+    "evolution": {
+        "enabled": True,
+        "docs_dirs": ["协议文档", "docs", "国网新一代协议", "南网新一代20260226校对"],
+        "auto_promote": False,
+        "min_confidence": 0.8,
+        "allow_code_patch": False,
+        "plugin_timeout_s": 5.0,
+    },
 }
+
+
+def _deep_merge(base: Any, override: Any) -> Any:
+    """递归合并 dict；override 的非 dict 值直接覆盖，未知键保留。"""
+    if not isinstance(base, dict) or not isinstance(override, dict):
+        return copy.deepcopy(override)
+    out = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = copy.deepcopy(value)
+    return out
 
 
 def _agent_config_file(path: Optional[str] = None) -> Path:
@@ -40,13 +63,11 @@ def _agent_config_file(path: Optional[str] = None) -> Path:
 
 
 def load_agent_config(path: Optional[str] = None) -> Dict[str, Any]:
-    """加载 Agent 配置；文件缺失/损坏 → 默认值；部分字段合并到默认值上；保留未知键。"""
-    cfg = copy.deepcopy(DEFAULT_AGENT_CONFIG)
+    """加载 Agent 配置；文件缺失/损坏 → 默认值；部分字段（含嵌套 dict）合并到默认值上；保留未知键。"""
     raw = read_json(_agent_config_file(path), default=None)
-    if isinstance(raw, dict):
-        for key, value in raw.items():
-            cfg[key] = copy.deepcopy(value)
-    return cfg
+    if not isinstance(raw, dict):
+        return copy.deepcopy(DEFAULT_AGENT_CONFIG)
+    return _deep_merge(DEFAULT_AGENT_CONFIG, raw)
 
 
 def save_agent_config(cfg: Dict[str, Any], path: Optional[str] = None) -> None:
@@ -87,6 +108,7 @@ def _profiles_data() -> Dict[str, Any]:
                 profiles = [{
                     "name": "默认配置",
                     "provider": "自定义",
+                    "protocol": "openai",
                     "endpoint": ep,
                     "api_key": key,
                     "model": model,

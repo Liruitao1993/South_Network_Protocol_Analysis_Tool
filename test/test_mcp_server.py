@@ -13,7 +13,7 @@
   [8] generate_frame 闭环：九协议组帧 → 自动回读自检 status=成功 → parse_frame 再解析成功
   [9] replace_frame_address：645 改表地址并重算校验（校验器通过）、不支持协议可读报错
   [10] lookup_dictionary：645 DI / 698 OI / 南网上行 DI
-  [11] MCP 接线：mcp_server 注册 16 个工具、--list-tools 子进程输出可解析
+  [11] MCP 接线：mcp_server 注册 27 个工具、--list-tools 子进程输出可解析
 
 运行: python test/test_mcp_server.py
 """
@@ -399,25 +399,41 @@ def test_lookup():
 # ── [11] MCP 接线 ────────────────────────────────────────────────────
 def test_mcp_wiring():
     print("== [11] MCP 工具注册 / CLI ==")
+    import inspect
     import mcp_server
 
-    tools = asyncio.run(mcp_server.mcp.get_tools())
-    names = sorted(tools.keys()) if isinstance(tools, dict) else sorted(getattr(t, "name", str(t)) for t in tools)
     expected = sorted([
         "list_protocols", "detect_protocol", "parse_frame", "parse_stream", "extract_frames",
         "validate_frame", "list_frame_commands", "get_frame_command_schema",
         "generate_frame", "replace_frame_address", "lookup_dictionary",
         "get_test_plan", "save_test_case", "delete_test_case",
         "evaluate_verdict", "check_test_step",
+        "diagnose_frame", "search_protocol_docs", "get_doc_section",
+        "list_evolution_assets", "propose_overlay", "validate_overlay",
+        "promote_overlay", "propose_parser_plugin", "validate_parser_plugin",
+        "promote_parser_plugin", "rollback_evolution_asset",
     ])
-    check("注册 16 个 MCP 工具", names == expected, str(names))
+    mcp_obj = getattr(mcp_server, "mcp", None)
+    if mcp_obj is None:
+        # fastmcp 未安装：mcp_server 仍可导入（供 agent_core 内省工具），只验证函数清单
+        names = sorted(mcp_server._DIRECT_CALLS.keys())
+        check("注册 27 个 MCP 工具（无 fastmcp 回退）", names == expected, str(names))
+        parse_tool = mcp_server._DIRECT_CALLS.get("parse_frame")
+        params = inspect.signature(parse_tool).parameters if parse_tool else {}
+        check("parse_frame 有 inputSchema 且含 frame_hex", "frame_hex" in params, str(list(params)))
+        desc = getattr(parse_tool, "__doc__", "") or ""
+        check("parse_frame 有中文说明", "解析单帧报文" in desc)
+    else:
+        tools = asyncio.run(mcp_obj.get_tools())
+        names = sorted(tools.keys()) if isinstance(tools, dict) else sorted(getattr(t, "name", str(t)) for t in tools)
+        check("注册 27 个 MCP 工具", names == expected, str(names))
 
-    # 工具 schema 带参数说明（客户端据此生成入参）
-    parse_tool = tools["parse_frame"] if isinstance(tools, dict) else next(t for t in tools if t.name == "parse_frame")
-    schema = getattr(parse_tool, "parameters", None) or getattr(parse_tool, "inputSchema", None)
-    check("parse_frame 有 inputSchema 且含 frame_hex", bool(schema) and "frame_hex" in json.dumps(schema))
-    desc = getattr(parse_tool, "description", "") or ""
-    check("parse_frame 有中文说明", "解析单帧报文" in desc)
+        # 工具 schema 带参数说明（客户端据此生成入参）
+        parse_tool = tools["parse_frame"] if isinstance(tools, dict) else next(t for t in tools if t.name == "parse_frame")
+        schema = getattr(parse_tool, "parameters", None) or getattr(parse_tool, "inputSchema", None)
+        check("parse_frame 有 inputSchema 且含 frame_hex", bool(schema) and "frame_hex" in json.dumps(schema))
+        desc = getattr(parse_tool, "description", "") or ""
+        check("parse_frame 有中文说明", "解析单帧报文" in desc)
 
     # 命令行 --list-tools
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -435,7 +451,7 @@ def test_mcp_wiring():
             ok = False
     check("--list-tools 输出可解析 JSON", ok and isinstance(data, dict), proc.stdout[:100] + proc.stderr[:200])
     if ok and data:
-        check("--list-tools 列出 16 个工具", data.get("tools") == expected, str(data.get("tools")))
+        check("--list-tools 列出 27 个工具", data.get("tools") == expected, str(data.get("tools")))
 
     # 命令行 --call
     proc = subprocess.run(
@@ -807,7 +823,7 @@ def test_skill_markdown_rule():
     check("要求不要把原始 JSON 整段贴给用户", "不要整段贴 JSON" in text)
     check("校验/判决/组帧都有展示约定",
           "| 校验项 | 结果 | 期望 | 实际 | 说明 |" in text and "`text` 代码块" in text and "passed=null" in text)
-    check("工具数已同步为 16 个", "16 个 MCP 工具" in text or "16 个工具" in text)
+    check("工具数已同步为 27 个", "27 个 MCP 工具" in text or "27 个工具" in text)
     for plat in (".claude", ".codex", ".kilocode", ".lingma", ".omp", ".opencode",
                  ".qoder", ".reasonix", ".trae", ".zcode"):
         copy = os.path.join(root, plat, "skills", "nanwang-mcp", "SKILL.md")
@@ -833,7 +849,7 @@ def test_compiled_entry():
     check("main_gui.py --mcp --list-tools 输出可解析 JSON", ok and isinstance(data, dict),
           proc.stdout[:120] + proc.stderr[:200])
     if ok and isinstance(data, dict):
-        check("main_gui.py --mcp 列出 16 个工具", len(data.get("tools", [])) == 16, str(data.get("tools")))
+        check("main_gui.py --mcp 列出 27 个工具", len(data.get("tools", [])) == 27, str(data.get("tools")))
 
     import pyinstaller_meta as pm
 

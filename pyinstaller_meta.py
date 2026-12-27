@@ -350,6 +350,10 @@ HIDDENIMPORTS = [
     # MCP 服务器（main_gui.main() 里 `--mcp` 函数级 import，静态分析扫不到）
     'mcp_server',
     'mcp_service',
+    # 协议自进化（mcp_service 顶层/函数级使用；显式声明保险）
+    'protocol_docs_index',
+    'protocol_overlay',
+    'protocol_plugin',
 ]
 
 # MCP 服务器（FastMCP）依赖：fastmcp.__init__ 运行时读 importlib.metadata.version

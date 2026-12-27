@@ -177,6 +177,24 @@ class SessionStore:
         return None
 
 
+def _reasoning_effort_from_config(cfg: Optional[Dict[str, Any]]) -> Optional[str]:
+    """把 thinking_enabled / thinking_level 映射为 LLMClient 的 reasoning_effort。"""
+    if not isinstance(cfg, dict) or not bool(cfg.get("thinking_enabled", False)):
+        return None
+    level = str(cfg.get("thinking_level") or "medium").strip().lower()
+    return level if level in ("low", "medium", "high") else "medium"
+
+
+def _permission_mode_from_config(cfg: Optional[Dict[str, Any]]) -> str:
+    """权限模式：ask（写操作询问）/ auto（自动允许）/ readonly（只读）。"""
+    if not isinstance(cfg, dict):
+        return "ask"
+    mode = str(cfg.get("permission_mode") or "").strip().lower()
+    if mode in ("ask", "auto", "readonly"):
+        return mode
+    return "auto" if bool(cfg.get("auto_approve_writes", False)) else "ask"
+
+
 class AgentSession:
     """多轮对话 + function calling 循环。"""
 
@@ -221,6 +239,7 @@ class AgentSession:
                 timeout=float(self.config.get("request_timeout", 120) or 120),
                 temperature=self.config.get("temperature", 0.3),
                 max_tokens=self.config.get("max_tokens", 4096),
+                reasoning_effort=_reasoning_effort_from_config(self.config),
             )
         self.confirm_write = confirm_write if confirm_write is not None else approval_callback
         self.on_event = on_event
@@ -228,6 +247,7 @@ class AgentSession:
         self.session_store = session_store
         self.session_id: str = str(session_id or "")
         self.messages: List[Dict[str, Any]] = copy.deepcopy(list(history or []))
+        self.last_usage: Optional[Dict[str, Any]] = None
 
     # 兼容别名
     @property
@@ -305,9 +325,9 @@ class AgentSession:
             stop_event: Optional[threading.Event] = None) -> Dict[str, Any]:
         """执行一轮用户消息（含工具调用循环）。永不抛异常。"""
         cfg = self.config
-        max_iter = max(1, int(cfg.get("max_iterations", 8) or 8))
+        # 工具调用不设轮数上限；只由「模型给出最终答复 / 用户 stop_event / 异常」结束
         max_result_chars = int(cfg.get("max_tool_result_chars", 6000) or 6000)
-        auto_approve = bool(cfg.get("auto_approve_writes", False))
+        permission_mode = _permission_mode_from_config(cfg)
 
         base_history: List[Dict[str, Any]] = copy.deepcopy(
             list(history) if history is not None else list(self.messages)
@@ -339,7 +359,8 @@ class AgentSession:
             if piece:
                 self._emit({"type": "assistant_delta", "text": piece})
 
-        for _ in range(max_iter):
+        # 可中断的无限循环：每轮前/中/后都检查 stop_event，用户随时可停止
+        while True:
             if _is_stopped(stop_event):
                 return _cancel()
             msgs = [{"role": "system", "content": sys_prompt}] + copy.deepcopy(conv)
@@ -361,6 +382,10 @@ class AgentSession:
 
             text = str(response.get("content") or "")
             raw_tool_calls = response.get("tool_calls") or []
+            usage = response.get("usage")
+            if isinstance(usage, dict):
+                self.last_usage = copy.deepcopy(usage)
+                self._emit({"type": "usage", "usage": usage})
             self._emit({"type": "assistant_complete", "content": text})
 
             if not raw_tool_calls:
@@ -422,17 +447,26 @@ class AgentSession:
 
                 tool_obj = by_name.get(name)
                 denied = False
-                if (tool_obj is not None and tool_obj.writes and self.confirm_write is not None
-                        and not auto_approve):
-                    try:
-                        approved = bool(self.confirm_write(name, args))
-                    except Exception:
-                        approved = False
-                    if not approved:
+                deny_reason = ""
+                deny_error = "用户拒绝了该操作"
+                if tool_obj is not None and tool_obj.writes and permission_mode != "auto":
+                    if permission_mode == "readonly":
                         denied = True
+                        deny_reason = "readonly"
+                        deny_error = "只读模式禁止写操作"
+                    elif self.confirm_write is not None:
+                        try:
+                            approved = bool(self.confirm_write(name, args))
+                        except Exception:
+                            approved = False
+                        if not approved:
+                            denied = True
                 if denied:
-                    self._emit({"type": "tool_denied", "name": name, "arguments": args})
-                    result: Dict[str, Any] = {"ok": False, "error": "用户拒绝了该操作"}
+                    ev = {"type": "tool_denied", "name": name, "arguments": args}
+                    if deny_reason:
+                        ev["reason"] = deny_reason
+                    self._emit(ev)
+                    result: Dict[str, Any] = {"ok": False, "error": deny_error}
                 else:
                     result = call_tool(self.tools, name, args)
                     if not isinstance(result, dict):
@@ -462,10 +496,6 @@ class AgentSession:
             if _is_stopped(stop_event):
                 return _cancel()
 
-        err = f"已达到最大工具调用轮数({max_iter})"
-        self._emit({"type": "error", "message": err})
-        return self._fail("max_iterations", base_history, tool_records)
-
     # 别名
     chat = run
     send = run
@@ -484,6 +514,7 @@ class AgentSession:
                 timeout=float(self.config.get("request_timeout", 120) or 120),
                 temperature=self.config.get("temperature", 0.3),
                 max_tokens=self.config.get("max_tokens", 4096),
+                reasoning_effort=_reasoning_effort_from_config(self.config),
             )
 
     def save(self, title: Optional[str] = None) -> str:

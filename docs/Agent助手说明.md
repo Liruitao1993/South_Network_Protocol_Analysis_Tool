@@ -8,10 +8,10 @@
 | --- | --- |
 | `agent_core/__init__.py` | 公开导出（冻结契约） |
 | `agent_core/config.py` | Agent 配置读写（`agent_config.json`）+ 模型 Profile 列表/活跃项（读取 `config.json` 的 `llm_profiles`） |
-| `agent_core/tool_registry.py` | `AgentTool`、16 个 MCP 工具 + 记忆/技能原生工具、OpenAI schema、调用与摘要 |
+| `agent_core/tool_registry.py` | `AgentTool`、27 个 MCP 工具 + 记忆/技能原生工具、OpenAI schema、调用与摘要 |
 | `agent_core/memory.py` | `MemoryStore` 持久记忆（`agent_memory.json`） |
 | `agent_core/skills.py` | `SkillRegistry` 技能扫描（`SKILL.md`） |
-| `agent_core/llm_client.py` | `LLMClient` / `LLMError`，OpenAI 兼容 Chat Completions（urllib，支持 tools） |
+| `agent_core/llm_client.py` | `LLMClient` / `LLMError`，多协议客户端（OpenAI 兼容 / Anthropic Messages / Google Gemini / Ollama 原生 / Azure OpenAI，纯 urllib，支持 tools 与流式） |
 | `agent_core/system_prompt.py` | `build_system_prompt` |
 | `agent_core/session.py` | `AgentSession` 工具调用循环 + `SessionStore` 会话持久化 |
 | `agent_skills/nanwang-protocol/SKILL.md` | 内置协议处理技能 |
@@ -37,17 +37,36 @@ from agent_core import (
 
 ### 2.1 配置
 
-- `DEFAULT_AGENT_CONFIG` 字段：`temperature=0.3`、`max_tokens=4096`、`max_iterations=8`、`max_tool_result_chars=6000`、`memory_enabled=True`、`skills_enabled=True`、`auto_approve_writes=False`、`system_prompt_extra=""`、`history_max_messages=40`、`request_timeout=120`。
+- `DEFAULT_AGENT_CONFIG` 字段：`temperature=0.3`、`max_tokens=4096`、`max_tool_result_chars=6000`、`memory_enabled=True`、`skills_enabled=True`、`auto_approve_writes=False`（旧兼容键）、`permission_mode="ask"`（`ask` / `auto` / `readonly`）、`thinking_enabled=False`、`thinking_level="medium"`（`low` / `medium` / `high`）、`system_prompt_extra=""`、`history_max_messages=40`、`request_timeout=120`。
+- `permission_mode` 缺省时按旧键 `auto_approve_writes` 回落；`thinking_enabled=True` 时 `AgentSession` 把 `thinking_level` 作为 `reasoning_effort` 传给 `LLMClient`（当前 OpenAI 兼容 / Azure 请求使用该字段，其他协议忽略）。
 - `load_agent_config(path=None)`：默认 `app_paths.data_path("agent_config.json")`；缺失/损坏回退默认值；部分字段合并；未知键保留。
 - `save_agent_config(cfg, path=None)`：原子写。
-- `list_model_profiles()`：返回副本列表，每项含 `name/provider/endpoint/api_key/model` 与 `active: bool`。
+- `list_model_profiles()`：返回副本列表，每项含 `name/provider/protocol/endpoint/api_key/model`（Azure OpenAI 另有 `api_version`）与 `active: bool`；`protocol` 缺省按 `openai` 处理。
 - `get_active_profile()`：匹配 `active`，否则第一个，空则 `None`；返回带 `active: True` 的副本。
+
+多协议模型配置（`llm_profiles`）：
+- `protocol` 取值：`openai`（默认，兼容 DeepSeek / Groq / SiliconFlow / LM Studio 等 OpenAI 兼容服务）、`anthropic`、`gemini`、`ollama`、`azure_openai`。
+- `context_window`（可选，整数 tokens）：模型上下文窗口显式覆盖；缺省由 `agent_core.llm_client.guess_context_window(model, protocol)` 按模型名估算（GPT-4o/DeepSeek 128K、Claude 200K、Gemini 1M、GPT-4.1 1M、GPT-3.5 16K、未知 128K），`format_context_window()` 负责 `128K / 1M / 1.5M` 展示。`配置 → 模型API管理` 表格的「上下文窗口」列显示该值，编辑配置可填写自定义值，Agent 上下文栏与模型下拉 tooltip 共用同一估算/覆盖结果。
+- `api_version`：仅 `azure_openai` 使用，缺省 `2024-10-21`。
+- `LLMClient` 按协议自动补全请求路径、鉴权头与请求/响应/流式格式；`list_models()` / `test_connection()` 同样按协议适配。
+
+### 2.1.1 协议自进化（`evolution` 配置 + MCP 工具）
+
+- `agent_config.json` 的 `evolution` 段（与默认值递归合并）：
+  `enabled`、`docs_dirs`（默认 `协议文档`、`docs`、`国网新一代协议`、`南网新一代20260226校对`）、`auto_promote`（默认 `false`）、`min_confidence`、`allow_code_patch`、`plugin_timeout_s`。
+- 运行时资产目录（`app_paths.data_path`，均已 gitignore）：
+  - `protocol_overlays/*.json`：声明式字段/字典/识别规则，状态 `candidate/active/deprecated`；
+  - `protocol_plugins/*.json + *.py`：本地解析脚本（独立子进程、受限导入、超时），同样有候选/验证/提升/回滚；
+  - `protocol_docs_index.sqlite`：协议文档检索索引（可重建）。
+- MCP 工具（`mcp_server.py`，Agent 自动可用）：`diagnose_frame`、`search_protocol_docs`、`get_doc_section`、`list_evolution_assets`、`propose_overlay`、`validate_overlay`、`promote_overlay`、`propose_parser_plugin`、`validate_parser_plugin`、`promote_parser_plugin`、`rollback_evolution_asset`。
+- 工作流：解析失败 → `diagnose_frame` → 文档检索 → 生成 `candidate` → `validate_*`（样例 + `test/frames` 回归）→ `promote_*` 生效；不通过保持候选，支持回滚。
+- 写入类工具（`propose_*`/`promote_*`/`rollback_evolution_asset`）在桌面 Agent 中会触发写入确认（`tool_registry._WRITE_TOOLS`）。
 
 ### 2.2 工具
 
 - `AgentTool(name, description, parameters, func, writes=False, source="mcp")`。
 - `build_builtin_tools(memory=None, skills=None, include_agent_tools=True)`：
-  - 16 个 MCP 工具，来自 `mcp_server._TOOLS`（单一来源），名称一致；`writes=True` 仅 `save_test_case` / `delete_test_case`。
+  - 27 个 MCP 工具，来自 `mcp_server._TOOLS`（单一来源），名称一致；`writes=True` 含 `save_test_case` / `delete_test_case` 与协议自进化写工具（`propose_overlay` / `promote_overlay` / `propose_parser_plugin` / `promote_parser_plugin` / `rollback_evolution_asset`）。
   - 传 `MemoryStore` 时追加：`memory_add(content, tags="")`、`memory_search(query, limit=10)`、`memory_list(limit=50)`、`memory_delete(id)`（`source="agent"`）。
   - 传 `SkillRegistry` 时追加：`list_skills()`、`load_skill(name)`（`source="agent"`）。
   - JSON Schema 由函数签名 + 类型注解（`typing.get_type_hints`，兼容 `from __future__ import annotations`）生成；参数说明取自 docstring `Args:`。
@@ -103,18 +122,31 @@ LLMClient(profile: dict, timeout: float = 120.0, temperature: float | None = Non
 
 `AgentSession(profile=None, config=None, llm=None, tools=None, memory=None, skills=None, confirm_write=None, on_event=None, context_provider=None, session_store=None, session_id=None)`（兼容旧关键字 `client` / `approval_callback` / `history`）：
 
-- 默认值：`config=load_agent_config()`；`profile or get_active_profile()`；`memory=MemoryStore()`（`memory_enabled` 为真时）；`skills=SkillRegistry()`（`skills_enabled` 为真时）；`tools=build_builtin_tools(memory, skills, include_agent_tools=True)`；`llm=LLMClient(profile, timeout=config["request_timeout"], temperature=config["temperature"], max_tokens=config["max_tokens"])`。
+- 默认值：`config=load_agent_config()`；`profile or get_active_profile()`；`memory=MemoryStore()`（`memory_enabled` 为真时）；`skills=SkillRegistry()`（`skills_enabled` 为真时）；`tools=build_builtin_tools(memory, skills, include_agent_tools=True)`；`llm=LLMClient(profile, timeout=config["request_timeout"], temperature=config["temperature"], max_tokens=config["max_tokens"], reasoning_effort=...)`（`thinking_enabled` 为真时传 `thinking_level`）。
 - `profile` 与 `llm` 都为空：不崩，`run` 返回 `ok=False, error="未配置模型"`。
 - `on_event` 可在构造后替换（`session.on_event = fn`），回调异常被吞掉。
 - `run(user_message, history=None, stop_event=None) -> {"ok", "content", "messages", "error", "tool_calls"}`
   - 请求 = `[system: build_system_prompt(config, skills=skills.list_skills() if skills else None, context=context_provider())]` + `history` + `[user]`；`context_provider()` 异常 → `{}`；`history` 省略时沿用 `session.messages`。
-  - 最多 `config["max_iterations"]` 次 LLM 调用，每次 `llm.chat(msgs, tools=schemas, stream=True, on_delta=..., stop_event=...)`；每块 emit `{"type":"assistant_delta","text"}`；本轮结束 emit `{"type":"assistant_complete","content"}`。
+  - 工具调用循环**不设轮数上限**：持续调用 `llm.chat(msgs, tools=schemas, stream=True, on_delta=..., stop_event=...)`，直到模型返回无 `tool_calls` 的最终答复、发生错误，或用户通过 `stop_event` 停止；每轮前/中/后都会检查 `stop_event`。每块 emit `{"type":"assistant_delta","text"}`；本轮结束 emit `{"type":"assistant_complete","content"}`。
   - 无 `tool_calls` → emit `{"type":"final","content"}`；`messages = history + [user] + 本轮 assistant/tool 消息（以 assistant 文本结尾）`；传了 `session_store` 时 `save_session(session_id or 自动生成, title=首条用户消息前 40 字, messages)`；返回 `ok=True`。
-  - 有 `tool_calls` → 逐个 emit `{"type":"tool_call","id","name","arguments"}`。写工具（`writes=True`）且提供了 `confirm_write` 且 `auto_approve_writes=False` 时先调 `confirm_write(name, args)`（异常→False）；拒绝 → emit `{"type":"tool_denied","name","arguments"}`，结果 `{"ok": False, "error": "用户拒绝了该操作"}`；否则 `call_tool`。emit `{"type":"tool_result","id","name","ok","summary","result"}`（`summary` 截断上限 `min(1500, max_tool_result_chars)`）。追加 assistant（带 `tool_calls`）与 `role="tool"` 消息（内容截断上限 `max_tool_result_chars`）；`result["tool_calls"]` 记录 `{"name","arguments","ok"}`；继续循环。
+  - 有 `tool_calls` → 逐个 emit `{"type":"tool_call","id","name","arguments"}`。写工具（`writes=True`）按 `permission_mode` 处理：`auto` 直接执行；`readonly` 不执行并 emit `{"type":"tool_denied","name","arguments","reason":"readonly"}`，结果 `{"ok": False, "error": "只读模式禁止写操作"}`；`ask`（默认）在提供了 `confirm_write` 时先确认（异常→False），拒绝 → emit `{"type":"tool_denied","name","arguments"}`，结果 `{"ok": False, "error": "用户拒绝了该操作"}`。允许后 `call_tool`。emit `{"type":"tool_result","id","name","ok","summary","result"}`（`summary` 截断上限 `min(1500, max_tool_result_chars)`）。追加 assistant（带 `tool_calls`）与 `role="tool"` 消息（内容截断上限 `max_tool_result_chars`）；`result["tool_calls"]` 记录 `{"name","arguments","ok"}`；继续循环。
   - `stop_event` 在调用前/中/后置位 → emit `{"type":"cancelled"}`，返回 `ok=False, error="cancelled", content="", messages=history`。
-  - 达到最大轮数 → emit `{"type":"error","message":"已达到最大工具调用轮数(N)"}`，返回 `ok=False, error="max_iterations"`。
   - 其他异常 → emit `{"type":"error","message": str}`，返回 `ok=False, error=str`。绝不抛异常。
 - 别名：`chat` / `send` / `send_message` 均指向 `run`；另有 `reset()`、`set_profile(profile)`、`system_prompt(context=None)`、`save(title=None)`、`load(session_id)`。
+- 响应带 `usage` dict 时 emit `{"type":"usage","usage":...}` 并记录 `session.last_usage`；`run` 返回键保持不变。
+
+### 2.8 桌面端聊天界面（`agent_chat_widget.py`）
+
+- **微信风格圆角气泡 / 卡片 UI**：对话区为 `ChatTranscriptView`（`QScrollArea` + 每条消息独立 `QFrame`），不再依赖 QTextDocument 不支持 `border-radius` 的富文本表格：右侧绿色用户气泡（`QFrame#agentUserBubble`，`#95ec69` 浅色 / `#2f9e62` 深色，14px 圆角）+ 圆形文字头像（「我」），左侧白色 AI 气泡（`QFrame#agentAssistantBubble`，16px 圆角，内部 `_BubbleTextView` 透明承载 Markdown/表格/链接）+ 圆形文字头像（「AI」）；工具调用卡片（`QFrame#agentToolCard`，14px 圆角）、错误卡片（`QFrame#agentErrorCard`，14px 圆角）与信息提示胶囊（`QLabel#agentInfoPill`，9px 圆角）同样真实圆角；头像由 QPainter 绘制透明圆底位图（`_avatar_pixmap`），字体 12px、间距紧凑，QSS 随浅/深主题切换。
+- **流式渲染与平滑滚动**：`assistant_delta` 合并到 33ms 单发定时器（约 30fps）统一刷新；`setHtml` 期间关闭 updates 防止整页闪空；自定义滚动定时器用缓出曲线逐帧靠近底部，内容递增时页面顺滑上移；用户上滚后暂停自动跟随，回到底部后恢复。助手气泡高度由 `_BubbleTextView._sync_geometry()` 按文档高度 **加 12px 底边余量** 设定（只加 2px 时末行被视口裁掉约 4px，真实长消息用户截图实测）；文字色显式绑定主题 `palette["text"]`，不依赖系统调色板（避免系统深色下正文变白不可见）。
+- **工具调用折叠**：工具卡片默认折叠，仅显示 `▸ 🔧 工具名 状态` 与一行摘要预览；点击整张圆角卡片（`_ClickableFrame.clicked` → `_toggle_tool_entry`）展开参数与完整结果（`▾`），再次点击收起，展开/收起保留当前滚动位置；滚轮事件交还外层滚动区。
+- **输入框内嵌上下文与工具条**：输入框全宽位于圆角容器最上方（文本从最左开始，无左侧图标占用）；模型下拉 + 模型管理图标、上下文 token 估算 / 窗口 / 进度 / 当前协议与报文摘要，以及附件（回形针）、思考（大脑图标开关）、等级下拉、权限盾牌下拉、停止/发送图标全部位于输入框容器底部工具条；输入框聚焦时容器高亮；**运行状态与快捷键提示显示在输入框下方**。
+- **图标化**：附件/发送/停止/思考/日志/上下文/头部管理按钮与权限下拉项均使用 Lucide 图标。
+- **思考与权限**：上下文栏与设置对话框都有「思考」图标开关 + 低/中/高等级（`reasoning_effort`）与权限模式（询问/自动/只读，带盾牌图标）；偏好写入 `agent_config.json`。
+- **持久化交互日志**：`agent_chat_log.jsonl`（`app_paths.data_path`，JSONL 追加）记录 `command/user/assistant/tool_call/tool_denied/tool_result/error/info/cancelled/clear` 等事件，含 ISO 时间戳与 run 编号；头部日志图标打开文件，上下文详情显示路径。
+- **斜杠命令**：输入 `/` 弹出候选（↑/↓、Enter 执行或补全、Tab 补全、Esc 收起）。`/help`、`/context`、`/model [名称|序号]`、`/think [on|off|low|medium|high]`、`/permission [ask|auto|readonly]`、`/file <路径>`、`/skill [list|<名称> [问题]]`、`/tool [list|<名称> [JSON]|--schema]`、`/new`、`/stop`。
+- **附件**：选择文件、拖入输入框或 `/file`；仅文本/日志（UTF-8/GBK，单文件约 256KB 上限，二进制拒绝），发送时注入为「【附件：名称】」块，发送后清空。
+- **直接工具调用**：`/tool <名称> {JSON}` 在后台线程执行单个工具，复用权限模式与写操作确认；结果以工具卡片展示。
 
 ## 3. 内置技能 nanwang-protocol
 
@@ -126,7 +158,7 @@ LLMClient(profile: dict, timeout: float = 120.0, temperature: float | None = Non
 PYTHONIOENCODING=utf-8 python test/test_agent_core.py
 ```
 
-覆盖：公开导出与无 Qt/fastmcp 延迟导入、配置读写、Profile 读取、记忆、技能、工具 schema 与调用（含真实 `parse_frame`/`generate_frame`/`validate_frame`/测试方案写入沙箱）、系统提示词与 context 注入、LLMClient（SSE 分片 + on_delta、tool_call 增量聚合、stop_event、400 回退非流式、list_models、test_connection、错误不泄露 key）、AgentSession（run 契约返回值、工具循环、事件序列、confirm_write 拒绝→tool_denied、auto_approve_writes、context_provider、stop_event、max_iterations、异常兜底、会话自动保存与消息往返）、SessionStore。
+覆盖：公开导出与无 Qt/fastmcp 延迟导入、配置读写、Profile 读取、记忆、技能、工具 schema 与调用（含真实 `parse_frame`/`generate_frame`/`validate_frame`/测试方案写入沙箱）、系统提示词与 context 注入、LLMClient（SSE 分片 + on_delta、tool_call 增量聚合、stop_event、400 回退非流式、list_models、test_connection、错误不泄露 key）、AgentSession（run 契约返回值、无限工具循环、旧 max_iterations 配置被忽略、事件序列、confirm_write 拒绝→tool_denied、auto_approve_writes、context_provider、stop_event、异常兜底、会话自动保存与消息往返）、SessionStore。
 
 ## 5. 扩展自定义技能
 

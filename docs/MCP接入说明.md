@@ -13,7 +13,7 @@ Dify / 自研 Agent 等任何 MCP 客户端都能直接接入，由 AI 完成报
 | `scripts/install_mcp.py` | 一键把 MCP 写进 Claude Desktop / Cursor / Claude Code / Codex 配置（或任意 JSON） |
 | `test/test_mcp_server.py` | 回归测试（260 项，独立脚本） |
 | `mcp_config.example.json` | MCP 客户端配置示例（stdio） |
-| `.agents/skills/nanwang-mcp/SKILL.md`（同步于 `.claude/skills/`、`.codex/skills/`、Alma `~/.config/alma/skills/`） | 给 AI Agent 的技能说明：安装、配置、11 个工具用法与工作流 |
+| `.agents/skills/nanwang-mcp/SKILL.md`（同步于 `.claude/skills/`、`.codex/skills/`、Alma `~/.config/alma/skills/`） | 给 AI Agent 的技能说明：安装、配置、27 个工具用法与工作流 |
 
 ---
 
@@ -184,7 +184,7 @@ start "" "C:\Program Files\南网协议解析工具\协议解析工具.exe" --mc
 
 ---
 
-## 4. MCP 工具一览（共 16 个）
+## 4. MCP 工具一览（共 27 个）
 
 失败一律返回 `{"ok": false, "error": "..."}`，不抛异常。
 
@@ -206,6 +206,17 @@ start "" "C:\Program Files\南网协议解析工具\协议解析工具.exe" --mc
 | `delete_test_case` | 删除一个测试用例（至少保留一个） | `case_id`（id 或唯一名称） |
 | `evaluate_verdict` | 按判决条件离线判定一帧响应（复用 `verdict_engine`） | `frame_hex`、`protocol`、`conditions`、`logic` |
 | `check_test_step` | 按方案步骤离线核对响应帧：匹配规则（HEX/HEX包含/ASCII，XX 通配）+ 判决条件 | `response_hex`、`step`（序号/step_id/名称/内联对象）、`protocol`、`case_id` |
+| `diagnose_frame` | 解析失败/未知字段诊断：状态、校验失败项、未解析字节区间、文档与现有资产 | `frame_hex`、`protocol`、`parse_level`、`include_rows`、`max_rows` |
+| `search_protocol_docs` | 检索本地协议文档（Markdown/txt） | `query`、`protocol`、`limit`、`rebuild`、`strict_protocol` |
+| `get_doc_section` | 读取协议文档指定章节 | `doc_path`、`heading`、`max_chars` |
+| `list_evolution_assets` | 列出候选/生效 overlay 与本地解析脚本 | `kind`(all/overlay/plugin)、`protocol`、`status` |
+| `propose_overlay` | 生成候选字段/字典/识别规则（不生效） | `protocol`、`name`、`fields`、`dictionary`、`examples`、`match`、`apply_mode` |
+| `validate_overlay` | 验证 overlay：schema + 样例 + 回归语料（不激活） | `overlay_id` 或 `overlay`、`include_regression` |
+| `promote_overlay` | 验证通过后提升 overlay 为 active | `overlay_id` |
+| `propose_parser_plugin` | 生成候选本地解析脚本（不生效） | `protocol`、`name`、`code`、`mode`(post/replace)、`match`、`examples`、`timeout_s` |
+| `validate_parser_plugin` | 验证脚本：AST 安全 + 元数据 + 样例 + 回归 | `plugin_id`、`include_regression` |
+| `promote_parser_plugin` | 验证通过后提升脚本为 active | `plugin_id` |
+| `rollback_evolution_asset` | 回滚 overlay/插件到上一历史版本 | `kind`(overlay/plugin)、`asset_id` |
 
 ### 4.1 `parse_frame` 返回结构
 
@@ -258,6 +269,58 @@ start "" "C:\Program Files\南网协议解析工具\协议解析工具.exe" --mc
   "errors": []
 }
 ```
+
+### 4.3 协议自进化（诊断 → 查文档 → 候选 → 验证 → 提升）
+
+解析失败或遇到未知字段时，标准流程：
+
+1. `diagnose_frame(frame_hex, protocol=...)`：返回 `status`、`failed_checks`、`uncovered`（未解析字节区间）、`doc_hits`、现有 overlay/plugin。
+2. `search_protocol_docs(query, protocol=..., strict_protocol=True)` → `get_doc_section(doc_path, heading=...)`：按本地协议文档定位字段定义（带路径/章节/行号）。
+3. 声明式补充：`propose_overlay(protocol, name, fields=[...], examples=[...], match=..., source_docs=[...])`，写 `candidate`（不生效）。
+4. 脚本补充：`propose_parser_plugin(protocol, name, code, mode="post"|"replace", match=..., examples=[...])`，写 `candidate` 脚本。
+5. 验证：`validate_overlay(id)` / `validate_parser_plugin(id)`（必须 `valid=true`；字段/脚本要求至少一个 `examples`，并跑 `test/frames` 回归）。
+6. 提升：`promote_overlay(id)` / `promote_parser_plugin(id)`（验证不通过会拒绝），之后重新 `parse_frame` 复验。
+7. 回滚：`rollback_evolution_asset(kind="overlay"|"plugin", asset_id=...)`。
+
+overlay 字段示例：
+
+```json
+{
+  "protocol": 0,
+  "name": "示例字段",
+  "match": {"prefix": "68 0E"},
+  "apply_mode": "replace",
+  "fields": [
+    {"name": "示例字段", "offset": 12, "length": 2, "dtype": "uint", "endian": "big",
+     "description": "来自协议文档", "source": {"doc": "协议文档/...", "heading": "字段定义", "line": 12}}
+  ],
+  "examples": [
+    {"frame_hex": "68 0E 00 00 00 00 01 00 01 E8 00 05 EF 16",
+     "expect_rows": [{"字段": "示例字段", "解析值": "61206"}]}
+  ]
+}
+```
+
+本地解析脚本契约（独立子进程 `python -I`，AST 限制导入，默认 5s 超时）：
+
+```python
+def parse(frame_hex, protocol=0, parse_level=None, context=None):
+    # context["core_rows"] 可看核心解析器已有行（post 模式）
+    return {
+        "rows": [
+            {"字段": "演示字段", "原始值": "00", "解析值": "0",
+             "说明": "来自本地脚本", "起始偏移": 12, "结束偏移": 13}
+        ],
+        "status": "成功",
+        "summary": "演示",
+        "frame_type": "-",
+    }
+```
+
+- `mode="post"`：核心解析后追加脚本行（允许与核心行同偏移，但同名字段会跳过）；
+- `mode="replace"`：核心解析器覆盖不到时，脚本接管整帧；
+- 脚本只允许纯计算/编解码标准库（`struct`、`binascii`、`json`、`re`、`math`、`datetime`、`crcmod` 等），禁止 `os`/`subprocess`/`socket`/`urllib`/`open`/`eval`/`exec` 等；
+- 资产存放于 `app_paths.data_path("protocol_overlays")` / `protocol_plugins`，历史备份可回滚；`protocol_docs_index.sqlite` 为文档索引缓存。
 
 ---
 
@@ -429,7 +492,7 @@ MCP 暴露了方案的**读写**与**离线判定**（真正串口发送 / 等�
   各协议组帧器，没有第二份协议实现。
 - **stdout 有横幅会不会影响协议？**
   不会：FastMCP 的横幅与日志写的是 stderr，stdout 只走 MCP 协议帧；想更干净可加 `--no-banner`。
-- **客户端里看不到这 16 个工具？**
+- **客户端里看不到这 27 个工具？**
   用 `python scripts/install_mcp.py --client <你的客户端> --print` 核对 `command`/`args` 是否为真实存在的
   python 与 `mcp_server.py` 绝对路径；确认已 `pip install "fastmcp>=2.0"`，再重启客户端。
 - **发给用户的编译版 exe 怎么接 MCP？**

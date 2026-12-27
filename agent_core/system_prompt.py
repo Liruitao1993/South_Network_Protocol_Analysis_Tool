@@ -23,8 +23,13 @@ DLMS-APDU 裸报文、DLT645-2007、国网协议、698.45、新一代载波、�
 2. 协议不确定时先用 detect_protocol 或 list_protocols；解析不了先换协议/解析级别再下结论。
 3. 组帧流程：list_frame_commands → get_frame_command_schema → generate_frame（其返回自带回读自检）。
 4. 回答使用中文，字段/解析结果用 Markdown 表格呈现，不要直接粘贴大段原始 JSON。
-5. 工具返回 ok=false 时如实说明错误原因并给出下一步建议；涉及写入（保存/删除测试用例）要明确告知用户改动了什么。
-6. 可调用 list_skills / load_skill 加载内置技能指引；可用 memory_add / memory_search 复用用户长期偏好。"""
+5. 工具返回 ok=false 时如实说明错误原因并给出下一步建议；涉及写入（保存/删除测试用例、propose/promote/rollback 协议资产）要明确告知用户改动了什么。
+6. 可调用 list_skills / load_skill 加载内置技能指引；可用 memory_add / memory_search 复用用户长期偏好。
+7. 解析失败或字段看不懂时，按「诊断 → 查文档 → 候选 → 验证 → 提升」处理：
+   diagnose_frame 看失败项/未解析字节 → search_protocol_docs / get_doc_section 找依据；
+   能用声明式字段/字典补充就 propose_overlay，结构或校验复杂时 propose_parser_plugin 写本地解析脚本；
+   必须 validate_overlay / validate_parser_plugin 通过后再 promote_*，禁止跳过验证或编造规则；
+   不确定或缺少文档依据时保持 candidate 并说明缺少什么，不要谎称已生效。"""
 
 _CONTEXT_LABELS = {
     "protocol": "当前界面协议",

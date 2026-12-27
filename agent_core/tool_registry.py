@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Agent 工具注册表。
 
-- 16 个 MCP 工具从 ``mcp_server.py`` 单一来源内省（延迟导入，import agent_core 不拖 fastmcp）。
+- MCP 工具从 ``mcp_server.py`` 单一来源内省（延迟导入，import agent_core 不拖 fastmcp）。
 - Agent 原生工具（记忆 / 技能）在 ``build_builtin_tools`` 内按需附加。
 """
 
@@ -15,7 +15,12 @@ import typing
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Union
 
-_WRITE_TOOLS = {"save_test_case", "delete_test_case"}
+_WRITE_TOOLS = {
+    "save_test_case", "delete_test_case",
+    "propose_overlay", "promote_overlay",
+    "propose_parser_plugin", "promote_parser_plugin",
+    "rollback_evolution_asset",
+}
 
 
 @dataclass
@@ -293,7 +298,7 @@ def _make_skill_tools(skills: Any) -> List[AgentTool]:
 
 def build_builtin_tools(memory: Any = None, skills: Any = None,
                         include_agent_tools: bool = True) -> List[AgentTool]:
-    """构建内置工具列表：16 个 MCP 工具 + 可选 Agent 原生工具。"""
+    """构建内置工具列表：MCP 工具 + 可选 Agent 原生工具。"""
     tools = _build_mcp_tools()
     if include_agent_tools:
         if memory is not None and hasattr(memory, "add") and hasattr(memory, "search"):

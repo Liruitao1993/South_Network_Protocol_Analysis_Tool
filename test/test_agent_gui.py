@@ -23,9 +23,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import contextlib  # noqa: E402
 import copy  # noqa: E402
 import inspect  # noqa: E402
+import json  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
 import time  # noqa: E402
+from pathlib import Path  # noqa: E402
 from unittest.mock import patch  # noqa: E402
 
 try:
@@ -34,10 +36,13 @@ try:
 except Exception:
     pass
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import QPoint, QUrl, Qt  # noqa: E402
+from PySide6.QtGui import QPalette  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
+    QFrame,
+    QLabel,
     QMessageBox,
     QTextBrowser,
 )
@@ -48,6 +53,7 @@ import _config_sandbox  # noqa: E402
 SANDBOX_DIR = _config_sandbox.install()
 
 import agent_chat_widget as W  # noqa: E402
+import llm_api_manager as LAM  # noqa: E402
 
 try:
     import agent_core as AC
@@ -76,11 +82,13 @@ def _default_config(**overrides):
     cfg = {
         "temperature": 0.3,
         "max_tokens": 4096,
-        "max_iterations": 8,
         "max_tool_result_chars": 6000,
         "memory_enabled": False,
         "skills_enabled": False,
         "auto_approve_writes": False,
+        "permission_mode": "ask",
+        "thinking_enabled": False,
+        "thinking_level": "medium",
         "system_prompt_extra": "",
         "history_max_messages": 40,
         "request_timeout": 120,
@@ -252,6 +260,49 @@ def test_toolbar_and_settings(app):
         check("模型管理关闭后刷新模型列表", state["list_calls"] > before_calls)
         w.shutdown()
 
+    mgr_profiles = [
+        {"name": "配置A", "provider": "DeepSeek", "protocol": "openai",
+         "endpoint": "http://a", "api_key": "k1", "model": "deepseek-chat",
+         "active": True},
+        {"name": "配置B", "provider": "Claude", "protocol": "anthropic",
+         "endpoint": "http://b", "api_key": "k2",
+         "model": "claude-sonnet-4-20250514", "context_window": 512000},
+    ]
+    with patch.object(LAM, "load_profiles",
+                      return_value={"profiles": copy.deepcopy(mgr_profiles),
+                                    "active": "配置A"}):
+        mgr = LAM.LLMApiManagerDialog()
+        app.processEvents()
+        check("模型管理表含上下文窗口列",
+              mgr.table.columnCount() == 7
+              and mgr.table.horizontalHeaderItem(5).text() == "上下文窗口")
+        check("上下文窗口列显示估算与自定义值",
+              mgr.table.item(0, 5).text() == "128K"
+              and mgr.table.item(1, 5).text() == "512K"
+              and "128,000 tokens" in mgr.table.item(0, 5).toolTip()
+              and "自定义" in mgr.table.item(1, 5).toolTip(),
+              f"{mgr.table.item(0, 5).text()} / {mgr.table.item(1, 5).text()}")
+        mgr.close()
+    edit = LAM._ProfileEditDialog(profile=copy.deepcopy(mgr_profiles[1]))
+    check("编辑配置回显自定义上下文窗口",
+          edit.context_window_spin.value() == 512000
+          and "自定义" in edit.context_window_hint.text())
+    edit.close()
+    edit2 = LAM._ProfileEditDialog(profile={
+        "name": "配置C", "provider": "OpenAI", "protocol": "openai",
+        "endpoint": "http://c", "api_key": "k", "model": "gpt-4.1",
+    })
+    check("编辑配置自动估算上下文窗口",
+          edit2.context_window_spin.value() == 0
+          and "1M" in edit2.context_window_hint.text(),
+          edit2.context_window_hint.text())
+    edit2.context_window_spin.setValue(256000)
+    saved_profile = edit2.get_profile()
+    check("编辑配置保存自定义上下文窗口",
+          saved_profile.get("context_window") == 256000,
+          str(saved_profile))
+    edit2.close()
+
     base_cfg = _default_config(system_prompt_extra="旧提示")
     base_cfg["custom_keep"] = "保留"
     saved_cfg = []
@@ -259,12 +310,15 @@ def test_toolbar_and_settings(app):
                       side_effect=lambda cfg: saved_cfg.append(copy.deepcopy(cfg)),
                       create=True):
         dlg = W.AgentSettingsDialog(config=base_cfg)
+        check("设置界面不再提供工具轮数上限",
+              not hasattr(dlg, "max_iterations_spin"))
         dlg.prompt_edit.setPlainText("请简洁回答")
         dlg.temperature_spin.setValue(0.7)
-        dlg.max_iterations_spin.setValue(12)
         dlg.memory_cb.setChecked(False)
         dlg.skills_cb.setChecked(True)
-        dlg.auto_approve_cb.setChecked(True)
+        dlg.thinking_cb.setChecked(True)
+        dlg.thinking_level_combo.setCurrentIndex(dlg.thinking_level_combo.findData("high"))
+        dlg.permission_combo.setCurrentIndex(dlg.permission_combo.findData("auto"))
         dlg._save()
     check("设置保存调用 save_agent_config", len(saved_cfg) == 1)
     if saved_cfg:
@@ -272,10 +326,13 @@ def test_toolbar_and_settings(app):
         check("设置字段全部写回",
               cfg.get("system_prompt_extra") == "请简洁回答"
               and abs(float(cfg.get("temperature")) - 0.7) < 1e-6
-              and cfg.get("max_iterations") == 12
               and cfg.get("memory_enabled") is False
               and cfg.get("skills_enabled") is True
-              and cfg.get("auto_approve_writes") is True)
+              and cfg.get("permission_mode") == "auto"
+              and cfg.get("auto_approve_writes") is True
+              and cfg.get("thinking_enabled") is True
+              and cfg.get("thinking_level") == "high")
+        check("不再写入 max_iterations", "max_iterations" not in cfg, str(cfg))
         check("未知配置键保留", cfg.get("custom_keep") == "保留")
 
 
@@ -424,7 +481,7 @@ def test_fake_session_flow(app):
 
         # 第四轮：确认失败后仍带旧 history；并检查 auto_approve 时 confirm_write=None
         scripts.append(simple_script("最终回复"))
-        auto_cfg = _default_config(auto_approve_writes=True)
+        auto_cfg = _default_config(permission_mode="auto", auto_approve_writes=True)
         with patch.object(AC, "load_agent_config", return_value=auto_cfg, create=True):
             w.input_edit.setPlainText("再来一次")
             w.send_btn.click()
@@ -712,7 +769,7 @@ def test_agent_session_integration(app):
             context_provider=lambda: {"protocol": "南网协议"},
         )
 
-    cfg = _default_config(auto_approve_writes=False, max_iterations=4)
+    cfg = _default_config(auto_approve_writes=False)
     with _runtime_patch(config=cfg), \
             patch.object(QMessageBox, "question", side_effect=fake_question):
         w = W.AgentChatWidget(session_factory=factory)
@@ -749,6 +806,499 @@ def test_agent_session_integration(app):
           str([m.get("role") for m in history]))
 
 
+def test_preferences_and_context(app):
+    print("== [9] 上下文栏 / 思考等级 / 权限模式 ==")
+    cfg_state = _default_config()
+    saved_cfgs = []
+
+    def fake_load():
+        return copy.deepcopy(cfg_state)
+
+    def fake_save(cfg):
+        cfg_state.clear()
+        cfg_state.update(copy.deepcopy(cfg))
+        saved_cfgs.append(copy.deepcopy(cfg))
+
+    with patch.object(AC, "get_active_profile", return_value=PROFILE, create=True), \
+            patch.object(AC, "load_agent_config", side_effect=fake_load, create=True), \
+            patch.object(AC, "save_agent_config", side_effect=fake_save, create=True), \
+            patch.object(AC, "list_model_profiles", return_value=[dict(PROFILE)], create=True):
+        w = W.AgentChatWidget(
+            get_context=lambda: {"protocol": "南网协议", "frame_hex": "68 0E 00 16"}
+        )
+        app.processEvents()
+        check("上下文栏显示估算用量",
+              w.context_usage_label.text().startswith("上下文 ")
+              and "/" in w.context_usage_label.text(),
+              w.context_usage_label.text())
+        check("上下文摘要显示当前协议",
+              "南网协议" in w.context_chip.text(), w.context_chip.text())
+        w.resize(1000, 700)
+        w.show()
+        app.processEvents()
+        check("上下文/思考/权限控件位于输入框容器内",
+              all(obj.parentWidget() is w.composer_frame for obj in (
+                  w.context_usage_label, w.context_chip, w.thinking_btn,
+                  w.permission_combo, w.attach_btn,
+              )))
+        check("输入框全宽且图标在下方不占用左侧",
+              w.input_edit.geometry().x() <= 12
+              and w.attach_btn.geometry().y() > w.input_edit.geometry().bottom()
+              and w.input_edit.cursorRect().x() <= 6)
+        check("状态显示位于输入框下方",
+              w.status_label.mapTo(w, QPoint(0, 0)).y()
+              > w.composer_frame.geometry().bottom(),
+              str(w.status_label.mapTo(w, QPoint(0, 0)).y()))
+        check("模型选择与管理位于输入框工具条",
+              w.model_combo.parentWidget() is w.composer_frame
+              and w.manage_models_btn.parentWidget() is w.composer_frame)
+        w.hide()
+        check("思考默认关闭", not w.thinking_btn.isChecked()
+              and not w.thinking_level_combo.isEnabled())
+        check("权限默认询问写操作", w.permission_combo.currentData() == "ask")
+        check("输入区/思考/发送/停止使用图标",
+              all(not btn.icon().isNull() for btn in (
+                  w.attach_btn, w.thinking_btn, w.send_btn, w.stop_btn, w.log_btn
+              )))
+        check("权限下拉与头部按钮带图标",
+              not w.permission_combo.itemIcon(0).isNull()
+              and all(not btn.icon().isNull() for btn in (
+                  w.manage_models_btn, w.settings_btn, w.new_btn, w.context_btn
+              )))
+        check("微信风格用户气泡配色",
+              W._agent_palette(False)["user_bg"] == "#95ec69"
+              and W._agent_palette(True)["user_bg"] == "#2f9e62")
+
+        w.thinking_btn.setChecked(True)
+        app.processEvents()
+        check("开启思考写回配置并启用等级",
+              cfg_state.get("thinking_enabled") is True
+              and w.thinking_level_combo.isEnabled())
+        w.thinking_level_combo.setCurrentIndex(w.thinking_level_combo.findData("high"))
+        app.processEvents()
+        check("思考等级 high 写回配置", cfg_state.get("thinking_level") == "high")
+
+        w.permission_combo.setCurrentIndex(w.permission_combo.findData("readonly"))
+        app.processEvents()
+        check("只读模式写回配置", cfg_state.get("permission_mode") == "readonly"
+              and cfg_state.get("auto_approve_writes") is False)
+        w.permission_combo.setCurrentIndex(w.permission_combo.findData("auto"))
+        app.processEvents()
+        check("自动允许写回旧兼容键",
+              cfg_state.get("permission_mode") == "auto"
+              and cfg_state.get("auto_approve_writes") is True)
+
+        snap = w._context_snapshot()
+        check("上下文快照含模型/窗口/工具数",
+              snap.get("model") == "fake-model" and snap.get("context_window", 0) >= 128000
+              and snap.get("tool_count", 0) > 0,
+              str({k: snap.get(k) for k in ("model", "context_window", "tool_count")}))
+        text = w._context_dialog_text()
+        check("上下文详情含系统提示词与界面上下文",
+              "【模型】" in text and "【系统提示词】" in text and "南网协议" in text)
+        dlg = W.AgentContextDialog(text, w._palette, w)
+        check("上下文对话框可显示文本",
+              "fake-model" in dlg.text_view.toPlainText())
+        dlg.close()
+
+        dlg2 = W.AgentSettingsDialog(config=copy.deepcopy(cfg_state))
+        check("设置对话框回显思考与权限",
+              dlg2.thinking_cb.isChecked()
+              and dlg2.thinking_level_combo.currentData() == "high"
+              and dlg2.permission_combo.currentData() == "auto")
+        dlg2.close()
+        check("偏好保存次数", len(saved_cfgs) >= 3, str(len(saved_cfgs)))
+        w.shutdown()
+
+
+def test_slash_commands_attachments(app):
+    print("== [10] 斜杠命令 / 附件 / 直接工具调用 ==")
+    cfg_state = _default_config()
+    runs = []
+
+    def fake_load():
+        return copy.deepcopy(cfg_state)
+
+    def fake_save(cfg):
+        cfg_state.clear()
+        cfg_state.update(copy.deepcopy(cfg))
+
+    class RecordingSession:
+        def __init__(self, profile, config, on_event, confirm_write):
+            self.profile = profile
+            self.config = config
+            self.on_event = on_event
+            self.confirm_write = confirm_write
+
+        def run(self, user_message, history=None, stop_event=None):
+            runs.append({
+                "message": user_message,
+                "history": copy.deepcopy(history or []),
+                "config": copy.deepcopy(self.config),
+                "confirm_write": self.confirm_write,
+            })
+            return {
+                "ok": True,
+                "content": "收到",
+                "messages": list(history or []) + [
+                    {"role": "user", "content": user_message},
+                    {"role": "assistant", "content": "收到"},
+                ],
+                "error": None,
+                "tool_calls": [],
+            }
+
+    def factory(profile, config, on_event, confirm_write):
+        return RecordingSession(profile, config, on_event, confirm_write)
+
+    attach_path = Path(SANDBOX_DIR) / "attach_demo.txt"
+    attach_path.write_text("报文内容：68 0E 00 16\n请解析这条报文", encoding="utf-8")
+    attach_path2 = Path(SANDBOX_DIR) / "attach_demo2.log"
+    attach_path2.write_text("第二条日志内容", encoding="utf-8")
+    bin_path = Path(SANDBOX_DIR) / "binary.bin"
+    bin_path.write_bytes(b"\x00\x01\x02binary")
+
+    with patch.object(AC, "get_active_profile", return_value=PROFILE, create=True), \
+            patch.object(AC, "load_agent_config", side_effect=fake_load, create=True), \
+            patch.object(AC, "save_agent_config", side_effect=fake_save, create=True), \
+            patch.object(AC, "list_model_profiles", return_value=[dict(PROFILE)], create=True):
+        w = W.AgentChatWidget(session_factory=factory)
+        app.processEvents()
+
+        # 斜杠候选弹层
+        w.input_edit.setPlainText("/")
+        app.processEvents()
+        check("输入 / 弹出全部候选",
+              not w.slash_popup.isHidden()
+              and w.slash_popup.list_widget.count() == len(W._SLASH_COMMANDS),
+              str(w.slash_popup.list_widget.count()))
+        w.input_edit.setPlainText("/fi")
+        app.processEvents()
+        check("候选按前缀过滤", not w.slash_popup.isHidden()
+              and w.slash_popup.current_command() == "/file",
+              str(w.slash_popup.current_command()))
+        w._insert_slash_command("/file")
+        check("带参命令插入占位并收起弹层",
+              w.input_edit.toPlainText() == "/file " and not w.slash_popup.isVisible())
+
+        # /help（完整命令直接按 Enter 执行）
+        w.input_edit.setPlainText("/help")
+        app.processEvents()
+        check("完整命令候选可见", not w.slash_popup.isHidden()
+              and w.slash_popup.current_command() == "/help")
+        QTest.keyClick(w.input_edit, Qt.Key.Key_Return)
+        app.processEvents()
+        plain = w.chat_browser.toPlainText()
+        check("/help 输出命令表", "斜杠命令" in plain and "/tool" in plain and len(runs) == 0)
+        check("完整命令 Enter 后候选收起", w.slash_popup.isHidden())
+        check("/help 清空输入框", w.input_edit.toPlainText() == "")
+
+        # /think /permission
+        w.input_edit.setPlainText("/think high")
+        w.send_btn.click()
+        app.processEvents()
+        check("/think high 生效", w._thinking_enabled and w._thinking_level == "high"
+              and cfg_state.get("thinking_enabled") is True
+              and cfg_state.get("thinking_level") == "high")
+        w.input_edit.setPlainText("/permission readonly")
+        w.send_btn.click()
+        app.processEvents()
+        check("/permission readonly 生效", w._permission_mode == "readonly"
+              and cfg_state.get("permission_mode") == "readonly")
+        w.input_edit.setPlainText("/permission auto")
+        w.send_btn.click()
+        app.processEvents()
+        check("/permission auto 生效", w._permission_mode == "auto")
+
+        # /model（不真正写 profiles）
+        picked = []
+        with patch.object(w, "_set_active_model_name",
+                          side_effect=lambda name: picked.append(name) or True):
+            w.input_edit.setPlainText("/model 测试模型")
+            w.send_btn.click()
+            app.processEvents()
+        check("/model 切换模型", picked == ["测试模型"])
+
+        # /file + 发送附件
+        w.input_edit.setPlainText(f'/file "{attach_path}"')
+        w.send_btn.click()
+        app.processEvents()
+        check("/file 加载附件",
+              len(w._attachments) == 1 and w._attachments[0]["name"] == "attach_demo.txt"
+              and not w.attachments_frame.isHidden(),
+              str(w._attachments))
+        check("附件卡片显示文件名",
+              any("attach_demo.txt" in b.text() for b in
+                  [w.attachment_layout.itemAt(i).widget() for i in range(w.attachment_layout.count())
+                   if w.attachment_layout.itemAt(i).widget() is not None]))
+
+        w.input_edit.setPlainText("请总结附件")
+        w.send_btn.click()
+        ok = _wait_until(app, lambda: not w.is_running, timeout=5.0)
+        check("附件消息发送完成", ok and len(runs) == 1, str(len(runs)))
+        check("附件内容注入模型消息",
+              runs and "请总结附件" in runs[-1]["message"]
+              and "报文内容：68 0E 00 16" in runs[-1]["message"],
+              runs[-1]["message"][:120] if runs else "")
+        check("发送后附件清空并隐藏",
+              w._attachments == [] and w.attachments_frame.isHidden())
+        user_entries = [e for e in w._entries if e.get("kind") == "user"]
+        check("用户气泡记录附件名",
+              user_entries and user_entries[-1].get("attachments") == ["attach_demo.txt"],
+              str(user_entries[-1] if user_entries else None))
+        plain_rendered = w.chat_browser.toPlainText()
+        qss = w.styleSheet().lower()
+        user_bubble = w.findChild(QFrame, "agentUserBubble")
+        assistant_bubble = w.findChild(QFrame, "agentAssistantBubble")
+        check("消息使用真实可圆角的气泡控件",
+              user_bubble is not None and assistant_bubble is not None
+              and "qframe#agentuserbubble" in qss
+              and "border-radius: 14px" in qss
+              and "#95ec69" in qss
+              and "请总结附件" in plain_rendered,
+              str((user_bubble is not None, assistant_bubble is not None)))
+        user_avatar = w._avatar_pixmap("user")
+        ai_avatar = w._avatar_pixmap("assistant")
+        user_img = user_avatar.toImage()
+        user_avatar_label = w.findChild(QLabel, "agentUserAvatar")
+        assistant_avatar_label = w.findChild(QLabel, "agentAssistantAvatar")
+        check("我和 AI 头像为圆形图标并带文字",
+              not user_avatar.isNull() and not ai_avatar.isNull()
+              and user_img.pixelColor(0, 0).alpha() == 0
+              and user_img.pixelColor(22, 22).alpha() > 0
+              and user_avatar_label is not None
+              and assistant_avatar_label is not None
+              and not user_avatar_label.pixmap().isNull()
+              and not assistant_avatar_label.pixmap().isNull())
+
+        # 拖放文件 + 二进制拒绝
+        w._on_files_dropped([str(attach_path2)])
+        app.processEvents()
+        check("拖入文本文件成为附件",
+              len(w._attachments) == 1 and w._attachments[0]["name"] == "attach_demo2.log")
+        err = w._add_attachment(str(bin_path))
+        check("二进制文件被拒绝", bool(err) and len(w._attachments) == 1, str(err))
+        w._remove_attachment(0)
+        app.processEvents()
+        check("移除附件后隐藏附件栏", w._attachments == [] and w.attachments_frame.isHidden())
+
+        # /skill
+        w.input_edit.setPlainText("/skill list")
+        w.send_btn.click()
+        app.processEvents()
+        check("/skill list 列出技能", "nanwang-protocol" in w.chat_browser.toPlainText())
+        w.input_edit.setPlainText("/skill nanwang-protocol")
+        w.send_btn.click()
+        app.processEvents()
+        check("/skill 指定待发送技能",
+              w._pending_skill is not None and not w.skill_chip.isHidden()
+              and "nanwang-protocol" in w.skill_chip.text())
+        w.input_edit.setPlainText("请继续")
+        w.send_btn.click()
+        ok = _wait_until(app, lambda: not w.is_running, timeout=5.0)
+        check("待发送技能随下一条消息注入",
+              ok and len(runs) == 2 and "【使用技能：nanwang-protocol】" in runs[-1]["message"]
+              and w._pending_skill is None and w.skill_chip.isHidden())
+        w.input_edit.setPlainText("/skill nanwang-protocol 请解析")
+        w.send_btn.click()
+        ok = _wait_until(app, lambda: not w.is_running, timeout=5.0)
+        check("/skill 带问题立即发送",
+              ok and len(runs) == 3 and "【使用技能：nanwang-protocol】" in runs[-1]["message"]
+              and "请解析" in runs[-1]["message"])
+
+        # /tool list + 直接调用只读工具
+        w.input_edit.setPlainText("/tool list")
+        w.send_btn.click()
+        app.processEvents()
+        check("/tool list 列出工具",
+              "可用工具" in w.chat_browser.toPlainText()
+              and "list_protocols" in w.chat_browser.toPlainText())
+        w.input_edit.setPlainText("/tool list_protocols {}")
+        w.send_btn.click()
+        ok = _wait_until(
+            app,
+            lambda: not w.is_running and any(
+                e.get("kind") == "tool" and e.get("status") in ("ok", "failed")
+                for e in w._entries
+            ),
+            timeout=8.0,
+        )
+        tool_entries = [e for e in w._entries if e.get("kind") == "tool"]
+        check("/tool 直接调用可读工具", ok and tool_entries
+              and tool_entries[-1].get("name") == "list_protocols"
+              and tool_entries[-1].get("status") == "ok",
+              str(tool_entries[-1] if tool_entries else None))
+        check("工具卡片显示成功",
+              "成功" in w.chat_browser.toPlainText() or "list_protocols" in w.chat_browser.toPlainText())
+
+        # 只读模式拦截写工具
+        w.input_edit.setPlainText("/permission readonly")
+        w.send_btn.click()
+        app.processEvents()
+        before_tools = len([e for e in w._entries if e.get("kind") == "tool"])
+        w.input_edit.setPlainText('/tool save_test_case {"name":"x","steps":[]}')
+        w.send_btn.click()
+        app.processEvents()
+        after_tools = len([e for e in w._entries if e.get("kind") == "tool"])
+        check("只读模式拦截直接写工具",
+              after_tools == before_tools
+              and any(e.get("kind") == "info" and "只读模式禁止写操作" in e.get("text", "")
+                      for e in w._entries))
+        w.input_edit.setPlainText("/permission ask")
+        w.send_btn.click()
+        app.processEvents()
+
+        # /context 打开详情（mock exec 以免模态阻塞）
+        opened = []
+        with patch.object(W.AgentContextDialog, "exec",
+                          lambda self: opened.append(self.text_view.toPlainText()) or 0):
+            w.input_edit.setPlainText("/context")
+            w.send_btn.click()
+            app.processEvents()
+        check("/context 打开上下文详情", opened and "【模型】" in opened[0])
+
+        # 未知命令 + /new
+        w.input_edit.setPlainText("/no-such-cmd")
+        w.send_btn.click()
+        app.processEvents()
+        check("未知命令给提示", any(e.get("kind") == "info" and "未知命令" in e.get("text", "")
+                                   for e in w._entries))
+        w.input_edit.setPlainText("/new")
+        w.send_btn.click()
+        app.processEvents()
+        check("/new 清空对话", w._entries == [] and w.history == []
+              and "有什么可以帮你" in w.chat_browser.toPlainText())
+
+        log_path = Path(SANDBOX_DIR) / "agent_chat_log.jsonl"
+        records = []
+        if log_path.is_file():
+            records = [
+                json.loads(line)
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        kinds = {r.get("kind") for r in records}
+        check("交互日志持久化为 JSONL",
+              log_path.is_file()
+              and {"command", "user", "assistant", "tool_call", "tool_result", "info"} <= kinds
+              and all(r.get("ts") for r in records),
+              str(kinds))
+        check("日志记录用户附件与助手回复",
+              any(r.get("kind") == "user" and r.get("text") == "请总结附件"
+                  and r.get("attachments") == ["attach_demo.txt"] for r in records)
+              and any(r.get("kind") == "assistant" and r.get("text") == "收到"
+                      for r in records))
+        w.shutdown()
+
+
+def test_streaming_scroll_and_tool_collapse(app):
+    print("== [11] 流式平滑渲染 / 顺滑滚动 / 工具折叠 ==")
+    with _runtime_patch():
+        w = W.AgentChatWidget()
+        app.processEvents()
+        w._entries.append({"kind": "user", "text": "请解析测试", "run": 1})
+        w._render_conversation()
+        check("流式开始前用户消息可见",
+              "请解析测试" in w.chat_browser.toPlainText())
+
+        # 连续 delta 只安排一次定时渲染，不立刻清屏
+        for ch in "ABCDEF":
+            w._on_worker_event({"type": "assistant_delta", "text": ch})
+        check("连续 delta 合并到流式定时渲染",
+              w._stream_timer.isActive()
+              and w._entries[-1].get("streaming") is True
+              and w._entries[-1].get("text") == "ABCDEF")
+        check("流式期间界面不清空",
+              "请解析测试" in w.chat_browser.toPlainText())
+        w._flush_stream_render()
+        check("流式刷新显示递增内容",
+              "ABCDEF" in w.chat_browser.toPlainText()
+              and "请解析测试" in w.chat_browser.toPlainText())
+        bubble_views = w.findChildren(W._BubbleTextView)
+        check("气泡文本留足底边余量且跟随主题文字色",
+              bool(bubble_views)
+              and all(
+                  v.viewport().height() >= int(v.document().size().height()) + 8
+                  and v.palette().color(QPalette.ColorRole.Text).name()
+                  == w._palette["text"]
+                  for v in bubble_views
+              ),
+              str([(v.height(), v.document().size().height(),
+                    v.palette().color(QPalette.ColorRole.Text).name())
+                   for v in bubble_views]))
+        w._cancel_stream_render()
+
+        # 工具卡片默认折叠，点击锚点可展开/收起
+        w._on_worker_event({
+            "type": "tool_call", "id": "t1", "name": "parse_frame",
+            "arguments": {"protocol": 0, "frame_hex": "68 0E"},
+        })
+        w._on_worker_event({
+            "type": "tool_result", "id": "t1", "name": "parse_frame",
+            "ok": True, "summary": "解析成功，字段 3 个",
+        })
+        tool_idx = next(
+            i for i, e in enumerate(w._entries) if e.get("kind") == "tool"
+        )
+        collapsed_plain = w.chat_browser.toPlainText()
+        tool_qss = w.styleSheet().lower()
+        check("工具卡片为圆角卡片",
+              w.findChild(QFrame, "agentToolCard") is not None
+              and "qframe#agenttoolcard" in tool_qss
+              and "border-radius: 14px" in tool_qss)
+        check("工具卡片默认折叠",
+              w._entries[tool_idx].get("collapsed") is True
+              and "parse_frame" in collapsed_plain
+              and "成功" in collapsed_plain
+              and "▸" in collapsed_plain
+              and '"protocol":0' not in collapsed_plain)
+        w._on_anchor_clicked(QUrl(f"tooltoggle:{tool_idx}"))
+        app.processEvents()
+        expanded_plain = w.chat_browser.toPlainText()
+        check("点击工具卡片展开参数与详情",
+              w._entries[tool_idx].get("collapsed") is False
+              and "▾" in expanded_plain
+              and "protocol" in expanded_plain
+              and "68 0E" in expanded_plain
+              and "字段 3 个" in expanded_plain)
+        w._on_anchor_clicked(QUrl(f"tooltoggle:{tool_idx}"))
+        app.processEvents()
+        check("再次点击工具卡片收起",
+              w._entries[tool_idx].get("collapsed") is True
+              and "▸" in w.chat_browser.toPlainText())
+
+        # 长对话自动滚动：平滑跟随底部
+        w._entries = [
+            {"kind": "assistant", "text": f"段落 {i} " + ("内容 " * 30), "run": 1}
+            for i in range(36)
+        ]
+        w.resize(900, 360)
+        w.show()
+        app.processEvents()
+        w._auto_scroll_enabled = True
+        w._render_conversation()
+        app.processEvents()
+        bar = w.chat_browser.verticalScrollBar()
+        check("长内容产生滚动条", bar is not None and bar.maximum() > 100,
+              str(bar.maximum() if bar else None))
+        reached = _wait_until(
+            app, lambda: bar.value() >= bar.maximum(), timeout=2.0
+        )
+        check("自动滚动平滑到达底部", reached,
+              f"{bar.value()}/{bar.maximum()}")
+        if bar is not None:
+            bar.setValue(0)
+            app.processEvents()
+        w._auto_scroll_enabled = False
+        w._entries.append({"kind": "assistant", "text": "追加内容", "run": 1})
+        w._render_conversation()
+        app.processEvents()
+        check("用户上滚后不强行拉回底部", bar is not None and bar.value() <= 5,
+              str(bar.value() if bar else None))
+        w.hide()
+        w.shutdown()
+
+
 def main():
     print("=" * 64)
     print("AI 助手桌面面板回归（offscreen）")
@@ -764,6 +1314,9 @@ def main():
     test_stop_and_shutdown(app)
     test_default_factory_context(app)
     test_agent_session_integration(app)
+    test_preferences_and_context(app)
+    test_slash_commands_attachments(app)
+    test_streaming_scroll_and_tool_collapse(app)
 
     print()
     print("=" * 64)

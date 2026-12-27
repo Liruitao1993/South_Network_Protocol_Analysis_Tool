@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import copy
 import html
 import json
 import os
@@ -28,6 +29,9 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import protocol_registry
+import protocol_docs_index
+import protocol_overlay
+import protocol_plugin
 from parser_registry import get_parser_class
 
 # 延迟导入较重的纯逻辑模块（batch_core / 各生成器）
@@ -262,6 +266,13 @@ def detect_protocol(text: Any, default_protocol: int = 0) -> Dict[str, Any]:
         default_idx = 0
     idx, reason = detect_frame_protocol(data, default_index=default_idx)
     if idx is None:
+        try:
+            o_idx, o_reason = protocol_overlay.detect_from_overlays(data)
+        except Exception:
+            o_idx, o_reason = None, ""
+        if o_idx is not None:
+            idx, reason = o_idx, o_reason
+    if idx is None:
         h_idx, h_reason = _heuristic_detect(data)
         if h_idx is not None:
             idx, reason = h_idx, h_reason
@@ -331,14 +342,41 @@ def _rows_to_dicts(rows: Sequence[Any], max_rows: int = 0) -> Tuple[List[Dict[st
     return out, limit < total, total
 
 
+_EVO_CFG_CACHE: Dict[str, Any] = {"path": None, "mtime": None, "value": {}}
+
+
+def _evolution_config() -> Dict[str, Any]:
+    """读取 agent_config.json 的 evolution 段（按文件 mtime 缓存）。"""
+    try:
+        import app_paths
+        p = Path(app_paths.data_path("agent_config.json"))
+        mtime = p.stat().st_mtime if p.exists() else 0.0
+        key_path = str(p)
+        if _EVO_CFG_CACHE.get("path") == key_path and _EVO_CFG_CACHE.get("mtime") == mtime:
+            val = _EVO_CFG_CACHE.get("value")
+            return dict(val) if isinstance(val, dict) else {}
+        from agent_core.config import load_agent_config
+        cfg = load_agent_config()
+        evo = cfg.get("evolution") if isinstance(cfg, dict) else {}
+        evo = evo if isinstance(evo, dict) else {}
+        _EVO_CFG_CACHE.update(path=key_path, mtime=mtime, value=dict(evo))
+        return dict(evo)
+    except Exception:
+        return {}
+
+
 def _parse_bytes(
     index: int,
     data: bytes,
     parse_level: Optional[str] = None,
     frame_type: Any = None,
     channel: Optional[str] = None,
+    use_evolution: bool = True,
 ) -> Dict[str, Any]:
-    """核心解析：返回 {status, rows(tuple), summary, frame_type, ed_unwrapped}。"""
+    """核心解析：返回 {status, rows(tuple), summary, frame_type, ed_unwrapped, overlays, plugins}。
+
+    ``use_evolution=False`` 只跑核心解析器（供 overlay/plugin 验证时取基线）。
+    """
     import batch_core
 
     # 协议 9/10/11：ED..EE 监控包装帧先解包，再解析业务帧
@@ -370,9 +408,45 @@ def _parse_bytes(
                 body = b""
 
     rows: list = []
+    overlay_infos: List[Dict[str, Any]] = []
+    plugin_infos: List[Dict[str, Any]] = []
+    apply_evolution = bool(use_evolution and _evolution_config().get("enabled", True))
     if body:
-        parser = _build_parser(index, parse_level, frame_type, channel)
-        rows = list(parser.parse_to_table(body) or [])
+        frame_hex = _hex_spaced(body)
+        replace_rows = None
+        if apply_evolution:
+            try:
+                replace_rows, plugin_infos = protocol_plugin.run_replace_plugins(
+                    index, body, frame_hex, parse_level=parse_level
+                )
+            except Exception as exc:  # noqa: BLE001
+                plugin_infos = [{
+                    "mode": "replace", "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }]
+                replace_rows = None
+        if replace_rows is not None:
+            rows = [protocol_overlay.row_tuple(r) for r in replace_rows]
+        else:
+            parser = _build_parser(index, parse_level, frame_type, channel)
+            rows = list(parser.parse_to_table(body) or [])
+            if apply_evolution:
+                try:
+                    rows, overlay_infos = protocol_overlay.apply_overlays(
+                        index, body, rows, parse_level=parse_level
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    overlay_infos = [{"error": f"{type(exc).__name__}: {exc}"}]
+                try:
+                    rows, post_infos = protocol_plugin.run_post_plugins(
+                        index, body, frame_hex, rows, parse_level=parse_level
+                    )
+                    plugin_infos = list(plugin_infos) + list(post_infos)
+                except Exception as exc:  # noqa: BLE001
+                    plugin_infos = list(plugin_infos) + [{
+                        "mode": "post", "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }]
         if ed_rows:
             shifted = []
             for row in rows:
@@ -414,6 +488,8 @@ def _parse_bytes(
         "summary": summary,
         "frame_type": type_name,
         "ed_wrapper": ed_info,
+        "overlays": overlay_infos,
+        "plugins": plugin_infos,
     }
 
 
@@ -480,6 +556,15 @@ def parse_frame(
         out["detected"] = detected
     if parsed.get("ed_wrapper"):
         out["ed_wrapper"] = parsed["ed_wrapper"]
+    if parsed.get("overlays"):
+        out["overlays"] = parsed["overlays"]
+    if parsed.get("plugins"):
+        out["plugins"] = parsed["plugins"]
+    if parsed.get("status") != "成功":
+        out["diagnose_hint"] = (
+            "解析失败：调用 diagnose_frame 查看未解析字节/校验失败项/相关文档，"
+            "再决定 propose_overlay 或 propose_parser_plugin（验证通过后 promote）"
+        )
     if include_rows:
         rows, truncated, total = _rows_to_dicts(parsed["rows"], max_rows)
         out["row_count"] = total
@@ -687,6 +772,10 @@ def parse_stream(
             entry["ed_type"] = ed_type
         if parsed.get("ed_wrapper"):
             entry["ed_wrapper"] = parsed["ed_wrapper"]
+        if parsed.get("overlays"):
+            entry["overlays"] = parsed["overlays"]
+        if parsed.get("plugins"):
+            entry["plugins"] = parsed["plugins"]
         if include_rows:
             rows, truncated, total = _rows_to_dicts(parsed["rows"], max_rows)
             entry["rows"] = rows
@@ -1848,8 +1937,60 @@ def _dlt645_lookup():
     return DLT645DILookup()
 
 
+def _overlay_dict_item(idx: int, item: Dict[str, Any]) -> Dict[str, Any]:
+    code = str(item.get("code") or "").strip()
+    name = str(item.get("name") or "")
+    desc = str(item.get("desc") or "")
+    base = {
+        "name": name,
+        "description": desc,
+        "source": item.get("source") or "",
+        "overlay_id": item.get("overlay_id") or "",
+    }
+    if idx == 6:
+        base.update({
+            "di": code, "unit": str(item.get("unit") or ""), "data_type": "",
+            "desc": desc, "is_custom": True, "kind": "DLT645 DI（overlay）",
+        })
+    elif idx == 8:
+        oi = code.upper() if code.upper().startswith("0X") else f"0x{code}"
+        base.update({"oi": oi, "kind": "698 OI（overlay）"})
+    elif idx == 0:
+        base.update({
+            "di": code, "direction": "", "field_count": 0,
+            "kind": "南网 DI（overlay）",
+        })
+    elif idx == 7:
+        base["kind"] = "国网 AFN·Fn（overlay）"
+        parts = re.split(r"[:：]", code)
+        if len(parts) == 2:
+            try:
+                afn = int(parts[0], 0)
+                fn = int(parts[1], 0)
+                base.update({"id": f"{afn}:{fn}", "afn": afn, "fn": fn, "code": code})
+            except ValueError:
+                base["code"] = code
+        else:
+            base["code"] = code
+    elif idx == 14:
+        base.update({"di": code, "appx": "", "kind": "南网上行 DI（overlay）"})
+    else:
+        base.update({"code": code, "kind": "overlay"})
+    return base
+
+
+def _dict_dedupe_key(item: Dict[str, Any]) -> str:
+    for key in ("oi", "di", "id", "code"):
+        if item.get(key) not in (None, ""):
+            return f"{key}:{str(item.get(key)).strip().lower()}"
+    return f"name:{str(item.get('name') or '').strip().lower()}"
+
+
 def lookup_dictionary(protocol: Any, keyword: str, limit: int = 50) -> Dict[str, Any]:
-    """按协议查询字典（645 DI / 698 OI / 南网 DI / 国网 AFN·Fn / 南网上行 DI）。"""
+    """按协议查询字典（645 DI / 698 OI / 南网 DI / 国网 AFN·Fn / 南网上行 DI）。
+
+    同时合并 active overlay 中的 dictionary 条目（``kind`` 带「overlay」字样）。
+    """
     try:
         idx = resolve_protocol(protocol)
     except ValueError as exc:
@@ -1857,6 +1998,7 @@ def lookup_dictionary(protocol: Any, keyword: str, limit: int = 50) -> Dict[str,
     kw = str(keyword or "").strip()
     limit_n = max(1, int(limit or 50))
     items: List[Dict[str, Any]] = []
+    supported = True
 
     if idx == 6:
         lookup = _dlt645_lookup()
@@ -1921,6 +2063,28 @@ def lookup_dictionary(protocol: Any, keyword: str, limit: int = 50) -> Dict[str,
             })
         total = len(items)
     else:
+        supported = False
+        total = 0
+
+    # active overlay 字典合并（同 code 去重；核心字典优先保留）
+    overlay_total = 0
+    try:
+        overlay_raw = protocol_overlay.apply_dictionary_overlay(idx, kw, limit=limit_n)
+    except Exception:
+        overlay_raw = []
+    seen = {_dict_dedupe_key(it) for it in items}
+    for raw in overlay_raw:
+        overlay_total += 1
+        item = _overlay_dict_item(idx, raw)
+        key = _dict_dedupe_key(item)
+        if key in seen:
+            continue
+        if len(items) < limit_n:
+            seen.add(key)
+            items.append(item)
+    total += overlay_total
+
+    if not items and not supported:
         return {
             "ok": False,
             "error": f"协议[{idx}] 暂无字典查询（可用：0/6/7/8/14；或其 list_frame_commands 查命令）",
@@ -1934,8 +2098,770 @@ def lookup_dictionary(protocol: Any, keyword: str, limit: int = 50) -> Dict[str,
         "keyword": kw,
         "count": total,
         "items": items,
+        "overlay_count": overlay_total,
         "truncated": total > len(items),
     }
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 协议自进化：诊断 / 文档检索 / overlay / 本地解析脚本插件
+# ══════════════════════════════════════════════════════════════════════
+
+def _coerce_json_arg(value: Any, name: str) -> Any:
+    """MCP 客户端可能把数组/对象作为 JSON 字符串传入；统一解析。"""
+    if value is None:
+        return None
+    if isinstance(value, (dict, list, bool, int, float)):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return json.loads(text)
+        except ValueError as exc:
+            raise ValueError(f"{name} 不是合法 JSON：{exc}") from exc
+    return value
+
+
+def _optional_protocol(value: Any) -> Optional[int]:
+    if value in (None, "", "auto", "自动", "检测"):
+        return None
+    return resolve_protocol(value)
+
+
+def _rows_status(rows_dicts: Sequence[Dict[str, Any]]) -> str:
+    if not rows_dicts:
+        return "失败"
+    if any(str(r.get("字段") or "").startswith("❌") for r in rows_dicts):
+        return "失败"
+    return "成功"
+
+
+def _match_expect_rows(actual_rows: Sequence[Dict[str, Any]],
+                       expect_rows: Any) -> List[str]:
+    errors: List[str] = []
+    if not expect_rows:
+        return errors
+    if not isinstance(expect_rows, list):
+        return ["expect_rows 必须是数组"]
+    for i, exp in enumerate(expect_rows):
+        if not isinstance(exp, dict):
+            errors.append(f"expect_rows[{i}] 必须是对象")
+            continue
+        field = str(exp.get("字段", exp.get("field", "")) or "").strip()
+        if not field:
+            errors.append(f"expect_rows[{i}] 缺少「字段」")
+            continue
+        candidates = [r for r in actual_rows if str(r.get("字段") or "").strip() == field]
+        if not candidates:
+            errors.append(f"expect_rows[{i}] 未找到字段「{field}」")
+            continue
+        matched = False
+        for row in candidates:
+            ok = True
+            for key, alt in (("解析值", "value"), ("原始值", "raw"), ("说明", "desc")):
+                if key in exp:
+                    if str(exp[key]) != str(row.get(key, "")):
+                        ok = False
+                        break
+                elif alt in exp:
+                    if str(exp[alt]) != str(row.get(key, "")):
+                        ok = False
+                        break
+            if ok:
+                for key, alt in (("起始偏移", "start"), ("结束偏移", "end")):
+                    val = exp.get(key, exp.get(alt))
+                    if val is not None:
+                        try:
+                            if int(val) != row.get(key):
+                                ok = False
+                                break
+                        except (TypeError, ValueError):
+                            ok = False
+                            break
+            if ok:
+                matched = True
+                break
+        if not matched:
+            errors.append(
+                f"expect_rows[{i}] 字段「{field}」不匹配：期望 {exp}，实际 {candidates[:2]}"
+            )
+    return errors
+
+
+def _corpus_frames(index: int, limit: int = 100) -> List[Tuple[str, bytes, str]]:
+    """读取 test/frames/<parser_key>/*.hex 作为回归语料。"""
+    try:
+        spec = protocol_registry.get_protocol(index)
+        root = Path(__file__).resolve().parent / "test" / "frames" / spec.parser_key
+    except Exception:
+        return []
+    if not root.is_dir():
+        return []
+    out: List[Tuple[str, bytes, str]] = []
+    for path in sorted(root.glob("*.hex")):
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            data, clean = parse_hex_text(text)
+        except Exception:
+            continue
+        out.append((path.name, data, clean))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _uncovered_ranges(data: bytes, rows: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    intervals: List[Tuple[int, int]] = []
+    for row in rows:
+        s, e = row.get("起始偏移"), row.get("结束偏移")
+        if isinstance(s, int) and isinstance(e, int) and 0 <= s <= e < len(data):
+            intervals.append((s, e))
+    intervals.sort()
+    merged: List[Tuple[int, int]] = []
+    for s, e in intervals:
+        if merged and s <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    gaps: List[Tuple[int, int]] = []
+    cur = 0
+    for s, e in merged:
+        if s > cur:
+            gaps.append((cur, s - 1))
+        cur = max(cur, e + 1)
+    if cur < len(data):
+        gaps.append((cur, len(data) - 1))
+    out = []
+    for s, e in gaps:
+        chunk = data[s:e + 1]
+        out.append({
+            "start": s,
+            "end": e,
+            "length": len(chunk),
+            "hex": _hex_spaced(chunk[:64]) + (" …" if len(chunk) > 64 else ""),
+        })
+    return out
+
+
+def diagnose_frame(frame_hex: Any, protocol: Any = None,
+                   parse_level: Optional[str] = None,
+                   include_rows: bool = True,
+                   max_rows: int = 200) -> Dict[str, Any]:
+    """诊断一帧报文：解析结果、校验失败项、未解析字节区间、相关文档与现有 overlay/plugin。
+
+    解析失败或出现未知字段时先调用本工具，再决定是补 overlay、写本地解析脚本，还是
+    核对协议/解析级别。只读，不修改任何配置。
+    """
+    try:
+        data, clean = parse_hex_text(frame_hex)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    detected = None
+    idx = _optional_protocol(protocol)
+    if idx is None:
+        det = detect_protocol(clean)
+        if det.get("protocol") is None:
+            return {
+                "ok": False,
+                "error": f"无法自动识别协议：{det.get('reason')}；请显式指定 protocol",
+                "frame_hex": clean,
+                "byte_length": len(data),
+                "suggestions": [
+                    "先调用 list_protocols 查看协议索引，或显式传 protocol 重试",
+                    "若确属新协议，需要先补 protocol_registry/解析器代码（当前 0~15）",
+                ],
+            }
+        idx = int(det["protocol"])
+        detected = {"protocol": idx, "reason": det.get("reason", "")}
+    try:
+        parsed = _parse_bytes(idx, data, parse_level, None, None)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "error": f"解析异常：{type(exc).__name__}: {exc}",
+            "protocol": idx,
+            "frame_hex": clean,
+        }
+    validation = validate_frame(clean, idx)
+    rows_all, _, _ = _rows_to_dicts(parsed["rows"], 0)
+    status = parsed["status"]
+    uncovered = _uncovered_ranges(data, rows_all)
+    failed_checks = [
+        c for c in (validation.get("checks") or [])
+        if str(c.get("状态") or "").lower() in ("fail", "失败")
+    ]
+    warn_checks = [
+        c for c in (validation.get("checks") or [])
+        if str(c.get("状态") or "").lower() in ("warn", "警告")
+    ]
+    meta = _proto_meta(idx)
+    proto_name = meta["name"]
+    doc_query = f"{proto_name} 帧格式 字段"
+    doc_hits: List[Dict[str, Any]] = []
+    if status != "成功" or uncovered or failed_checks:
+        try:
+            doc_hits = protocol_docs_index.search_protocol_docs(
+                doc_query, protocol=idx, limit=3
+            ).get("hits", [])
+        except Exception:
+            doc_hits = []
+    try:
+        overlays = protocol_overlay.list_overlays(protocol=idx, include_payload=False)
+    except Exception:
+        overlays = []
+    try:
+        plugins = protocol_plugin.list_plugins(protocol=idx)
+    except Exception:
+        plugins = []
+    active_overlays = [x for x in overlays if x.get("status") == "active"]
+    active_plugins = [x for x in plugins if x.get("status") == "active"]
+    suggestions: List[str] = []
+    if status == "成功" and not uncovered:
+        suggestions.append("解析成功；如个别字段说明为空，可检查 rows 中是否仍有未知字段")
+    if failed_checks:
+        suggestions.append("校验存在失败项：先核对协议、帧完整性、长度域/校验和算法，不要直接生成规则")
+    if uncovered:
+        suggestions.append(
+            f"存在 {len(uncovered)} 段未解析字节（共 {sum(x['length'] for x in uncovered)} 字节）；"
+            "先用 search_protocol_docs 查字段定义，再 propose_overlay 或 propose_parser_plugin"
+        )
+    if status != "成功" and not uncovered:
+        suggestions.append("核心解析器未产出字段：可考虑用 mode=replace 的本地解析脚本，或确认协议/解析级别")
+    if not active_overlays and not active_plugins:
+        suggestions.append(
+            "该协议暂无 active overlay/plugin；候选生成后必须 validate 通过再 promote"
+        )
+    out: Dict[str, Any] = {
+        "ok": True,
+        "protocol": idx,
+        "protocol_name": proto_name,
+        "frame_hex": clean,
+        "byte_length": len(data),
+        "status": status,
+        "summary": parsed["summary"],
+        "frame_type": parsed["frame_type"],
+        "row_count": len(parsed["rows"]),
+        "validation": validation,
+        "failed_checks": failed_checks,
+        "warn_checks": warn_checks,
+        "uncovered": uncovered,
+        "doc_query": doc_query,
+        "doc_hits": doc_hits,
+        "overlays": overlays,
+        "plugins": plugins,
+        "suggestions": suggestions,
+    }
+    if detected:
+        out["detected"] = detected
+    if parsed.get("ed_wrapper"):
+        out["ed_wrapper"] = parsed["ed_wrapper"]
+    if parsed.get("overlays"):
+        out["overlays_applied"] = parsed["overlays"]
+    if parsed.get("plugins"):
+        out["plugins_applied"] = parsed["plugins"]
+    if include_rows:
+        rows, truncated, total = _rows_to_dicts(parsed["rows"], max_rows)
+        out["rows"] = rows
+        out["rows_truncated"] = bool(truncated)
+        out["row_count"] = total
+    return out
+
+
+def search_protocol_docs(query: str, protocol: Any = None,
+                         limit: int = 5, rebuild: bool = False,
+                         strict_protocol: bool = False) -> Dict[str, Any]:
+    """检索本地协议文档（Markdown/txt），返回章节、行号、分数与原文片段。"""
+    idx = _optional_protocol(protocol)
+    try:
+        res = protocol_docs_index.search_protocol_docs(
+            query, protocol=idx, limit=limit, rebuild=rebuild,
+            strict_protocol=strict_protocol,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"检索协议文档失败：{type(exc).__name__}: {exc}"}
+    if res.get("ok") and idx is not None:
+        res["protocol_name"] = _proto_meta(idx)["name"]
+    return res
+
+
+def get_doc_section(doc_path: str, heading: Optional[str] = None,
+                    max_chars: int = 8000) -> Dict[str, Any]:
+    """读取协议文档的指定章节（不传 heading 返回整篇，最多 max_chars 字符）。"""
+    try:
+        return protocol_docs_index.get_doc_section(doc_path, heading=heading, max_chars=max_chars)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"读取文档章节失败：{type(exc).__name__}: {exc}"}
+
+
+def list_evolution_assets(kind: str = "all", protocol: Any = None,
+                          status: Optional[str] = None) -> Dict[str, Any]:
+    """列出协议自进化资产（overlay 规则与本地解析脚本插件）。"""
+    k = str(kind or "all").strip().lower()
+    if k not in ("all", "overlay", "plugin"):
+        return {"ok": False, "error": "kind 必须是 all / overlay / plugin"}
+    idx = _optional_protocol(protocol)
+    overlays: List[Dict[str, Any]] = []
+    plugins: List[Dict[str, Any]] = []
+    if k in ("all", "overlay"):
+        try:
+            overlays = protocol_overlay.list_overlays(protocol=idx, status=status)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"读取 overlay 列表失败：{exc}"}
+    if k in ("all", "plugin"):
+        try:
+            plugins = protocol_plugin.list_plugins(protocol=idx, status=status)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"读取插件列表失败：{exc}"}
+    return {
+        "ok": True,
+        "kind": k,
+        "protocol": idx,
+        "overlay_count": len(overlays),
+        "plugin_count": len(plugins),
+        "overlays": overlays,
+        "plugins": plugins,
+    }
+
+
+def propose_overlay(protocol: Any, name: str, fields: Any = None,
+                    dictionary: Any = None, examples: Any = None,
+                    match: Any = None, apply_mode: str = "append",
+                    detect: Any = None, description: str = "",
+                    source_docs: Any = None, confidence: Any = None,
+                    id: Optional[str] = None) -> Dict[str, Any]:
+    """生成候选 overlay 规则（candidate，不立即生效；需 validate_overlay 验证后 promote）。"""
+    idx = _optional_protocol(protocol)
+    if idx is None:
+        return {"ok": False, "error": "protocol 缺失或非法"}
+    try:
+        fields_v = _coerce_json_arg(fields, "fields") or []
+        dictionary_v = _coerce_json_arg(dictionary, "dictionary") or []
+        examples_v = _coerce_json_arg(examples, "examples") or []
+        match_v = _coerce_json_arg(match, "match") or {}
+        detect_v = _coerce_json_arg(detect, "detect")
+        source_docs_v = _coerce_json_arg(source_docs, "source_docs") or []
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    payload = {
+        "protocol": idx,
+        "name": name,
+        "description": description,
+        "fields": fields_v,
+        "dictionary": dictionary_v,
+        "examples": examples_v,
+        "match": match_v,
+        "apply_mode": apply_mode,
+        "source_docs": source_docs_v,
+        "confidence": confidence,
+    }
+    if detect_v is not None:
+        payload["detect"] = detect_v
+    try:
+        saved = protocol_overlay.save_overlay(payload, status="candidate", overlay_id=id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"保存候选 overlay 失败：{type(exc).__name__}: {exc}"}
+    out = {
+        "ok": True,
+        "id": saved.get("id"),
+        "protocol": saved.get("protocol"),
+        "status": "candidate",
+        "field_count": len(saved.get("fields") or []),
+        "dictionary_count": len(saved.get("dictionary") or []),
+        "example_count": len(saved.get("examples") or []),
+        "message": "候选 overlay 已保存（未生效）；请调用 validate_overlay 验证，再 promote_overlay 提升",
+    }
+    evo = _evolution_config()
+    if evo.get("auto_promote"):
+        conf = saved.get("confidence")
+        min_conf = evo.get("min_confidence", 0.8)
+        if conf is None:
+            out["auto_promote_error"] = "未提供 confidence，未自动提升"
+        else:
+            try:
+                conf_ok = float(conf) >= float(min_conf)
+            except (TypeError, ValueError):
+                conf_ok = False
+            if not conf_ok:
+                out["auto_promote_error"] = f"confidence 低于 min_confidence（{min_conf}），未自动提升"
+            else:
+                promo = promote_overlay(saved["id"])
+                if promo.get("ok"):
+                    out["auto_promoted"] = True
+                    out["status"] = "active"
+                    out["message"] = "已自动验证并提升为 active"
+                else:
+                    out["auto_promote_error"] = promo.get("error") or "自动提升失败"
+                    out["auto_promote_validation"] = promo.get("validation")
+    return out
+
+
+def _validate_overlay_payload(payload: Dict[str, Any],
+                              include_regression: bool = True) -> Dict[str, Any]:
+    candidate = copy.deepcopy(payload)
+    schema_errors = protocol_overlay.validate_schema(candidate)
+    checks: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    examples_out: List[Dict[str, Any]] = []
+    regression: Dict[str, Any] = {"checked": 0, "errors": []}
+    if schema_errors:
+        return {
+            "valid": False,
+            "protocol": candidate.get("protocol"),
+            "errors": schema_errors,
+            "checks": [{"name": "schema", "ok": False, "errors": schema_errors[:10]}],
+            "examples": [],
+            "regression": regression,
+        }
+    idx = int(candidate["protocol"])
+    checks.append({"name": "schema", "ok": True})
+    examples = candidate.get("examples") or []
+    fields = candidate.get("fields") or []
+    detect = candidate.get("detect")
+    if (fields or detect) and not examples:
+        msg = "字段/识别规则必须提供至少一个 examples（含 frame_hex 与 expect_rows）才能验证"
+        errors.append(msg)
+        checks.append({"name": "examples", "ok": False, "detail": msg})
+    for i, ex in enumerate(examples):
+        ex_out: Dict[str, Any] = {"index": i, "ok": False}
+        try:
+            data, clean = parse_hex_text(ex.get("frame_hex"))
+        except ValueError as exc:
+            ex_out["errors"] = [f"frame_hex 非法：{exc}"]
+            examples_out.append(ex_out)
+            errors.extend(ex_out["errors"])
+            continue
+        core = _parse_bytes(idx, data, None, None, None, use_evolution=False)
+        merged, info = protocol_overlay.apply_overlay_payload(idx, data, core["rows"], candidate)
+        ex_errors: List[str] = []
+        if not info.get("matched"):
+            ex_errors.append("该样例帧未命中 overlay.match 条件")
+        ex_errors.extend(info.get("errors") or [])
+        rows_dicts = _rows_to_dicts(merged, 0)[0]
+        ex_errors.extend(_match_expect_rows(rows_dicts, ex.get("expect_rows") or []))
+        status = _rows_status(rows_dicts)
+        expect_status = ex.get("expect_status")
+        if expect_status:
+            if str(expect_status) != status:
+                ex_errors.append(f"状态不符：期望 {expect_status}，实际 {status}")
+        elif status != "成功":
+            ex_errors.append(f"样例解析状态为「{status}」，未通过")
+        ex_out.update({
+            "frame_hex": clean,
+            "status": status,
+            "row_count": len(rows_dicts),
+            "rows_added": info.get("rows_added", 0),
+            "rows_replaced": info.get("rows_replaced", 0),
+            "rows_skipped": info.get("rows_skipped", []),
+            "errors": ex_errors,
+            "ok": not ex_errors,
+        })
+        examples_out.append(ex_out)
+        errors.extend(ex_errors)
+    if include_regression:
+        reg_errors: List[str] = []
+        frames = _corpus_frames(idx, limit=50)
+        for name, data, clean in frames:
+            try:
+                core = _parse_bytes(idx, data, None, None, None, use_evolution=False)
+                merged, info = protocol_overlay.apply_overlay_payload(idx, data, core["rows"], candidate)
+                if info.get("matched") and info.get("errors"):
+                    reg_errors.append(f"{name}: " + "；".join(info["errors"][:3]))
+            except Exception as exc:  # noqa: BLE001
+                reg_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+        regression = {"checked": len(frames), "errors": reg_errors}
+        checks.append({
+            "name": "regression", "ok": not reg_errors,
+            "checked": len(frames), "errors": reg_errors[:10],
+        })
+        errors.extend(reg_errors[:10])
+    valid = not errors and all(c.get("ok") for c in checks)
+    return {
+        "valid": valid,
+        "protocol": idx,
+        "errors": errors[:30],
+        "checks": checks,
+        "examples": examples_out,
+        "regression": regression,
+    }
+
+
+def validate_overlay(overlay_id: Optional[str] = None,
+                     overlay: Any = None,
+                     include_regression: bool = True) -> Dict[str, Any]:
+    """验证候选 overlay：schema、样例 expect_rows、回归语料（不激活）。"""
+    payload: Optional[Dict[str, Any]] = None
+    if overlay is not None:
+        try:
+            raw = _coerce_json_arg(overlay, "overlay")
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if not isinstance(raw, dict):
+            return {"ok": False, "error": "overlay 必须是对象"}
+        payload = raw
+    elif overlay_id:
+        payload = protocol_overlay.get_overlay(overlay_id)
+        if payload is None:
+            return {"ok": False, "error": f"overlay 不存在：{overlay_id}"}
+    else:
+        return {"ok": False, "error": "必须提供 overlay_id 或 overlay"}
+    res = _validate_overlay_payload(payload, include_regression=include_regression)
+    res["ok"] = True
+    res["overlay_id"] = payload.get("id") or overlay_id or ""
+    res["name"] = payload.get("name", "")
+    return res
+
+
+def promote_overlay(overlay_id: str) -> Dict[str, Any]:
+    """验证并提升 overlay 为 active（验证不通过则拒绝）。"""
+    current = protocol_overlay.get_overlay(overlay_id)
+    if current is None:
+        return {"ok": False, "error": f"overlay 不存在：{overlay_id}"}
+    validation = _validate_overlay_payload(current, include_regression=True)
+    if not validation.get("valid"):
+        return {
+            "ok": False,
+            "error": "overlay 验证未通过，不能提升为 active",
+            "validation": validation,
+        }
+    try:
+        saved = protocol_overlay.set_overlay_status(overlay_id, "active")
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"提升失败：{type(exc).__name__}: {exc}"}
+    return {
+        "ok": True,
+        "id": saved.get("id"),
+        "status": saved.get("status"),
+        "validation": validation,
+        "message": "overlay 已生效；后续 parse_frame 会自动应用",
+    }
+
+
+def _validate_plugin(plugin_id: str, include_regression: bool = True) -> Dict[str, Any]:
+    meta = protocol_plugin.get_plugin(plugin_id)
+    if meta is None:
+        return {"ok": False, "error": f"插件不存在：{plugin_id}"}
+    code = protocol_plugin.get_plugin_code(plugin_id)
+    if code is None:
+        return {"ok": False, "error": f"插件脚本不存在：{plugin_id}"}
+    errors: List[str] = []
+    checks: List[Dict[str, Any]] = []
+    safety = protocol_plugin.check_script_safety(code)
+    if safety:
+        errors.extend(safety)
+        checks.append({"name": "script_safety", "ok": False, "errors": safety[:10]})
+    else:
+        checks.append({"name": "script_safety", "ok": True})
+    meta_errors = protocol_plugin.validate_meta(copy.deepcopy(meta))
+    if meta_errors:
+        errors.extend(meta_errors)
+        checks.append({"name": "meta_schema", "ok": False, "errors": meta_errors[:10]})
+    else:
+        checks.append({"name": "meta_schema", "ok": True})
+    if errors:
+        return {
+            "ok": True, "valid": False, "plugin_id": plugin_id,
+            "protocol": meta.get("protocol"), "errors": errors[:30],
+            "checks": checks, "examples": [], "regression": {"checked": 0, "errors": []},
+        }
+    idx = int(meta["protocol"])
+    examples = meta.get("examples") or []
+    examples_out: List[Dict[str, Any]] = []
+    if not examples:
+        errors.append("插件必须提供至少一个 examples（含 frame_hex 与 expect_rows）才能验证")
+        checks.append({"name": "examples", "ok": False, "detail": errors[-1]})
+    for i, ex in enumerate(examples):
+        ex_out: Dict[str, Any] = {"index": i, "ok": False}
+        try:
+            data, clean = parse_hex_text(ex.get("frame_hex"))
+        except ValueError as exc:
+            ex_errors = [f"frame_hex 非法：{exc}"]
+            ex_out["errors"] = ex_errors
+            examples_out.append(ex_out)
+            errors.extend(ex_errors)
+            continue
+        core = _parse_bytes(idx, data, None, None, None, use_evolution=False)
+        res = protocol_plugin.execute_plugin(
+            meta, clean, idx, parse_level=None, core_rows=core["rows"]
+        )
+        ex_errors = []
+        if not res.get("ok"):
+            ex_errors.append(str(res.get("error") or "插件执行失败"))
+        else:
+            if str(meta.get("mode") or "post") == "post":
+                merged, _stats = protocol_overlay.merge_rows(
+                    core["rows"], res.get("rows") or [], replace=False, allow_overlap=True
+                )
+                rows_dicts = _rows_to_dicts(merged, 0)[0]
+            else:
+                rows_dicts = _rows_to_dicts(res.get("rows") or [], 0)[0]
+            ex_errors.extend(_match_expect_rows(rows_dicts, ex.get("expect_rows") or []))
+            status = _rows_status(rows_dicts)
+            expect_status = ex.get("expect_status")
+            if expect_status:
+                if str(expect_status) != status:
+                    ex_errors.append(f"状态不符：期望 {expect_status}，实际 {status}")
+            elif status != "成功":
+                ex_errors.append(f"样例解析状态为「{status}」，未通过")
+        ex_out.update({
+            "frame_hex": clean,
+            "ok": not ex_errors,
+            "errors": ex_errors,
+        })
+        examples_out.append(ex_out)
+        errors.extend(ex_errors)
+    regression: Dict[str, Any] = {"checked": 0, "errors": []}
+    if include_regression:
+        reg_errors: List[str] = []
+        frames = _corpus_frames(idx, limit=30)
+        for name, data, clean in frames:
+            if not protocol_overlay.match_frame(meta.get("match"), data):
+                continue
+            try:
+                core = _parse_bytes(idx, data, None, None, None, use_evolution=False)
+                res = protocol_plugin.execute_plugin(
+                    meta, clean, idx, parse_level=None, core_rows=core["rows"]
+                )
+                if not res.get("ok"):
+                    reg_errors.append(f"{name}: {res.get('error')}")
+            except Exception as exc:  # noqa: BLE001
+                reg_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+        regression = {"checked": len(frames), "errors": reg_errors}
+        checks.append({
+            "name": "regression", "ok": not reg_errors,
+            "checked": len(frames), "errors": reg_errors[:10],
+        })
+        errors.extend(reg_errors[:10])
+    valid = not errors and all(c.get("ok") for c in checks)
+    return {
+        "ok": True,
+        "valid": valid,
+        "plugin_id": plugin_id,
+        "protocol": idx,
+        "errors": errors[:30],
+        "checks": checks,
+        "examples": examples_out,
+        "regression": regression,
+    }
+
+
+def validate_parser_plugin(plugin_id: str,
+                           include_regression: bool = True) -> Dict[str, Any]:
+    """验证候选本地解析脚本：安全、元数据、样例、回归语料（不激活）。"""
+    try:
+        return _validate_plugin(plugin_id, include_regression=include_regression)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"验证插件失败：{type(exc).__name__}: {exc}"}
+
+
+def promote_parser_plugin(plugin_id: str) -> Dict[str, Any]:
+    """验证并提升本地解析脚本为 active（验证不通过则拒绝）。"""
+    meta = protocol_plugin.get_plugin(plugin_id)
+    if meta is None:
+        return {"ok": False, "error": f"插件不存在：{plugin_id}"}
+    validation = _validate_plugin(plugin_id, include_regression=True)
+    if not validation.get("valid"):
+        return {
+            "ok": False,
+            "error": "插件验证未通过，不能提升为 active",
+            "validation": validation,
+        }
+    try:
+        saved = protocol_plugin.set_plugin_status(plugin_id, "active")
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"提升失败：{type(exc).__name__}: {exc}"}
+    return {
+        "ok": True,
+        "id": saved.get("id"),
+        "status": saved.get("status"),
+        "validation": validation,
+        "message": "本地解析脚本已生效；后续 parse_frame 会自动调用（按 mode/match）",
+    }
+
+
+def propose_parser_plugin(protocol: Any, name: str, code: str,
+                          mode: str = "post", match: Any = None,
+                          examples: Any = None, description: str = "",
+                          source_docs: Any = None, timeout_s: float = 5.0,
+                          id: Optional[str] = None) -> Dict[str, Any]:
+    """生成候选本地解析脚本（candidate；需 validate_parser_plugin 验证后 promote）。"""
+    idx = _optional_protocol(protocol)
+    if idx is None:
+        return {"ok": False, "error": "protocol 缺失或非法"}
+    try:
+        match_v = _coerce_json_arg(match, "match") or {}
+        examples_v = _coerce_json_arg(examples, "examples") or []
+        source_docs_v = _coerce_json_arg(source_docs, "source_docs") or []
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    meta = {
+        "protocol": idx,
+        "name": name,
+        "description": description,
+        "mode": mode,
+        "match": match_v,
+        "examples": examples_v,
+        "source_docs": source_docs_v,
+        "timeout_s": timeout_s,
+    }
+    if id:
+        meta["id"] = id
+    try:
+        saved = protocol_plugin.propose_plugin(meta, code)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"保存候选插件失败：{type(exc).__name__}: {exc}"}
+    out = {
+        "ok": True,
+        "id": saved.get("id"),
+        "protocol": saved.get("protocol"),
+        "status": "candidate",
+        "mode": saved.get("mode"),
+        "script_file": saved.get("script_file"),
+        "sha256": saved.get("sha256"),
+        "message": "候选本地解析脚本已保存（未生效）；请调用 validate_parser_plugin 验证，再 promote_parser_plugin 提升",
+    }
+    evo = _evolution_config()
+    if evo.get("auto_promote"):
+        promo = promote_parser_plugin(saved["id"])
+        if promo.get("ok"):
+            out["auto_promoted"] = True
+            out["status"] = "active"
+            out["message"] = "已自动验证并提升为 active"
+        else:
+            out["auto_promote_error"] = promo.get("error") or "自动提升失败"
+            out["auto_promote_validation"] = promo.get("validation")
+    return out
+
+
+def rollback_evolution_asset(kind: str, asset_id: str) -> Dict[str, Any]:
+    """回滚 overlay 或本地解析脚本到上一历史版本。"""
+    k = str(kind or "").strip().lower()
+    if k in ("overlay", "overlays"):
+        try:
+            restored = protocol_overlay.rollback_overlay(asset_id)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"回滚 overlay 失败：{type(exc).__name__}: {exc}"}
+        return {
+            "ok": True, "kind": "overlay", "id": restored.get("id"),
+            "status": restored.get("status"),
+            "message": "overlay 已回滚到上一历史版本",
+        }
+    if k in ("plugin", "plugins", "parser_plugin"):
+        try:
+            restored = protocol_plugin.rollback_plugin(asset_id)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"回滚插件失败：{type(exc).__name__}: {exc}"}
+        return {
+            "ok": True, "kind": "plugin", "id": restored.get("id"),
+            "status": restored.get("status"),
+            "message": "本地解析脚本已回滚到上一历史版本",
+        }
+    return {"ok": False, "error": "kind 必须是 overlay 或 plugin"}
 
 
 # ══════════════════════════════════════════════════════════════════════

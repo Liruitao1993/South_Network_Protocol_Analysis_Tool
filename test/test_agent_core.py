@@ -7,7 +7,7 @@
   [3] 模型 Profile：active 标记 / 回退第一个 / 空 / 不修改配置文件
   [4] MemoryStore：增删查、中文检索、持久化、损坏容错、默认路径沙箱
   [5] SkillRegistry：frontmatter 解析、回退规则、目录优先级去重、get/reload、内置技能
-  [6] 工具：16 MCP + 6 Agent、schema、writes 标记、真实解析/组帧/校验/方案写入、错误兜底
+  [6] 工具：27 MCP + 6 Agent、schema、writes 标记、真实解析/组帧/校验/方案写入、错误兜底
   [7] build_system_prompt
   [8] LLMClient（mock 网络）：URL 规范化、tool_calls 归一化、HTTP 错误
   [9] AgentSession（fake client）：工具循环、事件序列、审批拒绝、最大轮数、会话保存
@@ -51,6 +51,8 @@ def check(name, cond, detail=""):
 
 
 SOUTH_FRAME = "68 0E 00 00 00 00 01 00 01 E8 00 05 EF 16"
+PROFILE = {"name": "P", "provider": "自定义", "endpoint": "https://x/v1",
+           "api_key": "k", "model": "m", "active": True}
 
 
 class _Sandbox:
@@ -87,10 +89,20 @@ def test_exports():
     missing = [n for n in expected if not hasattr(AC, n)]
     check("契约名称均可导入", not missing, str(missing))
     check("DEFAULT_AGENT_CONFIG 字段", AC.DEFAULT_AGENT_CONFIG == {
-        "temperature": 0.3, "max_tokens": 4096, "max_iterations": 8,
+        "temperature": 0.3, "max_tokens": 4096,
         "max_tool_result_chars": 6000, "memory_enabled": True, "skills_enabled": True,
-        "auto_approve_writes": False, "system_prompt_extra": "",
+        "auto_approve_writes": False, "permission_mode": "ask",
+        "thinking_enabled": False, "thinking_level": "medium",
+        "system_prompt_extra": "",
         "history_max_messages": 40, "request_timeout": 120,
+        "evolution": {
+            "enabled": True,
+            "docs_dirs": ["协议文档", "docs", "国网新一代协议", "南网新一代20260226校对"],
+            "auto_promote": False,
+            "min_confidence": 0.8,
+            "allow_code_patch": False,
+            "plugin_timeout_s": 5.0,
+        },
     }, str(AC.DEFAULT_AGENT_CONFIG))
 
     code = (
@@ -127,7 +139,7 @@ def test_config():
         p.write_text("{not json", encoding="utf-8")
         check("损坏文件 → 默认值", AC.load_agent_config(str(p)) == AC.DEFAULT_AGENT_CONFIG)
         check("默认路径在 app_paths.data_path 下（类型正确）",
-              isinstance(AC.load_agent_config().get("max_iterations"), int))
+              isinstance(AC.load_agent_config().get("max_tool_result_chars"), int))
 
 
 # ── [3] 模型 Profile ──────────────────────────────────────────────
@@ -265,6 +277,10 @@ MCP_NAMES = [
     "validate_frame", "list_frame_commands", "get_frame_command_schema", "generate_frame",
     "replace_frame_address", "lookup_dictionary", "get_test_plan", "save_test_case",
     "delete_test_case", "evaluate_verdict", "check_test_step",
+    "diagnose_frame", "search_protocol_docs", "get_doc_section",
+    "list_evolution_assets", "propose_overlay", "validate_overlay", "promote_overlay",
+    "propose_parser_plugin", "validate_parser_plugin", "promote_parser_plugin",
+    "rollback_evolution_asset",
 ]
 
 
@@ -275,18 +291,24 @@ def test_tools():
         reg = AC.SkillRegistry([str(Path(__file__).resolve().parent.parent / "agent_skills")])
         tools = AC.build_builtin_tools(memory=mem, skills=reg)
         by_name = {t.name: t for t in tools}
-        check("16 MCP + 6 Agent = 22 个工具", len(tools) == 22, str(len(tools)))
-        check("16 个 MCP 工具名与 mcp_server 一致",
+        check("27 MCP + 6 Agent = 33 个工具", len(tools) == 33, str(len(tools)))
+        check("27 个 MCP 工具名与 mcp_server 一致",
               all(n in by_name for n in MCP_NAMES) and
               sorted(t.name for t in tools if t.source == "mcp") == sorted(MCP_NAMES),
               str([t.name for t in tools if t.source == "mcp"]))
         writes = sorted(t.name for t in tools if t.writes)
-        check("writes 仅 save_test_case/delete_test_case", writes == ["delete_test_case", "save_test_case"], str(writes))
+        check("writes 含测试方案与协议资产写工具",
+              writes == sorted([
+                  "save_test_case", "delete_test_case",
+                  "propose_overlay", "promote_overlay",
+                  "propose_parser_plugin", "promote_parser_plugin",
+                  "rollback_evolution_asset",
+              ]), str(writes))
         check("Agent 工具齐全且 source=agent",
               sorted(t.name for t in tools if t.source == "agent") ==
               sorted(["memory_add", "memory_search", "memory_list", "memory_delete", "list_skills", "load_skill"]))
         only_mcp = AC.build_builtin_tools(include_agent_tools=False)
-        check("include_agent_tools=False → 16 个", len(only_mcp) == 16)
+        check("include_agent_tools=False → 27 个", len(only_mcp) == 27)
         no_mem = AC.build_builtin_tools(skills=reg)
         check("无 memory 不附记忆工具", not any(t.name.startswith("memory_") for t in no_mem))
 
@@ -662,6 +684,20 @@ def test_llm_client():
     except AC.LLMError:
         check("缺 model 抛 LLMError", True)
 
+    from agent_core.llm_client import format_context_window, guess_context_window
+    check("上下文窗口估算：常见模型",
+          guess_context_window("gpt-4o") == 128_000
+          and guess_context_window("gpt-4.1") == 1_000_000
+          and guess_context_window("claude-sonnet-4") == 200_000
+          and guess_context_window("gemini-2.0-flash") == 1_000_000
+          and guess_context_window("unknown-model") == 128_000)
+    check("上下文窗口格式化",
+          format_context_window(128_000) == "128K"
+          and format_context_window(200_000) == "200K"
+          and format_context_window(1_000_000) == "1M"
+          and format_context_window(1_500_000) == "1.5M"
+          and format_context_window(0) == "—")
+
 
 # ── [9] AgentSession（fake llm）──────────────────────────────────
 class _FakeLLM:
@@ -705,7 +741,6 @@ def test_agent_session():
         reg = AC.SkillRegistry([str(Path(__file__).resolve().parent.parent / "agent_skills")])
         cfg = copy.deepcopy(AC.DEFAULT_AGENT_CONFIG)
         cfg["system_prompt_extra"] = "测试附加指令"
-        cfg["max_iterations"] = 5
 
         # 无 profile 且无 llm → 不崩，ok False error "未配置模型"
         events0 = []
@@ -733,14 +768,14 @@ def test_agent_session():
         ])
         sess = AC.AgentSession(profile=None, config=cfg, llm=llm, tools=None, memory=mem, skills=reg,
                                on_event=events.append, history=[])
-        check("默认工具 22 个", len(sess.tools) == 22)
+        check("默认工具 33 个", len(sess.tools) == 33)
 
         res = sess.run("帮我解析 " + SOUTH_FRAME)
         check("run 返回键完整", set(res) == {"ok", "content", "messages", "error", "tool_calls"}, str(set(res)))
         check("run 成功", res["ok"] is True and res["content"] == "解析完成：南网协议，链路层帧。" and res["error"] is None)
         check("llm 调用 2 次", len(llm.calls) == 2)
         check("chat 以 stream=True 调用", all(c["stream"] is True for c in llm.calls))
-        check("请求携带全部工具 schema", llm.calls[0]["tools"] and len(llm.calls[0]["tools"]) == 22)
+        check("请求携带全部工具 schema", llm.calls[0]["tools"] and len(llm.calls[0]["tools"]) == 33)
         first_msgs = llm.calls[0]["messages"]
         check("首条 system 含技能/附加指令/上下文段无 context",
               first_msgs[0]["role"] == "system" and "nanwang-protocol" in first_msgs[0]["content"]
@@ -879,8 +914,9 @@ def test_agent_session():
         check("confirm_write 批准后执行写入", json.loads(tool_msgs6c[0]["content"]).get("ok") is True
               and (db / "test_plan.json").is_file() and r6c["tool_calls"][0]["ok"] is True, r6c["messages"][-1])
 
-        # auto_approve_writes=True 跳过 confirm_write
+        # 旧配置 auto_approve_writes=True（无 permission_mode）跳过 confirm_write
         cfg_a = copy.deepcopy(cfg)
+        cfg_a.pop("permission_mode", None)
         cfg_a["auto_approve_writes"] = True
         called_a = []
         llm6d = _FakeLLM([
@@ -928,22 +964,37 @@ def test_agent_session():
         r_c3 = s_c3.run("x", stop_event=ev_mid)
         check("llm 返回 cancelled=True → cancelled", r_c3["ok"] is False and r_c3["error"] == "cancelled")
 
-        # ── max_iterations ────────────────────────────────
-        cfg_m = copy.deepcopy(cfg)
-        cfg_m["max_iterations"] = 2
-        llm_loop = _FakeLLM([
-            _reply("", [_tc("l1", "list_protocols", {})], finish_reason="tool_calls"),
-            _reply("", [_tc("l2", "list_protocols", {})], finish_reason="tool_calls"),
-            _reply("", [_tc("l3", "list_protocols", {})], finish_reason="tool_calls"),
+        # ── 无限工具循环（旧配置 max_iterations 不再生效）────────
+        cfg_u = copy.deepcopy(cfg)
+        cfg_u["max_iterations"] = 2  # 旧键：故意给一个很小的值，验证会被忽略
+        llm_unlimited = _FakeLLM([
+            _reply("", [_tc("u1", "list_protocols", {})], finish_reason="tool_calls"),
+            _reply("", [_tc("u2", "list_protocols", {})], finish_reason="tool_calls"),
+            _reply("", [_tc("u3", "list_protocols", {})], finish_reason="tool_calls"),
+            _reply("", [_tc("u4", "list_protocols", {})], finish_reason="tool_calls"),
+            _reply("", [_tc("u5", "list_protocols", {})], finish_reason="tool_calls"),
+            _reply("最终答复"),
         ])
-        events_m = []
-        s_m = AC.AgentSession(profile=None, config=cfg_m, llm=llm_loop, tools=None, memory=mem, skills=reg,
-                              on_event=events_m.append, history=[])
-        r_m = s_m.run("loop")
-        check("max_iterations → 调用 2 次后停止", len(llm_loop.calls) == 2)
-        check("max_iterations 返回", r_m["ok"] is False and r_m["error"] == "max_iterations", str(r_m))
-        check("max_iterations error 事件文案", events_m[-1] == {"type": "error", "message": "已达到最大工具调用轮数(2)"},
-              str(events_m[-1]))
+        events_u = []
+        s_u = AC.AgentSession(profile=None, config=cfg_u, llm=llm_unlimited, tools=None, memory=mem, skills=reg,
+                              on_event=events_u.append, history=[])
+        r_u = s_u.run("无限工具循环")
+        check("工具循环不受旧 max_iterations 限制（6 次 LLM 调用）",
+              len(llm_unlimited.calls) == 6, str(len(llm_unlimited.calls)))
+        check("无限工具循环最终成功且无轮数错误",
+              r_u["ok"] is True and r_u["content"] == "最终答复"
+              and not any(e.get("type") == "error" for e in events_u),
+              str((r_u.get("ok"), r_u.get("error"), events_u[-2:] if events_u else [])))
+
+        ev_stop = threading.Event()
+        ev_stop.set()
+        llm_stop = _FakeLLM([_reply("", [_tc("s1", "list_protocols", {})], finish_reason="tool_calls")])
+        s_stop = AC.AgentSession(profile=None, config=cfg, llm=llm_stop, tools=None, memory=mem, skills=reg,
+                                 on_event=[].append, history=[])
+        r_stop = s_stop.run("x", stop_event=ev_stop)
+        check("无限循环可由 stop_event 中断",
+              r_stop["ok"] is False and r_stop["error"] == "cancelled" and len(llm_stop.calls) == 0,
+              str((r_stop.get("error"), len(llm_stop.calls))))
 
         # ── 异常兜底：绝不抛 ──────────────────────────────
         events_e = []
@@ -991,6 +1042,132 @@ def test_agent_session():
                                   memory=mem, skills=reg, session_store=store, session_id="fixed-id")
         s_named.run("标题")
         check("指定 session_id 被使用", store.load_session("fixed-id") is not None and s_named.session_id == "fixed-id")
+
+
+def test_permissions_and_thinking():
+    print("== [9b] 权限模式 / 思考等级 / usage 事件 ==")
+    with _Sandbox() as db:
+        mem = AC.MemoryStore(str(db / "m.json"))
+        reg = AC.SkillRegistry([str(Path(__file__).resolve().parent.parent / "agent_skills")])
+        log = {"called": 0}
+
+        def write_func():
+            log["called"] += 1
+            return {"ok": True, "saved": True}
+
+        tool = AC.AgentTool("write_thing", "写操作测试", {"type": "object", "properties": {}},
+                            write_func, writes=True)
+        base_cfg = copy.deepcopy(AC.DEFAULT_AGENT_CONFIG)
+        base_cfg["skills_enabled"] = False
+
+        # readonly：不弹确认、不执行，事件带 reason=readonly
+        cfg_ro = copy.deepcopy(base_cfg)
+        cfg_ro["permission_mode"] = "readonly"
+        cfg_ro["auto_approve_writes"] = True  # 必须被 permission_mode 覆盖
+        asked_ro = []
+        events_ro = []
+        llm_ro = _FakeLLM([_reply("", [_tc("w1", "write_thing", {})], finish_reason="tool_calls"),
+                           _reply("完成")])
+        s_ro = AC.AgentSession(profile=None, config=cfg_ro, llm=llm_ro, tools=[tool],
+                               memory=mem, skills=reg,
+                               confirm_write=lambda n, a: asked_ro.append(n) or True,
+                               on_event=events_ro.append, history=[])
+        r_ro = s_ro.run("写一下")
+        tool_msgs_ro = [m for m in r_ro["messages"] if m["role"] == "tool"]
+        denied_ro = [e for e in events_ro if e.get("type") == "tool_denied"]
+        check("readonly 不调用 confirm_write", asked_ro == [], str(asked_ro))
+        check("readonly 不执行写工具", log["called"] == 0, str(log))
+        check("readonly 工具调用记录 ok False", r_ro["tool_calls"][0]["ok"] is False)
+        check("readonly tool_denied 带 reason", denied_ro and denied_ro[0].get("reason") == "readonly", str(denied_ro))
+        check("readonly 回填错误明确",
+              json.loads(tool_msgs_ro[0]["content"]).get("error") == "只读模式禁止写操作",
+              tool_msgs_ro[0]["content"])
+
+        # ask：用户拒绝 → 不执行
+        cfg_ask = copy.deepcopy(base_cfg)
+        cfg_ask["permission_mode"] = "ask"
+        asked_no = []
+        llm_no = _FakeLLM([_reply("", [_tc("w2", "write_thing", {})], finish_reason="tool_calls"),
+                           _reply("完成")])
+        s_no = AC.AgentSession(profile=None, config=cfg_ask, llm=llm_no, tools=[tool],
+                               memory=mem, skills=reg,
+                               confirm_write=lambda n, a: asked_no.append(n) or False,
+                               history=[])
+        r_no = s_no.run("写一下")
+        check("ask 拒绝前询问 confirm_write", asked_no == ["write_thing"], str(asked_no))
+        check("ask 拒绝后不执行", log["called"] == 0 and r_no["tool_calls"][0]["ok"] is False)
+
+        # ask：用户批准 → 执行
+        asked_yes = []
+        llm_yes = _FakeLLM([_reply("", [_tc("w3", "write_thing", {})], finish_reason="tool_calls"),
+                            _reply("完成")])
+        s_yes = AC.AgentSession(profile=None, config=cfg_ask, llm=llm_yes, tools=[tool],
+                                memory=mem, skills=reg,
+                                confirm_write=lambda n, a: asked_yes.append(n) or True,
+                                history=[])
+        r_yes = s_yes.run("写一下")
+        check("ask 批准后执行", asked_yes == ["write_thing"] and log["called"] == 1
+              and r_yes["tool_calls"][0]["ok"] is True)
+
+        # auto：不询问直接执行
+        cfg_auto = copy.deepcopy(base_cfg)
+        cfg_auto["permission_mode"] = "auto"
+        asked_auto = []
+        llm_auto = _FakeLLM([_reply("", [_tc("w4", "write_thing", {})], finish_reason="tool_calls"),
+                             _reply("完成")])
+        s_auto2 = AC.AgentSession(profile=None, config=cfg_auto, llm=llm_auto, tools=[tool],
+                                  memory=mem, skills=reg,
+                                  confirm_write=lambda n, a: asked_auto.append(n) or False,
+                                  history=[])
+        s_auto2.run("写一下")
+        check("auto 跳过 confirm_write 直接执行",
+              asked_auto == [] and log["called"] == 2)
+
+        # thinking → reasoning_effort
+        captured = []
+
+        def fake_client(*args, **kwargs):
+            captured.append(kwargs)
+            return ("client", args, kwargs)
+
+        with patch.object(AC_SESSION, "LLMClient", fake_client):
+            cfg_off = copy.deepcopy(base_cfg)
+            cfg_off["thinking_enabled"] = False
+            cfg_off["thinking_level"] = "high"
+            AC.AgentSession(profile=PROFILE, config=cfg_off, tools=[], memory=mem, skills=reg)
+            check("thinking 关闭 → reasoning_effort=None",
+                  captured and captured[-1].get("reasoning_effort") is None, str(captured[-1:]))
+
+            cfg_high = copy.deepcopy(base_cfg)
+            cfg_high["thinking_enabled"] = True
+            cfg_high["thinking_level"] = "high"
+            s_think = AC.AgentSession(profile=PROFILE, config=cfg_high, tools=[], memory=mem, skills=reg)
+            check("thinking 开启 high → reasoning_effort=high",
+                  captured and captured[-1].get("reasoning_effort") == "high", str(captured[-1:]))
+            s_think.set_profile(dict(PROFILE))
+            check("set_profile 重新构造仍带 reasoning_effort",
+                  len(captured) >= 3 and captured[-1].get("reasoning_effort") == "high")
+
+            cfg_bad = copy.deepcopy(base_cfg)
+            cfg_bad["thinking_enabled"] = True
+            cfg_bad["thinking_level"] = "bogus"
+            AC.AgentSession(profile=PROFILE, config=cfg_bad, tools=[], memory=mem, skills=reg)
+            check("thinking 非法等级回落 medium",
+                  captured and captured[-1].get("reasoning_effort") == "medium")
+
+        # usage 事件 + last_usage
+        cfg_usage = copy.deepcopy(base_cfg)
+        events_u = []
+        llm_u = _FakeLLM([_reply("ok", usage={"prompt_tokens": 12, "completion_tokens": 3,
+                                              "total_tokens": 15})])
+        s_u = AC.AgentSession(profile=None, config=cfg_usage, llm=llm_u, tools=[],
+                              memory=mem, skills=reg, on_event=events_u.append, history=[])
+        r_u = s_u.run("hi")
+        usage_events = [e for e in events_u if e.get("type") == "usage"]
+        check("usage 事件发出", len(usage_events) == 1
+              and usage_events[0]["usage"]["total_tokens"] == 15, str(usage_events))
+        check("last_usage 记录", s_u.last_usage and s_u.last_usage.get("prompt_tokens") == 12)
+        check("usage 事件不改变 run 返回键", set(r_u) == {"ok", "content", "messages", "error", "tool_calls"})
 
 
 # ── [10] SessionStore ─────────────────────────────────────────────
@@ -1046,6 +1223,7 @@ def main():
     test_system_prompt()
     test_llm_client()
     test_agent_session()
+    test_permissions_and_thinking()
     test_session_store()
     print(f"\n==== 结果: PASS={PASS} FAIL={FAIL} ====")
     return 0 if FAIL == 0 else 1
