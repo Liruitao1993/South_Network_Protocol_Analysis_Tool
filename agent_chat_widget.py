@@ -141,12 +141,12 @@ _AGENT_PALETTES: Dict[str, Dict[str, str]] = {
         "accent": "#2563eb",
         "accent_hover": "#1d4ed8",
         "accent_text": "#ffffff",
-        "user_bg": "#95ec69",
-        "user_border": "#83d95b",
-        "user_text": "#111827",
-        "user_muted": "#3f6212",
-        "user_avatar_bg": "#95ec69",
-        "user_avatar_text": "#14532d",
+        "user_bg": "#eff6ff",
+        "user_border": "#bfdbfe",
+        "user_text": "#0f172a",
+        "user_muted": "#2563eb",
+        "user_avatar_bg": "#2563eb",
+        "user_avatar_text": "#ffffff",
         "assistant_bg": "#ffffff",
         "assistant_border": "#e5e7eb",
         "avatar_bg": "#e5e7eb",
@@ -182,12 +182,12 @@ _AGENT_PALETTES: Dict[str, Dict[str, str]] = {
         "accent": "#3b82f6",
         "accent_hover": "#60a5fa",
         "accent_text": "#ffffff",
-        "user_bg": "#2f9e62",
-        "user_border": "#28885a",
-        "user_text": "#ffffff",
-        "user_muted": "#dcfce7",
-        "user_avatar_bg": "#166534",
-        "user_avatar_text": "#dcfce7",
+        "user_bg": "#172554",
+        "user_border": "#1e40af",
+        "user_text": "#dbeafe",
+        "user_muted": "#93c5fd",
+        "user_avatar_bg": "#2563eb",
+        "user_avatar_text": "#ffffff",
         "assistant_bg": "#1f2937",
         "assistant_border": "#374151",
         "avatar_bg": "#1e293b",
@@ -398,7 +398,7 @@ QListWidget#agentSlashList::item:selected {
     color: $chip_text;
 }
 
-/* 紧凑 · 微信风格气泡与图标按钮 */
+/* 紧凑 · 主流 Agent 气泡与图标按钮（蓝色主题用户气泡） */
 QFrame#agentComposer[focused="true"] { border: 1px solid $accent; }
 QFrame#agentComposer:hover { border-color: $border_strong; }
 QPlainTextEdit#agentInput { font-size: 12px; padding: 2px 4px; }

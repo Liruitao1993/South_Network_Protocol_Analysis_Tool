@@ -865,9 +865,9 @@ def test_preferences_and_context(app):
               and all(not btn.icon().isNull() for btn in (
                   w.manage_models_btn, w.settings_btn, w.new_btn, w.context_btn
               )))
-        check("微信风格用户气泡配色",
-              W._agent_palette(False)["user_bg"] == "#95ec69"
-              and W._agent_palette(True)["user_bg"] == "#2f9e62")
+        check("主流 Agent 用户气泡配色（蓝色系）",
+              W._agent_palette(False)["user_bg"] == "#eff6ff"
+              and W._agent_palette(True)["user_bg"] == "#172554")
 
         w.thinking_btn.setChecked(True)
         app.processEvents()
@@ -1054,7 +1054,7 @@ def test_slash_commands_attachments(app):
               user_bubble is not None and assistant_bubble is not None
               and "qframe#agentuserbubble" in qss
               and "border-radius: 14px" in qss
-              and "#95ec69" in qss
+              and "#eff6ff" in qss
               and "请总结附件" in plain_rendered,
               str((user_bubble is not None, assistant_bubble is not None)))
         user_avatar = w._avatar_pixmap("user")
