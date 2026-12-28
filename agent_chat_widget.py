@@ -442,14 +442,20 @@ QFrame#agentUserBubble {
 QFrame#agentAssistantBubble {
     background-color: $assistant_bg;
     border: 1px solid $assistant_border;
-    border-radius: 16px;
-}
-QFrame#agentToolCard {
-    background-color: $tool_bg;
-    border: 1px solid $tool_border;
     border-radius: 14px;
 }
-QFrame#agentToolCard:hover { border-color: $border_strong; }
+QFrame#agentAssistantBubble[thinkingOnly="true"] {
+    background-color: transparent;
+    border: none;
+    border-radius: 0px;
+}
+QFrame#agentToolCard {
+    background-color: transparent;
+    border: none;
+    border-bottom: 1px solid $border;
+    border-radius: 0px;
+}
+QFrame#agentToolCard:hover { border-bottom-color: $border_strong; }
 QFrame#agentErrorCard {
     background-color: $error_bg;
     border: 1px solid $error_border;
@@ -1427,7 +1433,7 @@ class _ActivitySpinner(QWidget):
 
 
 class _ThinkingActivityStrip(QWidget):
-    """助手气泡内的活动条：旋转图标 + 阶段文案 + 已用时间。"""
+    """无气泡的思考活动条：旋转图标 + 灰色小字 + 已用时间。"""
 
     def __init__(self, palette: Dict[str, str], parent=None):
         super().__init__(parent)
@@ -1437,12 +1443,12 @@ class _ThinkingActivityStrip(QWidget):
         )
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
-        self.spinner = _ActivitySpinner(palette, 14, self)
+        layout.setSpacing(4)
+        self.spinner = _ActivitySpinner(palette, 11, self)
         layout.addWidget(self.spinner, 0, Qt.AlignmentFlag.AlignVCenter)
         self.text_label = QLabel("正在思考…")
         self.text_label.setStyleSheet(
-            f"color: {palette['muted']}; font-size: 12px; "
+            f"color: {palette['muted']}; font-size: 11px; "
             "background: transparent; border: none;"
         )
         layout.addWidget(self.text_label, 0, Qt.AlignmentFlag.AlignVCenter)
@@ -1451,7 +1457,7 @@ class _ThinkingActivityStrip(QWidget):
             f"color: {palette['muted']}; font-size: 10px; "
             "background: transparent; border: none;"
         )
-        self.elapsed_label.setMinimumWidth(42)
+        self.elapsed_label.setMinimumWidth(34)
         layout.addWidget(self.elapsed_label, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addStretch(1)
 
@@ -1519,17 +1525,57 @@ class _BubbleTextView(QTextBrowser):
         event.ignore()
 
     def _sync_geometry(self):
-        width = int(max(160, self._max_width))
-        self.setFixedWidth(width)
+        max_width = int(max(160, self._max_width))
         doc = self.document()
+        # 先按上限排版，再取文档理想宽度：短文本/窄表格气泡贴合内容，
+        # 长文本与宽表格再按上限换行或收缩，避免气泡右侧出现大片空白。
+        doc.setTextWidth(max_width)
+        ideal = int(doc.idealWidth() + 0.999)
+        width = min(max_width, max(48, ideal + 2))
+        self.setFixedWidth(width)
         doc.setTextWidth(width)
         # QTextDocument 对末行行高/降部常少算几像素，固定高度需留余量；
         # 否则最后一行底部会被 QTextBrowser 视口裁掉（真实长消息实测 ≈4px）。
-        self.setFixedHeight(max(20, int(doc.size().height()) + 12))
+        self.setFixedHeight(max(20, int(doc.size().height() + 0.999) + 12))
+
+
+class _ShrinkBubble(QFrame):
+    """按内容自适应宽度的气泡：宽度 = min(内容自然宽, 可用最大宽)。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._max_width = 520
+        self._content_labels: List[QLabel] = []
+
+    def add_content_label(self, label: QLabel) -> None:
+        self._content_labels.append(label)
+
+    def set_max_width(self, width: int) -> None:
+        target = int(max(120, width))
+        if target == self._max_width:
+            return
+        self._max_width = target
+        self._sync_width()
+
+    def _sync_width(self) -> None:
+        margins = self.layout().contentsMargins() if self.layout() is not None else None
+        pad = (margins.left() + margins.right()) if margins is not None else 0
+        natural = 0
+        for label in self._content_labels:
+            try:
+                label.ensurePolished()
+                metrics = label.fontMetrics()
+                text = label.text() or ""
+                for line in (text.splitlines() or [""]):
+                    natural = max(natural, metrics.horizontalAdvance(line))
+            except RuntimeError:
+                pass
+        width = min(self._max_width, max(56, natural + pad + 2))
+        self.setFixedWidth(width)
 
 
 class _ClickableFrame(QFrame):
-    """可点击卡片（工具卡片整卡切换折叠）。"""
+    """可点击卡片（工具调用整行切换折叠）。"""
 
     clicked = Signal()
 
@@ -1566,8 +1612,8 @@ class ChatTranscriptView(QScrollArea):
         self._container = QWidget()
         self._container.setObjectName("agentChatContainer")
         self._layout = QVBoxLayout(self._container)
-        self._layout.setContentsMargins(12, 12, 12, 12)
-        self._layout.setSpacing(10)
+        self._layout.setContentsMargins(10, 10, 10, 10)
+        self._layout.setSpacing(6)
         self._layout.addStretch(1)
         self.setWidget(self._container)
         self._rows: List[QWidget] = []
@@ -1606,7 +1652,7 @@ class ChatTranscriptView(QScrollArea):
         avail = max(240, self.viewport().width() - 24)
         for widget, ratio, extra in list(items):
             try:
-                if isinstance(widget, _BubbleTextView):
+                if isinstance(widget, (_BubbleTextView, _ShrinkBubble)):
                     widget.set_max_width(int(avail * ratio) - extra)
                 else:
                     widget.setMaximumWidth(int(avail * ratio))
@@ -4274,11 +4320,11 @@ class AgentChatWidget(QWidget):
         self, entry: Dict[str, Any]
     ) -> Tuple[QWidget, List[Tuple[QWidget, float, int]]]:
         p = self._palette
-        row, layout = self._message_row(align="right")
-        bubble = QFrame()
+        row, layout = self._message_row(align="left")
+        bubble = _ShrinkBubble()
         bubble.setObjectName("agentUserBubble")
         vbox = QVBoxLayout(bubble)
-        vbox.setContentsMargins(11, 7, 11, 7)
+        vbox.setContentsMargins(10, 6, 10, 6)
         vbox.setSpacing(2)
         text_label = QLabel(str(entry.get("text") or ""))
         text_label.setWordWrap(True)
@@ -4291,6 +4337,7 @@ class AgentChatWidget(QWidget):
             "background: transparent; border: none;"
         )
         vbox.addWidget(text_label)
+        bubble.add_content_label(text_label)
         meta_parts: List[str] = []
         skill_name = str(entry.get("skill") or "").strip()
         if skill_name:
@@ -4306,9 +4353,12 @@ class AgentChatWidget(QWidget):
                 "background: transparent; border: none;"
             )
             vbox.addWidget(meta)
-        layout.addWidget(bubble, 0, Qt.AlignmentFlag.AlignTop)
+            bubble.add_content_label(meta)
+        bubble.set_max_width(520)
         layout.addWidget(self._avatar_label("user"), 0, Qt.AlignmentFlag.AlignTop)
-        return row, [(bubble, 0.70, 0)]
+        layout.addWidget(bubble, 0, Qt.AlignmentFlag.AlignTop)
+        layout.addStretch(1)
+        return row, [(bubble, 0.72, 0)]
 
     def _make_assistant_widget(
         self, entry: Dict[str, Any]
@@ -4318,7 +4368,7 @@ class AgentChatWidget(QWidget):
         bubble = QFrame()
         bubble.setObjectName("agentAssistantBubble")
         vbox = QVBoxLayout(bubble)
-        vbox.setContentsMargins(11, 8, 11, 8)
+        vbox.setContentsMargins(10, 7, 10, 7)
         vbox.setSpacing(4)
         strip = _ThinkingActivityStrip(p, bubble)
         vbox.addWidget(strip)
@@ -4328,24 +4378,29 @@ class AgentChatWidget(QWidget):
         vbox.addWidget(view)
         try:
             view._activity_strip = strip
+            view._bubble = bubble
         except Exception:
             pass
-        show_strip = (
+        thinking_only = (
             bool(entry.get("streaming"))
             and not str(entry.get("text") or "").strip()
         )
-        strip.setVisible(show_strip)
-        strip.set_active(show_strip and self._running)
-        if show_strip:
+        bubble.setProperty("thinkingOnly", thinking_only)
+        if thinking_only:
+            vbox.setContentsMargins(2, 0, 0, 2)
+        strip.setVisible(thinking_only)
+        strip.set_active(thinking_only and self._running)
+        if thinking_only:
             strip.elapsed_label.setText(self._elapsed_text())
         layout.addWidget(self._avatar_label("assistant"), 0, Qt.AlignmentFlag.AlignTop)
         layout.addWidget(bubble, 0, Qt.AlignmentFlag.AlignTop)
         layout.addStretch(1)
-        return row, [(view, 0.82, 28)], view
+        return row, [(view, 0.86, 28)], view
 
     def _make_tool_widget(
         self, entry: Dict[str, Any], index: int
     ) -> Tuple[QWidget, List[Tuple[QWidget, float, int]]]:
+        """紧凑工具调用行：小字 + 细分隔线，整行可点击展开，不再用圆角气泡。"""
         p = self._palette
         row = QWidget()
         row.setObjectName("agentMessageRow")
@@ -4357,28 +4412,29 @@ class AgentChatWidget(QWidget):
         card.setObjectName("agentToolCard")
         card.setToolTip("点击展开 / 收起参数与结果")
         vbox = QVBoxLayout(card)
-        vbox.setContentsMargins(10, 8, 10, 8)
-        vbox.setSpacing(4)
+        vbox.setContentsMargins(0, 3, 0, 5)
+        vbox.setSpacing(1)
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.setSpacing(6)
+        header.setSpacing(4)
         chev_label = QLabel("▸")
+        chev_label.setFixedWidth(9)
         chev_label.setStyleSheet(
-            f"color: {p['muted']}; font-size: 12px; background: transparent; border: none;"
+            f"color: {p['muted']}; font-size: 9px; background: transparent; border: none;"
         )
-        name_label = QLabel(f"🔧 {entry.get('name', '')}")
+        name_label = QLabel(str(entry.get("name", "")))
         name_label.setStyleSheet(
-            f"color: {p['text']}; font-size: 11px; font-weight: 700; "
+            f"color: {p['text']}; font-size: 10px; font-weight: 600; "
             "background: transparent; border: none;"
         )
-        spinner = _ActivitySpinner(p, 13, card)
+        spinner = _ActivitySpinner(p, 10, card)
         status_icon = QLabel()
-        status_icon.setFixedSize(13, 13)
+        status_icon.setFixedSize(11, 11)
         status_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
         status_icon.setStyleSheet("background: transparent; border: none;")
         status_label = QLabel("")
         status_label.setStyleSheet(
-            f"color: {p['link']}; font-size: 11px; font-weight: 700; "
+            f"color: {p['muted']}; font-size: 10px; font-weight: 600; "
             "background: transparent; border: none;"
         )
         header.addWidget(chev_label)
@@ -4391,6 +4447,7 @@ class AgentChatWidget(QWidget):
 
         preview_label = QLabel("")
         preview_label.setWordWrap(True)
+        preview_label.setContentsMargins(13, 0, 0, 0)
         preview_label.setStyleSheet(
             f"color: {p['muted']}; font-size: 10px; "
             "background: transparent; border: none;"
@@ -4404,19 +4461,20 @@ class AgentChatWidget(QWidget):
         )
         args_label.setStyleSheet(
             f"background-color: {p['code_bg']}; color: {p['text']}; "
-            f"border: 1px solid {p['code_border']}; border-radius: 8px; "
-            "padding: 5px 7px; font-size: 10px; "
+            f"border: 1px solid {p['code_border']}; border-radius: 4px; "
+            "padding: 4px 6px; margin-left: 13px; font-size: 10px; "
             "font-family: Consolas, 'Cascadia Code', monospace;"
         )
         vbox.addWidget(args_label)
 
         summary_label = QLabel("")
         summary_label.setWordWrap(True)
+        summary_label.setContentsMargins(13, 0, 0, 0)
         summary_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
         summary_label.setStyleSheet(
-            f"color: {p['text']}; font-size: 11px; "
+            f"color: {p['muted']}; font-size: 10px; "
             "background: transparent; border: none;"
         )
         vbox.addWidget(summary_label)
@@ -4437,19 +4495,18 @@ class AgentChatWidget(QWidget):
         self._update_tool_card(refs, entry)
         card.clicked.connect(lambda idx=index: self._toggle_tool_entry(idx))
         hbox.addWidget(card, 1)
-        hbox.addStretch(1)
-        return row, [(card, 0.78, 0)]
+        return row, [(card, 1.0, 0)]
 
     def _update_tool_card(self, refs: Dict[str, Any], entry: Dict[str, Any]) -> None:
-        """原地更新工具卡片的状态/摘要/展开内容，不销毁卡片控件。"""
+        """原地更新工具调用行的状态/摘要/展开内容，不销毁控件。"""
         p = self._palette
         status, status_color = self._tool_status(entry)
         collapsed = bool(entry.get("collapsed", True))
         refs["chevron"].setText("▸" if collapsed else "▾")
-        refs["name"].setText(f"🔧 {entry.get('name', '')}")
+        refs["name"].setText(str(entry.get("name", "")))
         refs["status"].setText(status)
         refs["status"].setStyleSheet(
-            f"color: {status_color}; font-size: 11px; font-weight: 700; "
+            f"color: {status_color}; font-size: 10px; font-weight: 600; "
             "background: transparent; border: none;"
         )
         status_key = str(entry.get("status") or "")
@@ -4470,7 +4527,7 @@ class AgentChatWidget(QWidget):
                     "denied": ("circle-slash", p["warning"]),
                 }.get(status_key, ("circle-dot", p["muted"]))
                 status_icon.setPixmap(
-                    self._status_pixmap(icon_name, icon_color, 13)
+                    self._status_pixmap(icon_name, icon_color, 11)
                 )
         raw_summary = re.sub(
             r"\s+", " ", str(entry.get("summary") or "")
@@ -4809,12 +4866,13 @@ class AgentChatWidget(QWidget):
         if view is None:
             return False
         view.set_bubble_html(self._assistant_body_html(entry))
+        show_strip = (
+            bool(entry.get("streaming"))
+            and not str(entry.get("text") or "").strip()
+        )
+        self._sync_assistant_chrome(view, show_strip)
         strip = self._assistant_activity.get(idx)
         if strip is not None:
-            show_strip = (
-                bool(entry.get("streaming"))
-                and not str(entry.get("text") or "").strip()
-            )
             was_hidden = strip.isHidden()
             strip.setVisible(show_strip)
             strip.set_active(show_strip and self._running)
@@ -4827,6 +4885,27 @@ class AgentChatWidget(QWidget):
             if was_hidden == show_strip:
                 self.chat_browser.relayout()
         return True
+
+    def _sync_assistant_chrome(self, view: _BubbleTextView, thinking_only: bool) -> None:
+        """思考占位阶段去掉助手气泡（纯灰字），正文出现后恢复气泡。"""
+        bubble = getattr(view, "_bubble", None)
+        if bubble is None:
+            return
+        try:
+            if bool(bubble.property("thinkingOnly")) == bool(thinking_only):
+                return
+            bubble.setProperty("thinkingOnly", bool(thinking_only))
+            layout = bubble.layout()
+            if layout is not None:
+                if thinking_only:
+                    layout.setContentsMargins(2, 0, 0, 2)
+                else:
+                    layout.setContentsMargins(10, 7, 10, 7)
+            bubble.style().unpolish(bubble)
+            bubble.style().polish(bubble)
+            bubble.update()
+        except RuntimeError:
+            pass
 
     def _truncate_rows(self, new_count: int):
         """移除尾部行（如临时思考占位），保持其余行控件不变。"""
