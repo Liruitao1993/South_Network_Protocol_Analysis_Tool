@@ -13,12 +13,23 @@ import html
 import json
 import re
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from string import Template
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QEvent, QPoint, QTimer, Qt, QSize, QThread, QUrl, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QPoint,
+    QRectF,
+    QSize,
+    QThread,
+    QTimer,
+    Qt,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -27,6 +38,7 @@ from PySide6.QtGui import (
     QKeyEvent,
     QPainter,
     QPalette,
+    QPen,
     QPixmap,
     QTextDocument,
 )
@@ -89,6 +101,7 @@ _SLASH_COMMANDS: List[Tuple[str, str, bool]] = [
     ("/permission", "切换权限：/permission [ask|auto|readonly]", True),
     ("/file", "加载文本文件为附件：/file <路径>", True),
     ("/skill", "查看或指定技能：/skill [list|名称 问题]", True),
+    ("/experience", "查看或检索 agent.md 经验：/experience [list|search 词|show id|add 摘要]", True),
     ("/tool", "查看或直接调用工具：/tool [list|名称 JSON]", True),
     ("/new", "新建对话（/clear 等价）", False),
     ("/stop", "停止当前生成", False),
@@ -103,6 +116,7 @@ _SLASH_ALIASES: Dict[str, str] = {
     "ref": "/file",
     "skills": "/skill",
     "tools": "/tool",
+    "exp": "/experience",
 }
 
 #: 空态建议：点击后把示例提示词填入输入框（不自动发送，避免误触发 API 请求）
@@ -225,6 +239,7 @@ QLabel#agentStatus[running="true"] {
     background-color: $chip_bg;
     border-color: $chip_border;
 }
+QLabel#agentStatusElapsed { color: $muted; font-size: 10px; }
 QLabel#agentModelLabel { color: $muted; font-size: 11px; }
 QComboBox#agentModelCombo {
     background-color: $surface;
@@ -1230,8 +1245,13 @@ class AgentSettingsDialog(QDialog):
 
         self.memory_cb = QCheckBox("开启记忆")
         self.skills_cb = QCheckBox("开启技能")
+        self.agent_md_cb = QCheckBox("启用 agent.md 系统提示词与经验记录")
+        self.agent_md_auto_cb = QCheckBox("对话结束后自动总结经验并更新 agent.md")
+        self.agent_md_cb.toggled.connect(self.agent_md_auto_cb.setEnabled)
         form.addRow("", self.memory_cb)
         form.addRow("", self.skills_cb)
+        form.addRow("", self.agent_md_cb)
+        form.addRow("", self.agent_md_auto_cb)
         root.addLayout(form)
 
         btn_box = QDialogButtonBox(
@@ -1253,6 +1273,11 @@ class AgentSettingsDialog(QDialog):
         self.temperature_spin.setValue(temperature)
         self.memory_cb.setChecked(bool(cfg.get("memory_enabled", True)))
         self.skills_cb.setChecked(bool(cfg.get("skills_enabled", True)))
+        md_cfg = cfg.get("agent_md") if isinstance(cfg.get("agent_md"), dict) else {}
+        md_enabled = bool(md_cfg.get("enabled", True))
+        self.agent_md_cb.setChecked(md_enabled)
+        self.agent_md_auto_cb.setChecked(bool(md_cfg.get("auto_learn", True)))
+        self.agent_md_auto_cb.setEnabled(md_enabled)
 
         thinking_enabled = bool(cfg.get("thinking_enabled", False))
         thinking_level = str(cfg.get("thinking_level") or "medium").strip().lower()
@@ -1274,12 +1299,17 @@ class AgentSettingsDialog(QDialog):
     def result_config(self) -> Dict[str, Any]:
         cfg = copy.deepcopy(self._config)
         permission_mode = str(self.permission_combo.currentData() or "ask")
+        md_cfg = cfg.get("agent_md") if isinstance(cfg.get("agent_md"), dict) else {}
+        md_cfg = copy.deepcopy(md_cfg)
+        md_cfg["enabled"] = self.agent_md_cb.isChecked()
+        md_cfg["auto_learn"] = self.agent_md_auto_cb.isChecked()
         cfg.update(
             {
                 "system_prompt_extra": self.prompt_edit.toPlainText().strip(),
                 "temperature": self.temperature_spin.value(),
                 "memory_enabled": self.memory_cb.isChecked(),
                 "skills_enabled": self.skills_cb.isChecked(),
+                "agent_md": md_cfg,
                 "thinking_enabled": self.thinking_cb.isChecked(),
                 "thinking_level": str(self.thinking_level_combo.currentData() or "medium"),
                 "permission_mode": permission_mode,
@@ -1305,6 +1335,132 @@ class AgentSettingsDialog(QDialog):
 # 圆角气泡 / 卡片式对话区（QTextDocument 不支持 border-radius，
 # 因此用 QFrame 卡片承载每条消息，确保圆角真实生效）
 # ═══════════════════════════════════════════════════════════
+
+class _ActivitySpinner(QWidget):
+    """轻量活动指示器：空闲画小圆环，运行态由主定时器推进旋转弧。
+
+    不自带 QTimer，避免同一时刻创建多个定时器；由 ``AgentChatWidget``
+    的 80ms 活动定时器统一调用 ``advance()``。空闲时不重绘、不占 CPU。
+    """
+
+    def __init__(
+        self,
+        palette: Optional[Dict[str, str]] = None,
+        size: int = 14,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self._size = max(8, int(size))
+        self.setFixedSize(self._size, self._size)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setStyleSheet("background: transparent; border: none;")
+        self._frame = 0
+        self._active = False
+        pal = palette if palette is not None else _agent_palette(False)
+        self._active_color = QColor(
+            pal.get("link") or pal.get("accent") or "#60a5fa"
+        )
+        self._idle_color = QColor(pal.get("muted") or "#94a3b8")
+
+    @property
+    def frame(self) -> int:
+        return self._frame
+
+    def set_palette(self, palette: Dict[str, str]) -> None:
+        self._active_color = QColor(
+            palette.get("link") or palette.get("accent") or "#60a5fa"
+        )
+        self._idle_color = QColor(palette.get("muted") or "#94a3b8")
+        self.update()
+
+    def set_active(self, active: bool) -> None:
+        active = bool(active)
+        if active == self._active:
+            return
+        self._active = active
+        if not active:
+            self._frame = 0
+        self.update()
+
+    def is_active(self) -> bool:
+        return self._active
+
+    def advance(self) -> None:
+        if not self._active:
+            return
+        self._frame = (self._frame + 1) % 12
+        self.update()
+
+    def paintEvent(self, event):  # noqa: N802 - Qt 接口
+        painter = QPainter(self)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            if self._active:
+                pen = QPen(self._active_color, max(1.6, self._size * 0.15))
+                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+                painter.setPen(pen)
+                inset = self._size * 0.16
+                rect = QRectF(
+                    inset,
+                    inset,
+                    self._size - 2 * inset,
+                    self._size - 2 * inset,
+                )
+                start_angle = int((-self._frame * 30) * 16)
+                painter.drawArc(rect, start_angle, int(260 * 16))
+            else:
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(self._idle_color)
+                radius = max(1.6, self._size * 0.18)
+                center = self.rect().center()
+                painter.drawEllipse(
+                    QRectF(
+                        center.x() - radius,
+                        center.y() - radius,
+                        radius * 2,
+                        radius * 2,
+                    )
+                )
+        finally:
+            painter.end()
+
+
+class _ThinkingActivityStrip(QWidget):
+    """助手气泡内的活动条：旋转图标 + 阶段文案 + 已用时间。"""
+
+    def __init__(self, palette: Dict[str, str], parent=None):
+        super().__init__(parent)
+        self.setObjectName("agentThinkingStrip")
+        self.setStyleSheet(
+            "QWidget#agentThinkingStrip { background: transparent; }"
+        )
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        self.spinner = _ActivitySpinner(palette, 14, self)
+        layout.addWidget(self.spinner, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.text_label = QLabel("正在思考…")
+        self.text_label.setStyleSheet(
+            f"color: {palette['muted']}; font-size: 12px; "
+            "background: transparent; border: none;"
+        )
+        layout.addWidget(self.text_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.elapsed_label = QLabel("")
+        self.elapsed_label.setStyleSheet(
+            f"color: {palette['muted']}; font-size: 10px; "
+            "background: transparent; border: none;"
+        )
+        self.elapsed_label.setMinimumWidth(42)
+        layout.addWidget(self.elapsed_label, 0, Qt.AlignmentFlag.AlignVCenter)
+        layout.addStretch(1)
+
+    def set_active(self, active: bool) -> None:
+        self.spinner.set_active(active)
+
+    def advance(self) -> None:
+        self.spinner.advance()
+
 
 class _BubbleTextView(QTextBrowser):
     """助手气泡内的 Markdown 渲染视图：透明背景、宽度自适应、无滚动条。"""
@@ -1351,8 +1507,12 @@ class _BubbleTextView(QTextBrowser):
         self._sync_geometry()
 
     def set_bubble_html(self, html_text: str):
-        self.setHtml(str(html_text or ""))
-        self._sync_geometry()
+        self.setUpdatesEnabled(False)
+        try:
+            self.setHtml(str(html_text or ""))
+            self._sync_geometry()
+        finally:
+            self.setUpdatesEnabled(True)
 
     def wheelEvent(self, event):
         # 气泡内部不滚动，滚轮交还给外层对话滚动区
@@ -1410,6 +1570,7 @@ class ChatTranscriptView(QScrollArea):
         self._layout.setSpacing(10)
         self._layout.addStretch(1)
         self.setWidget(self._container)
+        self._rows: List[QWidget] = []
         self._width_items: List[Tuple[QWidget, float, int]] = []
         self._width_timer = QTimer(self)
         self._width_timer.setSingleShot(True)
@@ -1423,33 +1584,27 @@ class ChatTranscriptView(QScrollArea):
                 return ""
         return ""
 
-    def set_rows(
-        self,
-        rows: List[QWidget],
-        width_items: Optional[List[Tuple[QWidget, float, int]]] = None,
-    ):
+    def _clear_rows(self):
         while self._layout.count() > 1:
             item = self._layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
-        self._width_items = list(width_items or [])
-        for row in rows:
-            self._layout.insertWidget(self._layout.count() - 1, row)
-            row.show()
-        self.apply_widths()
+        self._rows = []
+        self._width_items = []
+
+    def _sync_container(self):
         try:
             self._layout.invalidate()
             self._layout.activate()
             self._container.adjustSize()
         except RuntimeError:
             pass
-        self._width_timer.start(0)
 
-    def apply_widths(self):
+    def _apply_widths_to(self, items: List[Tuple[QWidget, float, int]]):
         avail = max(240, self.viewport().width() - 24)
-        for widget, ratio, extra in list(self._width_items):
+        for widget, ratio, extra in list(items):
             try:
                 if isinstance(widget, _BubbleTextView):
                     widget.set_max_width(int(avail * ratio) - extra)
@@ -1457,6 +1612,110 @@ class ChatTranscriptView(QScrollArea):
                     widget.setMaximumWidth(int(avail * ratio))
             except RuntimeError:
                 pass
+
+    def set_rows(
+        self,
+        rows: List[QWidget],
+        width_items: Optional[List[Tuple[QWidget, float, int]]] = None,
+    ):
+        self._clear_rows()
+        self._rows = list(rows)
+        self._width_items = list(width_items or [])
+        for row in rows:
+            self._layout.insertWidget(self._layout.count() - 1, row)
+            row.show()
+        self.apply_widths()
+        self._sync_container()
+        self._width_timer.start(0)
+
+    def append_rows(
+        self,
+        rows: List[QWidget],
+        row_specs: Optional[List[List[Tuple[QWidget, float, int]]]] = None,
+    ):
+        """只向尾部追加新行，不清空/重建已有行（防止交互时整块对话区闪烁）。"""
+        if not rows:
+            return
+        new_items: List[Tuple[QWidget, float, int]] = []
+        for idx, row in enumerate(rows):
+            self._layout.insertWidget(self._layout.count() - 1, row)
+            row.show()
+            if row_specs is not None and idx < len(row_specs):
+                new_items.extend(row_specs[idx] or [])
+        self._rows.extend(rows)
+        if new_items:
+            self._width_items.extend(new_items)
+            self._apply_widths_to(new_items)
+        self._sync_container()
+
+    @staticmethod
+    def _widget_in_row(widget: Optional[QWidget], row: Optional[QWidget]) -> bool:
+        current = widget
+        while current is not None:
+            if current is row:
+                return True
+            current = current.parentWidget()
+        return False
+
+    def remove_rows_from(self, index: int) -> None:
+        """移除尾部行（用于撤回临时“思考中”占位行），不重建其余行。"""
+        index = max(0, min(int(index), len(self._rows)))
+        removed = self._rows[index:]
+        if not removed:
+            return
+        self._width_items = [
+            item
+            for item in self._width_items
+            if not any(self._widget_in_row(item[0], row) for row in removed)
+        ]
+        for row in removed:
+            try:
+                self._layout.removeWidget(row)
+                row.setParent(None)
+                row.deleteLater()
+            except RuntimeError:
+                pass
+        self._rows = self._rows[:index]
+        self._sync_container()
+
+    def replace_row(
+        self,
+        index: int,
+        row: QWidget,
+        spec: Optional[List[Tuple[QWidget, float, int]]] = None,
+    ) -> None:
+        """原地替换单行（条目类型变化时使用），其余行对象保持不变。"""
+        if not (0 <= index < len(self._rows)):
+            return
+        old = self._rows[index]
+        self._width_items = [
+            item
+            for item in self._width_items
+            if not self._widget_in_row(item[0], old)
+        ]
+        try:
+            self._layout.removeWidget(old)
+        except RuntimeError:
+            pass
+        self._layout.insertWidget(index, row)
+        row.show()
+        self._rows[index] = row
+        if spec:
+            self._width_items.extend(spec)
+            self._apply_widths_to(spec)
+        try:
+            old.setParent(None)
+            old.deleteLater()
+        except RuntimeError:
+            pass
+        self._sync_container()
+
+    def relayout(self):
+        """已有行内容/显隐变化后刷新容器布局，不销毁任何子控件。"""
+        self._sync_container()
+
+    def apply_widths(self):
+        self._apply_widths_to(self._width_items)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1488,6 +1747,14 @@ class AgentChatWidget(QWidget):
         self._history: List[Dict[str, Any]] = []
         self._entries: List[Dict[str, Any]] = []
         self._assistant_views: Dict[int, _BubbleTextView] = {}
+        self._assistant_activity: Dict[int, _ThinkingActivityStrip] = {}
+        self._tool_cards: Dict[int, Dict[str, Any]] = {}
+        self._row_widgets: List[QWidget] = []
+        self._row_width_specs: List[List[Tuple[QWidget, float, int]]] = []
+        self._row_entries: List[Dict[str, Any]] = []
+        self._row_fingerprints: List[Any] = []
+        self._rendered_dark: Optional[bool] = None
+        self._empty_state_shown: bool = False
         self._run_token = 0
         self._run_errors: List[str] = []
         self._running = False
@@ -1508,12 +1775,21 @@ class AgentChatWidget(QWidget):
         self._thinking_enabled = False
         self._thinking_level = "medium"
         self._permission_mode = "ask"
+        self._run_started_at: Optional[float] = None
+        self._status_pixmap_cache: Dict[Tuple[str, str, int], QPixmap] = {}
 
         self._build_ui()
         self._stream_timer = QTimer(self)
         self._stream_timer.setSingleShot(True)
         self._stream_timer.setInterval(33)
         self._stream_timer.timeout.connect(self._flush_stream_render)
+        self._activity_timer = QTimer(self)
+        self._activity_timer.setInterval(80)
+        self._activity_timer.timeout.connect(self._on_activity_tick)
+        self._thinking_timer = QTimer(self)
+        self._thinking_timer.setSingleShot(True)
+        self._thinking_timer.setInterval(120)
+        self._thinking_timer.timeout.connect(self._on_thinking_timer)
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setInterval(16)
         self._scroll_timer.timeout.connect(self._on_scroll_tick)
@@ -1531,10 +1807,24 @@ class AgentChatWidget(QWidget):
             self._on_confirm_requested,
             Qt.ConnectionType.QueuedConnection,
         )
+        self._ensure_agent_md_on_startup()
         self._load_agent_preferences()
         self.refresh_models()
         self._set_running(False)
         self.restyle_for_theme(False)
+
+    def _ensure_agent_md_on_startup(self) -> None:
+        """启动时加载 agent.md；缺失则自动创建默认模板。"""
+        try:
+            from agent_core import ensure_agent_md
+
+            cfg = self._load_agent_config_safe()
+            md_cfg = cfg.get("agent_md") if isinstance(cfg, dict) else None
+            if isinstance(md_cfg, dict) and md_cfg.get("enabled", True) is False:
+                return
+            ensure_agent_md(config=cfg if isinstance(cfg, dict) else None)
+        except Exception:
+            pass
 
     # ── UI 构建 ─────────────────────────────────────────────
     def _build_ui(self):
@@ -1760,9 +2050,16 @@ class AgentChatWidget(QWidget):
         footer_row = QHBoxLayout()
         footer_row.setContentsMargins(4, 0, 4, 0)
         footer_row.setSpacing(8)
+        self.status_spinner = _ActivitySpinner(self._palette, 14)
+        footer_row.addWidget(self.status_spinner, 0, Qt.AlignmentFlag.AlignVCenter)
         self.status_label = QLabel("就绪")
         self.status_label.setObjectName("agentStatus")
         footer_row.addWidget(self.status_label)
+        self.status_elapsed = QLabel("")
+        self.status_elapsed.setObjectName("agentStatusElapsed")
+        self.status_elapsed.setMinimumWidth(44)
+        self.status_elapsed.setVisible(False)
+        footer_row.addWidget(self.status_elapsed, 0, Qt.AlignmentFlag.AlignVCenter)
         footer_row.addStretch(1)
         self.footer_hint = QLabel("Enter 发送 · Shift+Enter 换行 · / 命令")
         self.footer_hint.setObjectName("agentFooterHint")
@@ -2030,6 +2327,7 @@ class AgentChatWidget(QWidget):
         self.input_edit.setFocus()
 
     def _set_running(self, running: bool):
+        was_running = self._running
         self._running = bool(running)
         enabled = not self._running
         self.input_edit.setEnabled(enabled)
@@ -2054,13 +2352,83 @@ class AgentChatWidget(QWidget):
                 style.polish(self.status_label)
         except Exception:
             pass
+        try:
+            if self._running:
+                if not was_running:
+                    self._run_started_at = time.monotonic()
+                self.status_elapsed.setVisible(True)
+                self.status_elapsed.setText(self._elapsed_text())
+                self.status_spinner.set_active(True)
+                if not self._activity_timer.isActive():
+                    self._activity_timer.start()
+            else:
+                self._run_started_at = None
+                self._activity_timer.stop()
+                self.status_spinner.set_active(False)
+                self.status_elapsed.setText("")
+                self.status_elapsed.setVisible(False)
+                for refs in list(self._tool_cards.values()):
+                    spinner = refs.get("spinner")
+                    if spinner is not None:
+                        spinner.set_active(False)
+                for strip in list(self._assistant_activity.values()):
+                    if strip is not None:
+                        strip.set_active(False)
+        except Exception:
+            pass
+
+    # ── 活动状态动效 ────────────────────────────────────────
+    def _elapsed_text(self) -> str:
+        if self._run_started_at is None:
+            return ""
+        seconds = max(0.0, time.monotonic() - self._run_started_at)
+        if seconds < 60:
+            return f"{seconds:.1f}s"
+        if seconds < 3600:
+            return f"{int(seconds // 60)}m{int(seconds % 60):02d}s"
+        return f"{int(seconds // 3600)}h{int((seconds % 3600) // 60):02d}m"
+
+    def _on_activity_tick(self):
+        if self._closing:
+            return
+        try:
+            self.status_spinner.advance()
+        except RuntimeError:
+            return
+        elapsed = self._elapsed_text()
+        if self._running and self.status_elapsed.text() != elapsed:
+            self.status_elapsed.setText(elapsed)
+        for refs in list(self._tool_cards.values()):
+            spinner = refs.get("spinner")
+            if spinner is not None:
+                try:
+                    spinner.advance()
+                except RuntimeError:
+                    pass
+        for strip in list(self._assistant_activity.values()):
+            if strip is None:
+                continue
+            try:
+                strip.advance()
+                if (
+                    strip.spinner.is_active()
+                    and strip.elapsed_label.text() != elapsed
+                ):
+                    strip.elapsed_label.setText(elapsed)
+            except RuntimeError:
+                pass
 
     # ── 主题 ────────────────────────────────────────────────
     def restyle_for_theme(self, dark: bool = False):
         """按当前主题切换整体配色（主窗口主题切换 / 创建时调用）。"""
         self._dark = bool(dark)
         self._palette = _agent_palette(self._dark)
+        self._status_pixmap_cache = {}
         self.setStyleSheet(_agent_qss(self._palette))
+        try:
+            self.status_spinner.set_palette(self._palette)
+        except Exception:
+            pass
         try:
             pal = self.input_edit.palette()
             pal.setColor(
@@ -2127,6 +2495,7 @@ class AgentChatWidget(QWidget):
         if self._running or self._closing:
             return
         self._cancel_stream_render()
+        self._cancel_thinking_timer()
         try:
             if hasattr(self, "_scroll_timer"):
                 self._scroll_timer.stop()
@@ -2145,6 +2514,8 @@ class AgentChatWidget(QWidget):
         self._refresh_skill_chip()
         self._refresh_context_usage()
         self.status_label.setText("就绪")
+        self.status_elapsed.setText("")
+        self.status_elapsed.setVisible(False)
         self._persist_chat_log("clear", "新建对话")
         self._render_conversation()
         self.input_edit.setFocus()
@@ -2152,6 +2523,7 @@ class AgentChatWidget(QWidget):
     def stop(self):
         if not self._running:
             return
+        self._cancel_thinking_timer()
         if self._direct_tool_worker is not None:
             self._direct_tool_worker.stop()
             self.status_label.setText("工具执行中…")
@@ -2222,17 +2594,24 @@ class AgentChatWidget(QWidget):
             if err is not None:
                 return ""
         try:
-            from agent_core import build_system_prompt, MemoryStore, SkillRegistry
+            from agent_core import AgentMdStore, build_system_prompt, MemoryStore, SkillRegistry
 
             skills = SkillRegistry().list_skills() if config.get("skills_enabled", True) else []
             tools = self._get_builtin_tools() if config.get("skills_enabled", True) else []
             memory = MemoryStore() if config.get("memory_enabled", True) else None
+            md_cfg = config.get("agent_md") if isinstance(config.get("agent_md"), dict) else {}
+            agent_md = (
+                AgentMdStore.from_config(config)
+                if md_cfg.get("enabled", True) is not False
+                else False
+            )
             return build_system_prompt(
                 config=config,
                 skills=skills,
                 context=self._current_context(),
                 tools=tools,
                 memory=memory,
+                agent_md=agent_md,
             )
         except Exception:
             return ""
@@ -2260,6 +2639,13 @@ class AgentChatWidget(QWidget):
             tools = self._get_builtin_tools()
         except Exception:
             tools = []
+        agent_md_status: Dict[str, Any] = {}
+        try:
+            from agent_core import AgentMdStore
+
+            agent_md_status = AgentMdStore.from_config(config).status()
+        except Exception:
+            agent_md_status = {}
         return {
             "profile": profile,
             "model": model,
@@ -2276,6 +2662,7 @@ class AgentChatWidget(QWidget):
             "thinking_level": self._thinking_level,
             "permission_mode": self._permission_mode,
             "system_prompt": system_prompt,
+            "agent_md": agent_md_status,
             "context": self._current_context(),
             "last_usage": copy.deepcopy(self._last_usage)
             if isinstance(self._last_usage, dict)
@@ -2364,6 +2751,17 @@ class AgentChatWidget(QWidget):
                 lines.append(str(ctx))
         else:
             lines.append("（空）")
+        md_status = snap.get("agent_md") if isinstance(snap.get("agent_md"), dict) else {}
+        if md_status:
+            lines.extend([
+                "",
+                "【Agent 经验文件（agent.md）】",
+                f"路径：{md_status.get('path', '—')}",
+                f"大小：{md_status.get('chars', 0)} / {md_status.get('max_chars', 0)} 字符",
+                f"经验条目：{md_status.get('experience_count', 0)} 条"
+                f"（内联 {md_status.get('inline_count', 0)} / 经验库 {md_status.get('external_count', 0)}）",
+                f"经验库目录：{md_status.get('experience_dir', '—')}",
+            ])
         lines.extend([
             "",
             "【交互日志】",
@@ -2763,18 +3161,121 @@ class AgentChatWidget(QWidget):
             self._append_info(f"技能命令失败：{exc}")
             return True, None
 
+    def _slash_experience(self, args: str) -> Tuple[bool, Optional[str]]:
+        arg = str(args or "").strip()
+        try:
+            from agent_core import AgentMdStore
+
+            cfg = self._load_agent_config_safe()
+            store = AgentMdStore.from_config(cfg)
+            store.ensure()
+            if not arg or arg.lower() in ("list", "ls"):
+                status = store.status()
+                items = store.list_experiences(limit=30)
+                lines = [
+                    "### agent.md 经验库",
+                    "",
+                    f"- 文件：`{status['path']}`",
+                    f"- 大小：{status['chars']} / {status['max_chars']} 字符",
+                    f"- 经验条目：{status['experience_count']} 条"
+                    f"（内联 {status['inline_count']} / 经验库 {status['external_count']}）",
+                ]
+                if not items:
+                    lines.append("\n_暂无经验记录。_")
+                else:
+                    lines.extend(["", "| ID | 摘要 | 标签 | 位置 |", "| --- | --- | --- | --- |"])
+                    for e in items:
+                        loc = "经验库" if e.get("external") else "内联"
+                        lines.append(
+                            f"| `{_md_cell(e.get('id', ''))}` | {_md_cell(e.get('summary', ''))} | "
+                            f"{_md_cell('、'.join(e.get('tags') or []))} | {loc} |"
+                        )
+                lines.extend([
+                    "",
+                    "用法：`/experience search <关键词>`、`/experience show <id>`、"
+                    "`/experience add <摘要>`。",
+                ])
+                self._append_assistant_text("\n".join(lines))
+                return True, None
+            parts = arg.split(None, 1)
+            sub = parts[0].lower()
+            rest = parts[1].strip() if len(parts) > 1 else ""
+            if sub == "search":
+                if not rest:
+                    self._append_info("用法：/experience search <关键词>")
+                    return True, None
+                hits = store.search(rest, limit=8)
+                if not hits:
+                    self._append_assistant_text(f"未检索到与「{rest}」相关的经验。")
+                    return True, None
+                lines = [f"### 经验检索：{rest}", "", "| ID | 摘要 | 标签 |", "| --- | --- | --- |"]
+                for h in hits:
+                    lines.append(
+                        f"| `{_md_cell(h.get('id', ''))}` | {_md_cell(h.get('summary', ''))} | "
+                        f"{_md_cell('、'.join(h.get('tags') or []))} |"
+                    )
+                lines.append("\n查看详情：`/experience show <id>`")
+                self._append_assistant_text("\n".join(lines))
+                return True, None
+            if sub == "show":
+                if not rest:
+                    self._append_info("用法：/experience show <id>")
+                    return True, None
+                item = store.get_experience(rest)
+                if item is None:
+                    self._append_info(f"未找到经验：{rest}")
+                    return True, None
+                lines = [
+                    f"### [{item.get('id')}] {item.get('summary')}",
+                    "",
+                    f"- 标签：{'、'.join(item.get('tags') or []) or '无'}",
+                    f"- 触发词：{'、'.join(item.get('triggers') or []) or '无'}",
+                    f"- 位置：{'经验库 ' + str(item.get('detail_file') or '') if item.get('external') else 'agent.md 内联'}",
+                    f"- 更新时间：{item.get('updated', '')}",
+                    "",
+                    str(item.get("detail") or "（无详情）"),
+                ]
+                self._append_assistant_text("\n".join(lines))
+                return True, None
+            if sub == "add":
+                if not rest:
+                    self._append_info("用法：/experience add <摘要>")
+                    return True, None
+                res = store.record_experience(summary=rest, source="manual")
+                item = res.get("item") or {}
+                self._append_info(
+                    f"已记录经验 [{item.get('id', '')}]：{item.get('summary', '')}"
+                    + ("（已分层压缩到经验库）" if res.get("compacted") else "")
+                )
+                self._refresh_context_usage()
+                return True, None
+            self._append_info("用法：/experience [list|search <词>|show <id>|add <摘要>]")
+            return True, None
+        except Exception as exc:  # noqa: BLE001
+            self._append_info(f"经验命令失败：{exc}")
+            return True, None
+
     def _get_builtin_tools(self) -> List[Any]:
         if self._builtin_tools_cache is not None:
             return list(self._builtin_tools_cache)
         tools: List[Any] = []
         try:
-            from agent_core import MemoryStore, SkillRegistry, build_builtin_tools
+            from agent_core import AgentMdStore, MemoryStore, SkillRegistry, build_builtin_tools
 
             cfg = self._load_agent_config_safe()
             memory = MemoryStore() if cfg.get("memory_enabled", True) else None
             skills = SkillRegistry() if cfg.get("skills_enabled", True) else None
+            md_cfg = cfg.get("agent_md") if isinstance(cfg.get("agent_md"), dict) else {}
+            agent_md = (
+                AgentMdStore.from_config(cfg)
+                if md_cfg.get("enabled", True) is not False
+                else None
+            )
             tools = build_builtin_tools(
-                memory=memory, skills=skills, include_agent_tools=True
+                memory=memory,
+                skills=skills,
+                include_agent_tools=True,
+                agent_md=agent_md,
             )
         except Exception:
             try:
@@ -3072,10 +3573,85 @@ class AgentChatWidget(QWidget):
             return self._slash_file(args), None
         if cmd == "/skill":
             return self._slash_skill(args)
+        if cmd == "/experience":
+            return self._slash_experience(args)
         if cmd == "/tool":
             return self._slash_tool(args), None
         self._append_info(f"未知命令：/{cmd.lstrip('/')}（输入 /help 查看全部命令）")
         return True, None
+
+    # ── 思考占位与活动状态 ──────────────────────────────────
+    def _append_thinking_placeholder(self, run_id: Optional[int] = None):
+        if self._entries:
+            last = self._entries[-1]
+            if (
+                last.get("kind") == "assistant"
+                and last.get("streaming")
+                and not str(last.get("text") or "").strip()
+            ):
+                return
+        self._entries.append(
+            {
+                "kind": "assistant",
+                "text": "",
+                "streaming": True,
+                "placeholder": True,
+                "run": self._run_token if run_id is None else run_id,
+            }
+        )
+
+    def _drop_thinking_placeholder(self) -> bool:
+        """移除末尾尚未产出内容的思考占位条目；返回是否发生移除。"""
+        changed = False
+        while (
+            self._entries
+            and self._entries[-1].get("kind") == "assistant"
+            and self._entries[-1].get("streaming")
+            and not str(self._entries[-1].get("text") or "").strip()
+        ):
+            self._entries.pop()
+            changed = True
+        return changed
+
+    def _cancel_thinking_timer(self):
+        try:
+            self._thinking_timer.stop()
+        except Exception:
+            pass
+
+    def _schedule_thinking_placeholder(self, delay_ms: int = 120):
+        if self._closing or not self._running:
+            return
+        try:
+            self._thinking_timer.start(max(0, int(delay_ms)))
+        except Exception:
+            pass
+
+    def _on_thinking_timer(self):
+        if self._closing or not self._running:
+            return
+        if (
+            self._entries
+            and self._entries[-1].get("kind") == "assistant"
+            and self._entries[-1].get("streaming")
+        ):
+            return
+        self._append_thinking_placeholder(self._run_token)
+        self._render_conversation()
+
+    def _status_pixmap(self, name: str, color: str, size: int = 13) -> QPixmap:
+        key = (name, color, int(size))
+        cached = self._status_pixmap_cache.get(key)
+        if cached is not None and not cached.isNull():
+            return cached
+        try:
+            import app_icons
+
+            pixmap = app_icons.render_pixmap(name, int(size), color)
+        except Exception:
+            pixmap = QPixmap()
+        self._status_pixmap_cache[key] = pixmap
+        return pixmap
 
     # ── 发送 ────────────────────────────────────────────────
     def send_message(self):
@@ -3159,9 +3735,11 @@ class AgentChatWidget(QWidget):
         self._refresh_skill_chip()
 
         self._cancel_stream_render()
+        self._cancel_thinking_timer()
         self._auto_scroll_enabled = True
         self.status_label.setText("正在思考…")
         self._set_running(True)
+        self._append_thinking_placeholder(run_id)
         self._refresh_context_usage()
         self._render_conversation()
 
@@ -3270,6 +3848,7 @@ class AgentChatWidget(QWidget):
             return
 
         if event_type == "assistant_delta":
+            self._cancel_thinking_timer()
             piece = str(event.get("text") or "")
             if piece:
                 if (
@@ -3292,6 +3871,7 @@ class AgentChatWidget(QWidget):
 
         if event_type == "assistant_complete":
             self._cancel_stream_render()
+            self._cancel_thinking_timer()
             content = str(event.get("content") or "")
             last = self._entries[-1] if self._entries else None
             if (
@@ -3318,6 +3898,8 @@ class AgentChatWidget(QWidget):
 
         if event_type == "tool_call":
             self._cancel_stream_render()
+            self._cancel_thinking_timer()
+            self._drop_thinking_placeholder()
             name = str(event.get("name") or "unknown")
             self._entries.append(
                 {
@@ -3342,6 +3924,8 @@ class AgentChatWidget(QWidget):
 
         if event_type == "tool_denied":
             self._cancel_stream_render()
+            self._cancel_thinking_timer()
+            self._drop_thinking_placeholder()
             name = str(event.get("name") or "unknown")
             deny_summary = (
                 "只读模式禁止写操作，工具未运行"
@@ -3369,11 +3953,14 @@ class AgentChatWidget(QWidget):
                 "tool_denied", name, summary=deny_summary, reason=event.get("reason")
             )
             self.status_label.setText("正在思考…")
+            self._schedule_thinking_placeholder()
             self._render_conversation()
             return
 
         if event_type == "tool_result":
             self._cancel_stream_render()
+            self._cancel_thinking_timer()
+            self._drop_thinking_placeholder()
             name = str(event.get("name") or "unknown")
             tool_id = str(event.get("id") or "")
             entry = self._find_tool_entry(tool_id=tool_id, name=name)
@@ -3405,28 +3992,36 @@ class AgentChatWidget(QWidget):
                 "tool_result", name, ok=ok, summary=entry["summary"]
             )
             self.status_label.setText("正在思考…")
+            self._schedule_thinking_placeholder()
             self._render_conversation()
             return
 
         if event_type == "final":
             self._cancel_stream_render()
+            self._cancel_thinking_timer()
             content = str(event.get("content") or "")
             if content:
                 self._apply_final_content(content)
-                self._render_conversation()
+            self._drop_thinking_placeholder()
+            self._render_conversation()
             return
 
         if event_type == "error":
             self._cancel_stream_render()
+            self._cancel_thinking_timer()
+            self._drop_thinking_placeholder()
             message = str(event.get("message") or event.get("error") or "未知错误")
             if message not in self._run_errors:
                 self._append_error(message)
                 self._run_errors.append(message)
+            else:
                 self._render_conversation()
             return
 
         if event_type == "cancelled":
             self._cancel_stream_render()
+            self._cancel_thinking_timer()
+            self._drop_thinking_placeholder()
             if not any(
                 e.get("kind") == "info" and e.get("text") == "已停止生成"
                 for e in self._entries
@@ -3476,6 +4071,7 @@ class AgentChatWidget(QWidget):
         if self._closing:
             return
         self._cancel_stream_render()
+        self._cancel_thinking_timer()
         if not isinstance(result, dict):
             result = {
                 "ok": False,
@@ -3491,11 +4087,13 @@ class AgentChatWidget(QWidget):
             if content:
                 self._apply_final_content(content)
                 self._persist_chat_log("assistant", content)
+            self._drop_thinking_placeholder()
             messages = result.get("messages")
             if isinstance(messages, list):
                 self._history = copy.deepcopy(messages)
             self.status_label.setText("就绪")
         else:
+            self._drop_thinking_placeholder()
             error = str(result.get("error") or "请求失败")
             if error.strip().lower() == "cancelled":
                 if not any(
@@ -3587,9 +4185,11 @@ class AgentChatWidget(QWidget):
         text = str(entry.get("text") or "")
         if text:
             body = render_markdown(text)
+        elif entry.get("streaming"):
+            body = ""
         else:
-            body = f'<p style="color: {p["muted"]}; margin: 0;"><i>正在思考…</i></p>'
-        if entry.get("streaming"):
+            body = f'<p style="color: {p["muted"]}; margin: 0;"><i>（无内容）</i></p>'
+        if entry.get("streaming") and text:
             body += f'<span style="color: {p["accent"]}; font-size: 11px;"> ▍</span>'
         return body
 
@@ -3719,11 +4319,25 @@ class AgentChatWidget(QWidget):
         bubble.setObjectName("agentAssistantBubble")
         vbox = QVBoxLayout(bubble)
         vbox.setContentsMargins(11, 8, 11, 8)
-        vbox.setSpacing(0)
+        vbox.setSpacing(4)
+        strip = _ThinkingActivityStrip(p, bubble)
+        vbox.addWidget(strip)
         view = _BubbleTextView(p)
         view.anchorClicked.connect(self._on_anchor_clicked)
         view.set_bubble_html(self._assistant_body_html(entry))
         vbox.addWidget(view)
+        try:
+            view._activity_strip = strip
+        except Exception:
+            pass
+        show_strip = (
+            bool(entry.get("streaming"))
+            and not str(entry.get("text") or "").strip()
+        )
+        strip.setVisible(show_strip)
+        strip.set_active(show_strip and self._running)
+        if show_strip:
+            strip.elapsed_label.setText(self._elapsed_text())
         layout.addWidget(self._avatar_label("assistant"), 0, Qt.AlignmentFlag.AlignTop)
         layout.addWidget(bubble, 0, Qt.AlignmentFlag.AlignTop)
         layout.addStretch(1)
@@ -3745,13 +4359,10 @@ class AgentChatWidget(QWidget):
         vbox = QVBoxLayout(card)
         vbox.setContentsMargins(10, 8, 10, 8)
         vbox.setSpacing(4)
-        status, status_color = self._tool_status(entry)
-        collapsed = bool(entry.get("collapsed", True))
-        chevron = "▸" if collapsed else "▾"
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(6)
-        chev_label = QLabel(chevron)
+        chev_label = QLabel("▸")
         chev_label.setStyleSheet(
             f"color: {p['muted']}; font-size: 12px; background: transparent; border: none;"
         )
@@ -3760,60 +4371,126 @@ class AgentChatWidget(QWidget):
             f"color: {p['text']}; font-size: 11px; font-weight: 700; "
             "background: transparent; border: none;"
         )
-        status_label = QLabel(status)
+        spinner = _ActivitySpinner(p, 13, card)
+        status_icon = QLabel()
+        status_icon.setFixedSize(13, 13)
+        status_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        status_icon.setStyleSheet("background: transparent; border: none;")
+        status_label = QLabel("")
         status_label.setStyleSheet(
-            f"color: {status_color}; font-size: 11px; font-weight: 700; "
+            f"color: {p['link']}; font-size: 11px; font-weight: 700; "
             "background: transparent; border: none;"
         )
         header.addWidget(chev_label)
         header.addWidget(name_label)
+        header.addWidget(spinner, 0, Qt.AlignmentFlag.AlignVCenter)
+        header.addWidget(status_icon, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addWidget(status_label)
         header.addStretch(1)
         vbox.addLayout(header)
+
+        preview_label = QLabel("")
+        preview_label.setWordWrap(True)
+        preview_label.setStyleSheet(
+            f"color: {p['muted']}; font-size: 10px; "
+            "background: transparent; border: none;"
+        )
+        vbox.addWidget(preview_label)
+
+        args_label = QLabel("")
+        args_label.setWordWrap(True)
+        args_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        args_label.setStyleSheet(
+            f"background-color: {p['code_bg']}; color: {p['text']}; "
+            f"border: 1px solid {p['code_border']}; border-radius: 8px; "
+            "padding: 5px 7px; font-size: 10px; "
+            "font-family: Consolas, 'Cascadia Code', monospace;"
+        )
+        vbox.addWidget(args_label)
+
+        summary_label = QLabel("")
+        summary_label.setWordWrap(True)
+        summary_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        summary_label.setStyleSheet(
+            f"color: {p['text']}; font-size: 11px; "
+            "background: transparent; border: none;"
+        )
+        vbox.addWidget(summary_label)
+
+        refs = {
+            "row": row,
+            "card": card,
+            "chevron": chev_label,
+            "name": name_label,
+            "spinner": spinner,
+            "status_icon": status_icon,
+            "status": status_label,
+            "preview": preview_label,
+            "args": args_label,
+            "summary": summary_label,
+        }
+        self._tool_cards[index] = refs
+        self._update_tool_card(refs, entry)
+        card.clicked.connect(lambda idx=index: self._toggle_tool_entry(idx))
+        hbox.addWidget(card, 1)
+        hbox.addStretch(1)
+        return row, [(card, 0.78, 0)]
+
+    def _update_tool_card(self, refs: Dict[str, Any], entry: Dict[str, Any]) -> None:
+        """原地更新工具卡片的状态/摘要/展开内容，不销毁卡片控件。"""
+        p = self._palette
+        status, status_color = self._tool_status(entry)
+        collapsed = bool(entry.get("collapsed", True))
+        refs["chevron"].setText("▸" if collapsed else "▾")
+        refs["name"].setText(f"🔧 {entry.get('name', '')}")
+        refs["status"].setText(status)
+        refs["status"].setStyleSheet(
+            f"color: {status_color}; font-size: 11px; font-weight: 700; "
+            "background: transparent; border: none;"
+        )
+        status_key = str(entry.get("status") or "")
+        running = status_key == "running"
+        spinner = refs.get("spinner")
+        if spinner is not None:
+            spinner.setVisible(running)
+            spinner.set_active(running and self._running)
+        status_icon = refs.get("status_icon")
+        if status_icon is not None:
+            status_icon.setVisible(not running)
+            if running:
+                status_icon.clear()
+            else:
+                icon_name, icon_color = {
+                    "ok": ("circle-check", p["success"]),
+                    "failed": ("circle-x", p["error_text"]),
+                    "denied": ("circle-slash", p["warning"]),
+                }.get(status_key, ("circle-dot", p["muted"]))
+                status_icon.setPixmap(
+                    self._status_pixmap(icon_name, icon_color, 13)
+                )
         raw_summary = re.sub(
             r"\s+", " ", str(entry.get("summary") or "")
         ).strip()
         if collapsed:
             preview = _truncate(raw_summary, 110)
-            if preview:
-                preview_label = QLabel(preview)
-                preview_label.setWordWrap(True)
-                preview_label.setStyleSheet(
-                    f"color: {p['muted']}; font-size: 10px; "
-                    "background: transparent; border: none;"
-                )
-                vbox.addWidget(preview_label)
+            args = ""
+            summary = ""
         else:
+            preview = ""
             args = str(entry.get("arguments") or "")
-            if args:
-                args_label = QLabel(args)
-                args_label.setWordWrap(True)
-                args_label.setTextInteractionFlags(
-                    Qt.TextInteractionFlag.TextSelectableByMouse
-                )
-                args_label.setStyleSheet(
-                    f"background-color: {p['code_bg']}; color: {p['text']}; "
-                    f"border: 1px solid {p['code_border']}; border-radius: 8px; "
-                    "padding: 5px 7px; font-size: 10px; "
-                    "font-family: Consolas, 'Cascadia Code', monospace;"
-                )
-                vbox.addWidget(args_label)
             summary = _truncate(raw_summary, _MAX_SUMMARY_CHARS)
-            if summary:
-                summary_label = QLabel(summary)
-                summary_label.setWordWrap(True)
-                summary_label.setTextInteractionFlags(
-                    Qt.TextInteractionFlag.TextSelectableByMouse
-                )
-                summary_label.setStyleSheet(
-                    f"color: {p['text']}; font-size: 11px; "
-                    "background: transparent; border: none;"
-                )
-                vbox.addWidget(summary_label)
-        card.clicked.connect(lambda idx=index: self._toggle_tool_entry(idx))
-        hbox.addWidget(card, 1)
-        hbox.addStretch(1)
-        return row, [(card, 0.78, 0)]
+        for key, text in (
+            ("preview", preview),
+            ("args", args),
+            ("summary", summary),
+        ):
+            label = refs[key]
+            label.setText(text)
+            label.setHidden(not bool(text))
 
     def _make_error_widget(
         self, entry: Dict[str, Any]
@@ -4041,13 +4718,184 @@ class AgentChatWidget(QWidget):
             view = self._assistant_views.get(last_index)
             if view is not None:
                 try:
-                    view.set_bubble_html(self._assistant_body_html(self._entries[-1]))
+                    entry = self._entries[-1]
+                    self._apply_assistant_view(last_index, entry)
+                    if last_index < len(self._row_fingerprints):
+                        self._row_fingerprints[last_index] = self._entry_fingerprint(entry)
                     self._begin_scroll_animation()
                     QTimer.singleShot(0, self._begin_scroll_animation)
                     return
                 except RuntimeError:
                     pass
             self._render_conversation()
+
+    @staticmethod
+    def _entry_fingerprint(entry: Dict[str, Any]):
+        """条目轻量指纹：用于判断已有行是否需要原地更新。"""
+        kind = entry.get("kind")
+        if kind == "user":
+            attachments = entry.get("attachments") or []
+            if not isinstance(attachments, (list, tuple)):
+                attachments = [attachments]
+            return (
+                "user",
+                str(entry.get("text") or ""),
+                tuple(str(a) for a in attachments),
+                str(entry.get("skill") or ""),
+            )
+        if kind == "assistant":
+            return (
+                "assistant",
+                str(entry.get("text") or ""),
+                bool(entry.get("streaming")),
+            )
+        if kind == "tool":
+            return (
+                "tool",
+                str(entry.get("name") or ""),
+                str(entry.get("arguments") or ""),
+                str(entry.get("status") or ""),
+                str(entry.get("summary") or ""),
+                bool(entry.get("collapsed", True)),
+            )
+        if kind in ("error", "info"):
+            return (str(kind), str(entry.get("text") or ""))
+        return (str(kind or ""),)
+
+    def _reset_render_state(self):
+        self._assistant_views = {}
+        self._assistant_activity = {}
+        self._tool_cards = {}
+        self._row_widgets = []
+        self._row_width_specs = []
+        self._row_entries = []
+        self._row_fingerprints = []
+        self._rendered_dark = self._dark
+
+    def _build_entry_row(
+        self, entry: Dict[str, Any], idx: int
+    ) -> Tuple[Optional[QWidget], List[Tuple[QWidget, float, int]]]:
+        kind = entry.get("kind")
+        try:
+            if kind == "user":
+                row, spec = self._make_user_widget(entry)
+            elif kind == "assistant":
+                row, spec, view = self._make_assistant_widget(entry)
+                self._assistant_views[idx] = view
+                strip = getattr(view, "_activity_strip", None)
+                if strip is not None:
+                    self._assistant_activity[idx] = strip
+            elif kind == "tool":
+                row, spec = self._make_tool_widget(entry, idx)
+            elif kind == "error":
+                row, spec = self._make_error_widget(entry)
+            elif kind == "info":
+                row, spec = self._make_info_widget(entry)
+            else:
+                return None, []
+            return row, spec
+        except Exception as exc:  # noqa: BLE001 - 单条渲染失败不能拖垮整段对话
+            self._assistant_views.pop(idx, None)
+            self._assistant_activity.pop(idx, None)
+            self._tool_cards.pop(idx, None)
+            row, spec = self._make_info_widget(
+                {"kind": "info", "text": f"该条消息渲染失败：{exc}"}
+            )
+            return row, spec
+
+    def _apply_assistant_view(self, idx: int, entry: Dict[str, Any]) -> bool:
+        """原地更新助手气泡与活动条；不销毁/重建气泡控件。"""
+        view = self._assistant_views.get(idx)
+        if view is None:
+            return False
+        view.set_bubble_html(self._assistant_body_html(entry))
+        strip = self._assistant_activity.get(idx)
+        if strip is not None:
+            show_strip = (
+                bool(entry.get("streaming"))
+                and not str(entry.get("text") or "").strip()
+            )
+            was_hidden = strip.isHidden()
+            strip.setVisible(show_strip)
+            strip.set_active(show_strip and self._running)
+            elapsed = self._elapsed_text()
+            if show_strip:
+                if strip.elapsed_label.text() != elapsed:
+                    strip.elapsed_label.setText(elapsed)
+            elif strip.elapsed_label.text():
+                strip.elapsed_label.setText("")
+            if was_hidden == show_strip:
+                self.chat_browser.relayout()
+        return True
+
+    def _truncate_rows(self, new_count: int):
+        """移除尾部行（如临时思考占位），保持其余行控件不变。"""
+        old_count = len(self._row_entries)
+        if new_count >= old_count:
+            return
+        try:
+            self.chat_browser.remove_rows_from(new_count)
+        except Exception:
+            pass
+        for idx in range(new_count, old_count):
+            self._assistant_views.pop(idx, None)
+            self._assistant_activity.pop(idx, None)
+            self._tool_cards.pop(idx, None)
+        del self._row_widgets[new_count:]
+        del self._row_width_specs[new_count:]
+        del self._row_entries[new_count:]
+        del self._row_fingerprints[new_count:]
+
+    def _replace_row_entry(self, idx: int, entry: Dict[str, Any]):
+        """把单行替换为新条目（如占位行 → 错误/信息行），其余行不重建。"""
+        self._assistant_views.pop(idx, None)
+        self._assistant_activity.pop(idx, None)
+        self._tool_cards.pop(idx, None)
+        row, spec = self._build_entry_row(entry, idx)
+        if row is None:
+            row, spec = self._make_info_widget(
+                {
+                    "kind": "info",
+                    "text": f"未知消息类型：{entry.get('kind')}",
+                }
+            )
+        self.chat_browser.replace_row(idx, row, spec)
+        self._row_widgets[idx] = row
+        self._row_width_specs[idx] = spec
+        self._row_entries[idx] = entry
+        self._row_fingerprints[idx] = self._entry_fingerprint(entry)
+
+    def _full_rebuild_conversation(self):
+        """仅在主题切换 / 清空 / 条目身份不匹配时执行整段重建。"""
+        self._reset_render_state()
+        rows: List[QWidget] = []
+        row_specs: List[List[Tuple[QWidget, float, int]]] = []
+        width_items: List[Tuple[QWidget, float, int]] = []
+        fingerprints: List[Any] = []
+        for idx, entry in enumerate(self._entries):
+            row, spec = self._build_entry_row(entry, idx)
+            if row is None:
+                row, spec = self._make_info_widget(
+                    {"kind": "info", "text": f"未知消息类型：{entry.get('kind')}"}
+                )
+            rows.append(row)
+            row_specs.append(spec)
+            width_items.extend(spec)
+            fingerprints.append(self._entry_fingerprint(entry))
+        self._row_widgets = rows
+        self._row_width_specs = row_specs
+        self._row_entries = list(self._entries)
+        self._row_fingerprints = fingerprints
+        self._empty_state_shown = False
+        self._suppress_scroll_track = True
+        try:
+            self.chat_browser.setUpdatesEnabled(False)
+            try:
+                self.chat_browser.set_rows(rows, width_items)
+            finally:
+                self.chat_browser.setUpdatesEnabled(True)
+        finally:
+            self._suppress_scroll_track = False
 
     def _render_conversation(self, auto_scroll: bool = True):
         if not self._entries:
@@ -4056,7 +4904,10 @@ class AgentChatWidget(QWidget):
                     self._scroll_timer.stop()
             except Exception:
                 pass
-            self._assistant_views = {}
+            if self._empty_state_shown and self._rendered_dark == self._dark:
+                return
+            self._reset_render_state()
+            self._empty_state_shown = True
             self._suppress_scroll_track = True
             try:
                 self.chat_browser.setUpdatesEnabled(False)
@@ -4080,42 +4931,108 @@ class AgentChatWidget(QWidget):
             keep_auto = bool(self._auto_scroll_enabled or self._is_at_bottom())
         except Exception:
             pass
-        rows: List[QWidget] = []
-        width_items: List[Tuple[QWidget, float, int]] = []
-        self._assistant_views = {}
-        for idx, entry in enumerate(self._entries):
-            kind = entry.get("kind")
-            try:
-                if kind == "user":
-                    row, spec = self._make_user_widget(entry)
-                elif kind == "assistant":
-                    row, spec, view = self._make_assistant_widget(entry)
-                    self._assistant_views[idx] = view
-                elif kind == "tool":
-                    row, spec = self._make_tool_widget(entry, idx)
-                elif kind == "error":
-                    row, spec = self._make_error_widget(entry)
-                elif kind == "info":
-                    row, spec = self._make_info_widget(entry)
+
+        n_old = len(self._row_entries)
+        n_new = len(self._entries)
+        need_full = (
+            self._empty_state_shown
+            or self._rendered_dark != self._dark
+            or n_old != len(self._row_widgets)
+            or n_old != len(self._row_width_specs)
+            or n_old != len(self._row_fingerprints)
+        )
+        replace_index = -1
+        if not need_full:
+            common = min(n_old, n_new)
+            mismatched: List[int] = []
+            for i in range(common):
+                if self._entries[i] is not self._row_entries[i]:
+                    mismatched.append(i)
+            if mismatched:
+                if (
+                    len(mismatched) == 1
+                    and n_new == n_old
+                    and mismatched[0] == n_new - 1
+                ):
+                    replace_index = mismatched[0]
                 else:
-                    continue
-            except Exception as exc:  # noqa: BLE001 - 单条渲染失败不能拖垮整段对话
-                row, spec = self._make_info_widget(
-                    {"kind": "info", "text": f"该条消息渲染失败：{exc}"}
-                )
-            rows.append(row)
-            width_items.extend(spec)
+                    need_full = True
+
+        if need_full:
+            self._full_rebuild_conversation()
+        else:
+            changed = False
+            if replace_index >= 0:
+                try:
+                    self._replace_row_entry(
+                        replace_index, self._entries[replace_index]
+                    )
+                    changed = True
+                except Exception:  # noqa: BLE001
+                    need_full = True
+            if not need_full and n_new < n_old:
+                self._truncate_rows(n_new)
+                n_old = n_new
+                changed = True
+            if not need_full:
+                for idx in range(min(n_old, n_new)):
+                    entry = self._entries[idx]
+                    fp = self._entry_fingerprint(entry)
+                    if fp == self._row_fingerprints[idx]:
+                        continue
+                    kind = entry.get("kind")
+                    try:
+                        if kind == "assistant":
+                            view = self._assistant_views.get(idx)
+                            if view is None:
+                                need_full = True
+                                break
+                            self._apply_assistant_view(idx, entry)
+                        elif kind == "tool":
+                            refs = self._tool_cards.get(idx)
+                            if refs is None:
+                                need_full = True
+                                break
+                            self._update_tool_card(refs, entry)
+                        else:
+                            # 用户/错误/信息条目正文变化很少见：整段兜底重建，避免半更新。
+                            need_full = True
+                            break
+                        self._row_fingerprints[idx] = fp
+                        changed = True
+                    except RuntimeError:
+                        need_full = True
+                        break
+            if need_full:
+                self._full_rebuild_conversation()
+            elif n_new > n_old:
+                new_rows: List[QWidget] = []
+                new_specs: List[List[Tuple[QWidget, float, int]]] = []
+                new_fps: List[Any] = []
+                for offset, entry in enumerate(self._entries[n_old:]):
+                    idx = n_old + offset
+                    row, spec = self._build_entry_row(entry, idx)
+                    if row is None:
+                        row, spec = self._make_info_widget(
+                            {
+                                "kind": "info",
+                                "text": f"未知消息类型：{entry.get('kind')}",
+                            }
+                        )
+                    new_rows.append(row)
+                    new_specs.append(spec)
+                    new_fps.append(self._entry_fingerprint(entry))
+                self.chat_browser.append_rows(new_rows, new_specs)
+                self._row_widgets.extend(new_rows)
+                self._row_width_specs.extend(new_specs)
+                self._row_entries.extend(self._entries[n_old:])
+                self._row_fingerprints.extend(new_fps)
+                changed = True
+            elif changed:
+                self.chat_browser.relayout()
+
         if auto_scroll:
             self._auto_scroll_enabled = keep_auto
-        self._suppress_scroll_track = True
-        try:
-            self.chat_browser.setUpdatesEnabled(False)
-            try:
-                self.chat_browser.set_rows(rows, width_items)
-            finally:
-                self.chat_browser.setUpdatesEnabled(True)
-        finally:
-            self._suppress_scroll_track = False
         if bar is None:
             return
         if not auto_scroll:
@@ -4146,6 +5063,10 @@ class AgentChatWidget(QWidget):
         try:
             if hasattr(self, "_stream_timer"):
                 self._stream_timer.stop()
+            if hasattr(self, "_thinking_timer"):
+                self._thinking_timer.stop()
+            if hasattr(self, "_activity_timer"):
+                self._activity_timer.stop()
             if hasattr(self, "_scroll_timer"):
                 self._scroll_timer.stop()
         except Exception:

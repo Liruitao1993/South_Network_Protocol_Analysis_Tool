@@ -169,6 +169,8 @@ build*.zip
 /protocol_plugins/
 /agent_config.json
 /agent_chat_log.jsonl
+/agent_memory.json
+/agent/
 /skills/
 
 # ── 本地产物（工具/备份/临时脚本）────────────────────────────────────────

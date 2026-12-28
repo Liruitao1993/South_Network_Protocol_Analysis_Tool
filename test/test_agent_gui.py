@@ -1299,6 +1299,374 @@ def test_streaming_scroll_and_tool_collapse(app):
         w.shutdown()
 
 
+def test_incremental_render_no_flicker(app):
+    print("== [12] 增量渲染防闪烁（已有行/卡片对象不重建）==")
+    with _runtime_patch():
+        w = W.AgentChatWidget()
+        app.processEvents()
+        w._entries = [
+            {"kind": "user", "text": "读取 COM16 的详细版本", "run": 1},
+            {"kind": "assistant", "text": "我先打开串口。", "streaming": False, "run": 1},
+        ]
+        w._render_conversation()
+        app.processEvents()
+        user_row = w._row_widgets[0]
+        assistant_row = w._row_widgets[1]
+        assistant_view = w._assistant_views[1]
+
+        w._on_worker_event({
+            "type": "tool_call", "id": "serial-1", "name": "serial_open",
+            "arguments": {"port": "COM16", "baudrate": 9600, "parity": "E"},
+        })
+        app.processEvents()
+        tool_idx = next(
+            i for i, e in enumerate(w._entries) if e.get("kind") == "tool"
+        )
+        card_refs = w._tool_cards[tool_idx]
+        card_obj = card_refs["card"]
+        check("新增工具卡片时已有消息行不重建",
+              w._row_widgets[0] is user_row
+              and w._row_widgets[1] is assistant_row
+              and w._assistant_views[1] is assistant_view)
+
+        w._on_worker_event({
+            "type": "tool_result", "id": "serial-1", "name": "serial_open",
+            "ok": True, "summary": "已打开 COM16 @ 9600 偶校验",
+        })
+        app.processEvents()
+        check("工具结果原地更新同一张卡片",
+              w._tool_cards[tool_idx]["card"] is card_obj
+              and "成功" in w._tool_cards[tool_idx]["status"].text()
+              and "COM16" in w._tool_cards[tool_idx]["preview"].text())
+        check("工具结果刷新不动已有消息行",
+              w._row_widgets[0] is user_row
+              and w._row_widgets[1] is assistant_row
+              and w._assistant_views[1] is assistant_view)
+
+        w._entries.append({
+            "kind": "assistant",
+            "text": "正在读取版本",
+            "streaming": True,
+            "run": 1,
+        })
+        w._render_conversation()
+        app.processEvents()
+        stream_idx = len(w._entries) - 1
+        stream_view = w._assistant_views[stream_idx]
+        for ch in "信息":
+            w._on_worker_event({"type": "assistant_delta", "text": ch})
+        w._flush_stream_render()
+        app.processEvents()
+        check("流式增量只更新最后一条气泡",
+              w._assistant_views[stream_idx] is stream_view
+              and "正在读取版本信息" in stream_view.toPlainText()
+              and w._row_widgets[0] is user_row
+              and w._row_widgets[1] is assistant_row
+              and w._tool_cards[tool_idx]["card"] is card_obj)
+        w.shutdown()
+
+
+def test_activity_indicator_animation(app):
+    print("== [13] 运行态活动指示（旋转图标 / 用时 / 原地更新）==")
+    gate1 = threading.Event()
+    gate2 = threading.Event()
+    gate3 = threading.Event()
+    gate4 = threading.Event()
+
+    class BlockingSession:
+        def __init__(self, profile, config, on_event, confirm_write):
+            self.on_event = on_event
+
+        def run(self, user_message, history=None, stop_event=None):
+            gate1.wait(3)
+            self.on_event({"type": "assistant_delta", "text": "我先打开串口"})
+            gate2.wait(3)
+            self.on_event(
+                {"type": "assistant_complete", "content": "我先打开串口"}
+            )
+            self.on_event({
+                "type": "tool_call",
+                "id": "t1",
+                "name": "serial_open",
+                "arguments": {"port": "COM16"},
+            })
+            gate3.wait(3)
+            self.on_event({
+                "type": "tool_result",
+                "id": "t1",
+                "name": "serial_open",
+                "ok": True,
+                "summary": "已打开 COM16",
+            })
+            gate4.wait(3)
+            self.on_event({"type": "assistant_delta", "text": "串口已打开"})
+            self.on_event({"type": "assistant_complete", "content": "串口已打开"})
+            self.on_event({"type": "final", "content": "串口已打开"})
+            msgs = copy.deepcopy(history or []) + [
+                {"role": "user", "content": user_message},
+                {"role": "assistant", "content": "串口已打开"},
+            ]
+            return {
+                "ok": True,
+                "content": "串口已打开",
+                "messages": msgs,
+                "error": None,
+                "tool_calls": [],
+            }
+
+    def factory(profile, config, on_event, confirm_write):
+        return BlockingSession(profile, config, on_event, confirm_write)
+
+    with _runtime_patch():
+        w = W.AgentChatWidget(session_factory=factory)
+        app.processEvents()
+        check("空闲时状态图标未旋转",
+              not w.status_spinner.is_active()
+              and not w._activity_timer.isActive()
+              and w.status_elapsed.isHidden())
+
+        w.input_edit.setPlainText("读取 COM16 版本")
+        w.send_btn.click()
+        check("发送后状态图标立即旋转",
+              w.is_running and w.status_spinner.is_active()
+              and w._activity_timer.isActive())
+        check("状态栏显示已用时间",
+              not w.status_elapsed.isHidden()
+              and w.status_elapsed.text().endswith("s"),
+              w.status_elapsed.text())
+        idx = len(w._entries) - 1
+        strip = w._assistant_activity.get(idx)
+        check("发送后立即出现思考占位气泡",
+              w._entries[idx].get("kind") == "assistant"
+              and w._entries[idx].get("streaming") is True
+              and w._entries[idx].get("text") == ""
+              and "正在思考…" in w.chat_browser.toPlainText())
+        check("占位气泡内显示旋转图标",
+              strip is not None and strip.spinner.is_active()
+              and not strip.isHidden())
+        row_obj = w._row_widgets[idx]
+        view_obj = w._assistant_views[idx]
+
+        f0 = w.status_spinner.frame
+        s0 = strip.spinner.frame if strip is not None else 0
+        w._run_started_at = time.monotonic() - 2.0
+        for _ in range(3):
+            w._on_activity_tick()
+        check("旋转图标帧持续推进",
+              w.status_spinner.frame != f0
+              and strip is not None and strip.spinner.frame != s0,
+              f"{w.status_spinner.frame}/{strip.spinner.frame if strip else None}")
+        check("活动条用时实时更新",
+              strip is not None and strip.elapsed_label.text().endswith("s"),
+              strip.elapsed_label.text() if strip is not None else "")
+
+        gate1.set()
+        check("首个 delta 到达后同一气泡显示文本",
+              _wait_until(
+                  app, lambda: "我先打开串口" in w.chat_browser.toPlainText()
+              ))
+        check("占位态→文本态不重建同一行",
+              w._row_widgets[idx] is row_obj
+              and w._assistant_views[idx] is view_obj)
+        check("文本出现后隐藏旋转活动条", _wait_until(
+            app,
+            lambda: strip is not None and strip.isHidden()
+            and not strip.spinner.is_active(),
+        ))
+
+        gate2.set()
+        check("工具调用卡片出现",
+              _wait_until(app, lambda: len(w._tool_cards) >= 1))
+        tool_idx = next(iter(w._tool_cards))
+        refs = w._tool_cards[tool_idx]
+        card_obj = refs["card"]
+        spinner = refs.get("spinner")
+        icon = refs.get("status_icon")
+        check("工具执行中显示旋转图标",
+              spinner is not None and spinner.is_active()
+              and not spinner.isHidden()
+              and icon is not None and icon.isHidden())
+        tf0 = spinner.frame if spinner is not None else 0
+        w._on_activity_tick()
+        check("工具执行图标帧推进",
+              spinner is not None and spinner.frame != tf0)
+        check("追加工具卡片不动已有助手行",
+              w._row_widgets[idx] is row_obj)
+
+        gate3.set()
+        check("工具完成后切换为成功勾图标",
+              _wait_until(
+                  app,
+                  lambda: not w._tool_cards[tool_idx]["spinner"].is_active()
+                  and not w._tool_cards[tool_idx]["status_icon"].isHidden(),
+              ))
+        refs = w._tool_cards[tool_idx]
+        check("工具卡片原地更新同一控件",
+              refs["card"] is card_obj
+              and "成功" in refs["status"].text())
+        check("工具成功后显示完成图标",
+              not refs["status_icon"].pixmap().isNull()
+              and refs["spinner"].isHidden())
+        check("工具结果后重新出现思考占位",
+              _wait_until(
+                  app,
+                  lambda: bool(w._entries)
+                  and w._entries[-1].get("kind") == "assistant"
+                  and bool(w._entries[-1].get("streaming"))
+                  and not str(w._entries[-1].get("text") or "").strip(),
+                  timeout=2.0,
+              ))
+        check("工具完成后仍保持运行态定位",
+              w.is_running and w.status_spinner.is_active())
+
+        gate4.set()
+        check("会话完成后停止动效", _wait_until(
+            app, lambda: not w.is_running and not w.status_spinner.is_active()))
+        check("完成后活动定时器停止且用时隐藏",
+              not w._activity_timer.isActive()
+              and w.status_elapsed.isHidden()
+              and w.status_label.text() == "就绪")
+        check("完成后无残留思考占位",
+              not any(
+                  e.get("kind") == "assistant" and e.get("streaming")
+                  and not str(e.get("text") or "").strip()
+                  for e in w._entries
+              ))
+
+        # 撤回临时占位行不触发整段重建
+        keep_row = w._row_widgets[0]
+        w._entries.append(
+            {"kind": "assistant", "text": "", "streaming": True, "run": 99}
+        )
+        w._render_conversation()
+        app.processEvents()
+        p_idx = len(w._entries) - 1
+        p_row = w._row_widgets[p_idx]
+        w._entries.pop()
+        w._render_conversation()
+        app.processEvents()
+        check("撤回临时占位行不重建已有行",
+              w._row_widgets[0] is keep_row
+              and len(w._row_widgets) == p_idx
+              and all(row is not p_row for row in w._row_widgets))
+
+        # 占位行被错误行替换时也只替换该行
+        w._entries.append(
+            {"kind": "assistant", "text": "", "streaming": True, "run": 99}
+        )
+        w._render_conversation()
+        app.processEvents()
+        w._entries[-1] = {"kind": "error", "text": "模拟错误", "run": 99}
+        w._render_conversation()
+        app.processEvents()
+        check("占位行替换为错误行不重建其他行",
+              w._row_widgets[0] is keep_row
+              and "模拟错误" in w.chat_browser.toPlainText())
+
+        w._run_started_at = time.monotonic() - 65
+        check("用时格式分钟秒",
+              w._elapsed_text() == "1m05s", w._elapsed_text())
+        w._run_started_at = None
+        w.shutdown()
+
+
+def test_agent_md_gui(app):
+    print("== [14] agent.md 启动加载 / 上下文展示 / /experience 命令 ==")
+    if AC is None:
+        global SKIP
+        SKIP += 1
+        print("  [SKIPPED] agent_core 无法导入")
+        return
+    custom_md = SANDBOX_DIR / "agent_gui_test" / "agent.md"
+    if custom_md.parent.exists():
+        for f in custom_md.parent.rglob("*"):
+            if f.is_file():
+                try:
+                    f.unlink()
+                except OSError:
+                    pass
+    cfg = _default_config(
+        agent_md={
+            "enabled": True,
+            "auto_learn": True,
+            "path": str(custom_md),
+            "max_chars": 6000,
+            "detail_inline_chars": 50,
+        }
+    )
+    with _runtime_patch(config=cfg):
+        w = W.AgentChatWidget(get_context=lambda: {"protocol": "南网协议"})
+        app.processEvents()
+        check("启动时自动创建 agent.md",
+              custom_md.is_file()
+              and "核心工作规范" in custom_md.read_text(encoding="utf-8"),
+              str(custom_md))
+        snap = w._context_snapshot()
+        check("上下文快照含 agent_md 状态",
+              snap.get("agent_md", {}).get("path") == str(custom_md)
+              and snap.get("agent_md", {}).get("experience_count") == 0,
+              str(snap.get("agent_md")))
+        text = w._context_dialog_text()
+        check("上下文详情显示 Agent 经验文件段",
+              "【Agent 经验文件（agent.md）】" in text and str(custom_md) in text)
+        tool_names = [getattr(t, "name", "") for t in w._get_builtin_tools()]
+        check("内置工具含经验检索/记录工具",
+              all(n in tool_names for n in
+                  ("experience_search", "experience_get", "experience_list", "experience_add")),
+              str(tool_names[-6:]))
+
+        # 预置一条长详情经验（自动进入经验库），测试 /experience list/search/show
+        store = AC.AgentMdStore(str(custom_md), detail_inline_chars=50)
+        rec = store.record_experience(
+            "国网 CCO 详细版本用 240:62",
+            detail="国网协议(7) 扩展命令 240:62（AFN=F0H F62），不要使用南网 E800F032；长详情应进入经验库目录并由摘要触发检索。",
+            tags="国网,CCO",
+            triggers="CCO 详细版本,240:62",
+        )
+        eid = rec["item"]["id"]
+        check("预置经验自动外置到经验库", rec["item"]["external"] is True)
+
+        w.input_edit.setPlainText("/experience list")
+        w.send_btn.click()
+        app.processEvents()
+        plain_list = w.chat_browser.toPlainText()
+        check("/experience list 列出路径与条目",
+              "agent.md 经验库" in plain_list and "国网 CCO 详细版本用 240:62" in plain_list)
+
+        w.input_edit.setPlainText("/experience search CCO 详细版本")
+        w.send_btn.click()
+        app.processEvents()
+        plain_search = w.chat_browser.toPlainText()
+        check("/experience search 命中条目", "经验检索" in plain_search and eid in plain_search)
+
+        w.input_edit.setPlainText(f"/experience show {eid}")
+        w.send_btn.click()
+        app.processEvents()
+        plain_show = w.chat_browser.toPlainText()
+        check("/experience show 显示经验库详情",
+              "国网 CCO 详细版本用 240:62" in plain_show
+              and "不要使用南网 E800F032" in plain_show)
+
+        w.input_edit.setPlainText("/experience add 解析结果必须完整展示全部字段")
+        w.send_btn.click()
+        app.processEvents()
+        check("/experience add 新增经验并提示",
+              any(e.get("kind") == "info" and "已记录经验" in e.get("text", "")
+                  for e in w._entries))
+
+        # 设置对话框读写 agent_md 配置
+        dlg = W.AgentSettingsDialog(config=copy.deepcopy(cfg))
+        check("设置对话框回显 agent_md 开关",
+              dlg.agent_md_cb.isChecked() and dlg.agent_md_auto_cb.isChecked())
+        dlg.agent_md_auto_cb.setChecked(False)
+        res_cfg = dlg.result_config()
+        check("设置对话框写回 agent_md.auto_learn",
+              res_cfg.get("agent_md", {}).get("auto_learn") is False
+              and res_cfg.get("agent_md", {}).get("path") == str(custom_md))
+        dlg.close()
+        w.shutdown()
+
+
 def main():
     print("=" * 64)
     print("AI 助手桌面面板回归（offscreen）")
@@ -1317,6 +1685,9 @@ def main():
     test_preferences_and_context(app)
     test_slash_commands_attachments(app)
     test_streaming_scroll_and_tool_collapse(app)
+    test_incremental_render_no_flicker(app)
+    test_activity_indicator_animation(app)
+    test_agent_md_gui(app)
 
     print()
     print("=" * 64)

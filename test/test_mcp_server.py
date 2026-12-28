@@ -13,7 +13,7 @@
   [8] generate_frame 闭环：九协议组帧 → 自动回读自检 status=成功 → parse_frame 再解析成功
   [9] replace_frame_address：645 改表地址并重算校验（校验器通过）、不支持协议可读报错
   [10] lookup_dictionary：645 DI / 698 OI / 南网上行 DI
-  [11] MCP 接线：mcp_server 注册 27 个工具、--list-tools 子进程输出可解析
+  [11] MCP 接线：mcp_server 注册 33 个工具、--list-tools 子进程输出可解析
 
 运行: python test/test_mcp_server.py
 """
@@ -180,6 +180,33 @@ def test_parse_frame():
     r = S.parse_frame(SOUTH_FRAME, 0, include_parsed=True)
     check("include_parsed=True 附带结构化 parse()", isinstance(r.get("parsed"), dict), str(r.get("parsed_error")))
 
+    # parse_ref 分页：先取 3 行，再按 row_offset 续读直到 has_more=false
+    p1 = S.parse_frame(SOUTH_FRAME, 0, max_rows=3)
+    ref = p1.get("parse_ref")
+    check("parse_frame 返回 parse_ref + has_more/next_row_offset",
+          bool(ref) and p1.get("has_more") is True
+          and p1.get("next_row_offset") == 3 and p1.get("rows_truncated") is True,
+          str(p1)[:200])
+    p2 = S.parse_frame(parse_ref=ref, row_offset=p1["next_row_offset"], max_rows=10)
+    check("parse_ref 分页页 ok（不重传 frame_hex）",
+          p2.get("ok") is True and p2.get("from_parse_ref") is True
+          and p2.get("frame_hex_omitted") is True and "frame_hex" not in p2,
+          str(p2)[:200])
+    merged = list(p1.get("rows") or []) + list(p2.get("rows") or [])
+    next_off = p2.get("next_row_offset")
+    for _ in range(20):
+        if not next_off or next_off >= p1["row_count"]:
+            break
+        page = S.parse_frame(parse_ref=ref, row_offset=next_off, max_rows=50)
+        merged.extend(page.get("rows") or [])
+        next_off = page.get("next_row_offset") if page.get("has_more") else None
+    check("parse_ref 分页合并行数 = row_count",
+          len(merged) == p1.get("row_count"),
+          f"{len(merged)} vs {p1.get('row_count')}")
+    bad_ref = S.parse_frame(parse_ref="no-such-ref")
+    check("无效 parse_ref 可读报错",
+          bad_ref.get("ok") is False and "parse_ref" in bad_ref.get("error", ""))
+
 
 # ── [5] 帧提取 / 流式解析 ──────────────────────────────────────────────
 def test_extract_and_stream():
@@ -282,6 +309,30 @@ def test_commands_and_schema():
     r = S.get_frame_command_schema(6, "badcmd")
     check("645 非法命令格式 → ok=False", r["ok"] is False)
 
+    # 国网 CCO 版本命令可检索（自然语言 / 别名 / 编号 / AFN·Fn）
+    r = S.list_frame_commands(7, keyword="CCO 版本")
+    check("国网 CCO 版本检索首选 240:62",
+          r.get("ok") is True and r.get("commands")
+          and r["commands"][0]["id"] == "240:62",
+          str(r.get("commands", [])[:3]))
+    for kw in ("CCO详细版本", "CCO版本", "详细版本", "国网 CCO 详细版本",
+               "240:62", "F0H F62", "CCO version", "version"):
+        r = S.list_frame_commands(7, keyword=kw)
+        check(f"国网 CCO 检索 {kw} 首选 240:62",
+              bool(r.get("commands")) and r["commands"][0]["id"] == "240:62",
+              str(r.get("commands", [])[:2]))
+    r = S.lookup_dictionary(7, "CCO 详细版本")
+    check("国网字典 CCO 详细版本命中 240:62",
+          r.get("ok") is True and r.get("items")
+          and r["items"][0]["id"] == "240:62",
+          str(r.get("items", [])[:2]))
+    sc = S.get_frame_command_schema(7, "240:62")
+    check("240:62 schema 名称/别名/优先级/纯文本 doc",
+          sc.get("ok") is True and "CCO详细版本" in sc.get("name", "")
+          and any("CCO" in a for a in sc.get("aliases") or [])
+          and sc.get("priority") == 100 and "AFN=F0H F62" in sc.get("doc", ""),
+          str(sc)[:300])
+
 
 # ── [8] 组帧闭环 ─────────────────────────────────────────────────────
 def test_generate():
@@ -294,6 +345,7 @@ def test_generate():
         (6, "req:08", {"fields": {"校时时间": "2026-12-26 10:00:00"}}),
         (7, "1:1", None),
         (7, "3:1", {"src_addr": "000000000001", "dst_addr": "000000000002"}),
+        (7, "240:62", None),
         (8, "GET-Request/get_normal", {"fields": {"OI": "4300", "属性标识": 2, "索引": 0}}),
         (8, "LINK-Request/link_request", None),
         (8, "CONNECT-Request/connect_request", None),
@@ -321,6 +373,13 @@ def test_generate():
         if ok:
             back = S.parse_frame(r["frame_hex"], idx, include_rows=False)
             check(f"[{idx}] {cmd} 再解析成功", back.get("status") == "成功", str(back)[:200])
+
+    r62 = S.generate_frame(7, "240:62")
+    check(
+        "240:62 默认模板帧含保留 2B（17 字节，与预设一致）",
+        r62.get("frame_hex") == "68 11 00 40 00 00 00 00 00 00 F0 20 07 00 00 57 16",
+        str(r62.get("frame_hex")),
+    )
 
     # 645 golden：读数据请求应与仓库既有实现逐字节一致
     r = S.generate_frame(6, "req:11", {"fields": {"数据标识 DI": "00010000"}, "addr": "000000000033"})
@@ -408,6 +467,8 @@ def test_mcp_wiring():
         "generate_frame", "replace_frame_address", "lookup_dictionary",
         "get_test_plan", "save_test_case", "delete_test_case",
         "evaluate_verdict", "check_test_step",
+        "serial_list_ports", "serial_status", "serial_open", "serial_send",
+        "serial_read", "serial_close",
         "diagnose_frame", "search_protocol_docs", "get_doc_section",
         "list_evolution_assets", "propose_overlay", "validate_overlay",
         "promote_overlay", "propose_parser_plugin", "validate_parser_plugin",
@@ -417,7 +478,7 @@ def test_mcp_wiring():
     if mcp_obj is None:
         # fastmcp 未安装：mcp_server 仍可导入（供 agent_core 内省工具），只验证函数清单
         names = sorted(mcp_server._DIRECT_CALLS.keys())
-        check("注册 27 个 MCP 工具（无 fastmcp 回退）", names == expected, str(names))
+        check("注册 33 个 MCP 工具（无 fastmcp 回退）", names == expected, str(names))
         parse_tool = mcp_server._DIRECT_CALLS.get("parse_frame")
         params = inspect.signature(parse_tool).parameters if parse_tool else {}
         check("parse_frame 有 inputSchema 且含 frame_hex", "frame_hex" in params, str(list(params)))
@@ -426,7 +487,7 @@ def test_mcp_wiring():
     else:
         tools = asyncio.run(mcp_obj.get_tools())
         names = sorted(tools.keys()) if isinstance(tools, dict) else sorted(getattr(t, "name", str(t)) for t in tools)
-        check("注册 27 个 MCP 工具", names == expected, str(names))
+        check("注册 33 个 MCP 工具", names == expected, str(names))
 
         # 工具 schema 带参数说明（客户端据此生成入参）
         parse_tool = tools["parse_frame"] if isinstance(tools, dict) else next(t for t in tools if t.name == "parse_frame")
@@ -451,7 +512,7 @@ def test_mcp_wiring():
             ok = False
     check("--list-tools 输出可解析 JSON", ok and isinstance(data, dict), proc.stdout[:100] + proc.stderr[:200])
     if ok and data:
-        check("--list-tools 列出 27 个工具", data.get("tools") == expected, str(data.get("tools")))
+        check("--list-tools 列出 33 个工具", data.get("tools") == expected, str(data.get("tools")))
 
     # 命令行 --call
     proc = subprocess.run(
@@ -823,7 +884,7 @@ def test_skill_markdown_rule():
     check("要求不要把原始 JSON 整段贴给用户", "不要整段贴 JSON" in text)
     check("校验/判决/组帧都有展示约定",
           "| 校验项 | 结果 | 期望 | 实际 | 说明 |" in text and "`text` 代码块" in text and "passed=null" in text)
-    check("工具数已同步为 27 个", "27 个 MCP 工具" in text or "27 个工具" in text)
+    check("工具数已同步为 33 个", "33 个 MCP 工具" in text or "33 个工具" in text)
     for plat in (".claude", ".codex", ".kilocode", ".lingma", ".omp", ".opencode",
                  ".qoder", ".reasonix", ".trae", ".zcode"):
         copy = os.path.join(root, plat, "skills", "nanwang-mcp", "SKILL.md")
@@ -849,7 +910,7 @@ def test_compiled_entry():
     check("main_gui.py --mcp --list-tools 输出可解析 JSON", ok and isinstance(data, dict),
           proc.stdout[:120] + proc.stderr[:200])
     if ok and isinstance(data, dict):
-        check("main_gui.py --mcp 列出 27 个工具", len(data.get("tools", [])) == 27, str(data.get("tools")))
+        check("main_gui.py --mcp 列出 33 个工具", len(data.get("tools", [])) == 33, str(data.get("tools")))
 
     import pyinstaller_meta as pm
 

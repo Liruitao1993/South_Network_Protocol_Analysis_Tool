@@ -31,6 +31,11 @@ from typing import Any, Callable, Dict, List, Optional, Union
 
 from atomic_io import atomic_write_json, read_json
 
+from .agent_md import (
+    AgentMdStore,
+    build_experience_summary_messages,
+    parse_experience_json,
+)
 from .config import get_active_profile, load_agent_config
 from .llm_client import LLMClient
 from .memory import MemoryStore
@@ -213,7 +218,8 @@ class AgentSession:
                  *,
                  client: Optional[Any] = None,
                  approval_callback: Optional[Callable[[str, Dict[str, Any]], bool]] = None,
-                 history: Optional[List[Dict[str, Any]]] = None):
+                 history: Optional[List[Dict[str, Any]]] = None,
+                 agent_md: Optional[Any] = None):
         self.config: Dict[str, Any] = config if isinstance(config, dict) else load_agent_config()
         self.profile = profile or get_active_profile()
         if memory is not None:
@@ -228,9 +234,29 @@ class AgentSession:
             self.skills = SkillRegistry()
         else:
             self.skills = None
+        md_cfg = self.config.get("agent_md")
+        if not isinstance(md_cfg, dict):
+            md_cfg = {}
+        md_disabled = bool(md_cfg.get("enabled", True) is False)
+        if agent_md is False or (agent_md is None and md_disabled):
+            self.agent_md = None
+        elif agent_md is not None:
+            self.agent_md = agent_md
+        else:
+            self.agent_md = AgentMdStore.from_config(self.config)
+        if self.agent_md is not None and hasattr(self.agent_md, "ensure"):
+            try:
+                self.agent_md.ensure()
+            except Exception:
+                pass
         self.tools: List[AgentTool] = (
             list(tools) if tools is not None
-            else build_builtin_tools(memory=self.memory, skills=self.skills, include_agent_tools=True)
+            else build_builtin_tools(
+                memory=self.memory,
+                skills=self.skills,
+                include_agent_tools=True,
+                agent_md=self.agent_md,
+            )
         )
         self.llm = llm if llm is not None else client
         if self.llm is None and self.profile:
@@ -248,6 +274,7 @@ class AgentSession:
         self.session_id: str = str(session_id or "")
         self.messages: List[Dict[str, Any]] = copy.deepcopy(list(history or []))
         self.last_usage: Optional[Dict[str, Any]] = None
+        self.last_experience_update: Optional[Dict[str, Any]] = None
 
     # 兼容别名
     @property
@@ -278,10 +305,113 @@ class AgentSession:
             return {}
         return ctx if isinstance(ctx, dict) else {}
 
-    def system_prompt(self, context: Optional[Dict[str, Any]] = None) -> str:
+    def system_prompt(self, context: Optional[Dict[str, Any]] = None,
+                      user_message: Optional[str] = None) -> str:
         skills_arg = self.skills.list_skills() if self.skills is not None else None
         ctx = self._context() if context is None else context
-        return build_system_prompt(self.config, skills=skills_arg, context=ctx)
+        md_arg = self.agent_md if self.agent_md is not None else False
+        return build_system_prompt(
+            self.config,
+            skills=skills_arg,
+            context=ctx,
+            agent_md=md_arg,
+            user_message=user_message,
+        )
+
+    # ── 对话结束自动总结经验（agent.md + 经验库）─────────────
+    @staticmethod
+    def _enrich_tool_records(tool_records: List[Dict[str, Any]],
+                             conv: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """补充工具消息中的错误/摘要，供经验总结参考。"""
+        tool_contents: List[str] = []
+        for msg in conv or []:
+            if isinstance(msg, dict) and msg.get("role") == "tool":
+                tool_contents.append(str(msg.get("content") or ""))
+        enriched: List[Dict[str, Any]] = []
+        for idx, rec in enumerate(tool_records or []):
+            if not isinstance(rec, dict):
+                continue
+            item = copy.deepcopy(rec)
+            if idx < len(tool_contents):
+                try:
+                    payload = json.loads(tool_contents[idx])
+                    if isinstance(payload, dict):
+                        if payload.get("error") and not item.get("error"):
+                            item["error"] = payload.get("error")
+                        summary_text = payload.get("summary") or payload.get("status") or payload.get("message")
+                        if summary_text and not item.get("summary"):
+                            item["summary"] = summary_text
+                except Exception:
+                    item.setdefault("summary", tool_contents[idx][:200])
+            enriched.append(item)
+        return enriched
+
+    def update_experience_from_turn(
+        self,
+        user_message: str,
+        final_answer: str,
+        tool_records: Optional[List[Dict[str, Any]]] = None,
+        conv: Optional[List[Dict[str, Any]]] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """总结本轮对话并更新 agent.md（永不抛异常）。"""
+        if self.agent_md is None or not hasattr(self.agent_md, "record_experience"):
+            return None
+        if self.llm is None or _is_stopped(stop_event):
+            return None
+        md_cfg = self.config.get("agent_md")
+        if isinstance(md_cfg, dict):
+            if md_cfg.get("enabled", True) is False or md_cfg.get("auto_learn", True) is False:
+                return None
+        if not str(user_message or "").strip() and not str(final_answer or "").strip():
+            return None
+        try:
+            existing = [
+                str(e.get("summary") or "")
+                for e in self.agent_md.list_experiences(limit=30)
+                if isinstance(e, dict) and e.get("summary")
+            ]
+        except Exception:
+            existing = []
+        enriched = self._enrich_tool_records(list(tool_records or []), list(conv or []))
+        messages = build_experience_summary_messages(
+            user_message=user_message,
+            assistant_reply=final_answer,
+            tool_records=enriched,
+            existing_summaries=existing,
+        )
+        try:
+            response = self.llm.chat(
+                messages,
+                tools=None,
+                stream=False,
+                on_delta=None,
+                stop_event=stop_event,
+            )
+        except Exception:
+            return None
+        if not isinstance(response, dict) or response.get("cancelled"):
+            return None
+        items = parse_experience_json(str(response.get("content") or ""))
+        if not items:
+            result = {"items": [], "updated": [], "compacted": False}
+            self.last_experience_update = result
+            return result
+        try:
+            recorded = self.agent_md.record_many(items, source="auto")
+        except Exception:
+            return None
+        result = {
+            "items": recorded,
+            "updated": [
+                str((r.get("item") or {}).get("summary") or "")
+                for r in recorded
+                if isinstance(r, dict)
+            ],
+            "compacted": any(bool(r.get("compacted")) for r in recorded if isinstance(r, dict)),
+        }
+        self.last_experience_update = result
+        return result
 
     @staticmethod
     def _fail(error: str, base_history: List[Dict[str, Any]],
@@ -349,9 +479,9 @@ class AgentSession:
         text_user = str(user_message or "")
         conv: List[Dict[str, Any]] = list(base_history) + [{"role": "user", "content": text_user}]
         try:
-            sys_prompt = self.system_prompt()
+            sys_prompt = self.system_prompt(user_message=text_user)
         except Exception:
-            sys_prompt = build_system_prompt(cfg, skills=None, context={})
+            sys_prompt = build_system_prompt(cfg, skills=None, context={}, agent_md=False)
         schemas = build_tool_schemas(self.tools) if self.tools else None
         by_name = {t.name: t for t in self.tools}
 
@@ -393,6 +523,13 @@ class AgentSession:
                 new_messages = conv + [{"role": "assistant", "content": text}]
                 self._save_if_needed(new_messages)
                 self.messages = new_messages
+                self.update_experience_from_turn(
+                    user_message=text_user,
+                    final_answer=text,
+                    tool_records=tool_records,
+                    conv=conv,
+                    stop_event=stop_event,
+                )
                 return {
                     "ok": True,
                     "content": text,
@@ -415,6 +552,13 @@ class AgentSession:
                 new_messages = conv + [{"role": "assistant", "content": text}]
                 self._save_if_needed(new_messages)
                 self.messages = new_messages
+                self.update_experience_from_turn(
+                    user_message=text_user,
+                    final_answer=text,
+                    tool_records=tool_records,
+                    conv=conv,
+                    stop_event=stop_event,
+                )
                 return {
                     "ok": True,
                     "content": text,

@@ -6,6 +6,26 @@
 
 > 完整历史见 `main_gui.py:CHANGELOG`。以下仅摘录最近版本要点。
 
+### 1.26.51 — 2026-12-28
+
+- **内置 Agent 系统提示词与经验记忆（`agent.md`）**：新增 `agent_core/agent_md.py`（`AgentMdStore` / `ensure_agent_md` / `DEFAULT_AGENT_MD_CONTENT`）；工具启动（`MainWindow` / `AgentChatWidget`）与 Agent 启动（`AgentSession`）时自动加载 `<数据目录>/agent/agent.md`，缺失或为空时自动创建默认模板（独立 `agent/` 子目录，避免 Windows 上与仓库根 `AGENTS.md` 冲突）。
+- **对话结束自动总结经验**：`AgentSession.update_experience_from_turn` 在每轮成功回复后调用轻量总结器提取可复用规则/纠错/协议经验，按摘要与数字差异去重合并后写回 `agent.md`，避免同类问题重复发生；总结失败或取消不影响主对话。
+- **分层存储与摘要触发检索**：`agent.md` 超过 `max_chars`（默认 6000）或单条详情超过 `detail_inline_chars`（默认 800）时自动压缩，详情移入 `agent/experience/`（`index.json` + `<id>.md`），`agent.md` 仅保留摘要/标签/触发词/检索指针；每轮按用户消息匹配摘要触发词自动从经验库加载详情注入系统提示词，并新增 `experience_search` / `experience_get` / `experience_list` / `experience_add` 4 个原生工具。
+- **UI 与配置**：`agent_config.json` 新增 `agent_md` 配置段并在设置对话框提供开关；`/context` 显示 Agent 经验文件状态；新增 `/experience [list|search <词>|show <id>|add <摘要>]` 斜杠命令（别名 `/exp`）。
+- 回归：`test/test_agent_core.py`（309 项）、`test/test_agent_gui.py`（183 项）新增全链路用例，全部通过。
+
+### 1.26.50 — 2026-12-28
+
+- **AI 助手对话区防闪烁**：改为按条目指纹增量更新已有助手气泡/工具卡片，新增行尾部追加，仅在主题切换/清空/身份不匹配时完整重建；保留平滑滚动、用户上滚不回底与工具折叠。
+- **Agent/MCP 串口控制**：新增 `serial_list_ports` / `serial_status` / `serial_open` / `serial_send` / `serial_read` / `serial_close`（33 个 MCP 工具）；桌面端复用主窗口共享 `SerialWorker` 并同步顶栏/配置，独立 MCP 进程用 pyserial。
+- **国网 CCO 版本命令可检索**：`list_frame_commands` / `lookup_dictionary` 支持中英自然语言关键词与别名/优先级评分，「CCO 版本 / CCO 详细版本 / CCO version」首选 `240:62`（AFN=F0H F62，LME 扩展）；`generate_frame(7, "240:62")` 默认补齐 2B 保留字段，生成与预置命令一致的 17 字节模板帧 `68 11 00 40 00 00 00 00 00 00 F0 20 07 00 00 57 16`；提示词与技能补充 `240:62`、`3:1`、`16:104` 速查，并明确南网 `E800F032` 不可发到国网设备。
+- **串口长帧自动收全**：`serial_service` / `serial_agent_bridge` 按协议长度域判断完整帧（68 家族校验长度与 `16H`、HDLC `7E`、Wrapper 长度），收全立即返回；`serial_send` 默认 `wait_ms=3000` / `quiet_ms=300` / `max_rows=40`，1919 字节 CCO 详情应答不再被短静默窗口截断。
+- **长结果 `parse_ref` 分页**：`parse_frame` 新增 `row_offset` / `parse_ref`，`serial_send` / `serial_read` 自动解析结果带 `parse_ref` 与 `parse_hint`；长帧字段表可分页读完，无需重传长 hex。
+- **工具结果摘要合法 JSON**：`summarize_tool_result` 超长时缩短超长 hex、按预算保留 rows，并保留 `parse_ref` / `row_count` / `next_row_offset` / `has_more` 等分页字段，不再把 JSON 字符串拦腰截断。
+- **运行态活动指示**：发送后对话区立即出现带旋转图标、`正在思考…` 与已用时的助手占位气泡；首个 delta 到达后原地转为正文；工具卡片执行中显示旋转图标，完成/失败/拒绝切换为勾/叉/禁用图标；底部状态栏同步显示旋转图标与用时（`0.0s` / `1m05s`）。占位行撤回/替换原地处理，不触发整段重建。
+- **权限与提示词**：串口打开/发送/关闭为写操作（询问确认 / 自动 / 只读拒绝），读取类为只读；提示词与 AI 上下文注入串口流程和当前串口状态。
+- 回归：新增 `test/test_agent_serial_tools.py`（61 项，含 1919 字节长帧/分页、假后端与 `MainWindow` 接线）；GUI 增加增量渲染防闪烁与活动指示器断言；`test_agent_core.py`（247 项）与 `test_mcp_server.py`（278 项）补充分页、摘要与 CCO 检索/模板帧用例；文档与技能副本同步。
+
 ### 1.26.48 — 2026-12-24
 
 - **协议0/协议6 南网645功率因数 DI 修复**：补齐协议0负荷曲线总功率因数、总有功功率、总无功功率映射；协议6 新增南网负荷曲线功率因数 `06120500`~`06120503` 与 `061205FF` 数据块解析，并接入 DI 查询页。

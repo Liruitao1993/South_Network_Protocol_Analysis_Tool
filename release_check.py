@@ -220,6 +220,8 @@ CORE_TESTS = [
     "test/test_python_script_engine.py",
     # AI 助手内核（配置/记忆/技能/工具/会话循环，纯逻辑无 Qt）
     "test/test_agent_core.py",
+    # Agent/MCP 串口工具（参数规范化/打开发送读取关闭/桌面桥线程调度/权限标记）
+    "test/test_agent_serial_tools.py",
 ]
 
 # 可选 offscreen GUI（慢；主题套件本机既有 12 项失败，仅报告不阻断默认）

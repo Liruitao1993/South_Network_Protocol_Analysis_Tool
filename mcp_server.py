@@ -4,7 +4,7 @@
 
 让任意支持 MCP 的 AI Agent（Claude Desktop / Cursor / Codex / Cherry Studio /
 Dify / 自研 Agent 等）接入本工具，完成报文解析、组帧、校验、帧提取、地址替换、
-协议字典查询等能力。
+协议字典查询、串口收发与响应解析等能力。
 
 用法：
     python mcp_server.py                        # stdio 模式（MCP 客户端默认方式）
@@ -59,6 +59,9 @@ SERVER_INSTRUCTIONS = (
     "5) 解析失败/字段看不懂：先 diagnose_frame，再 search_protocol_docs / get_doc_section 查文档依据；\n"
     "   能声明式补充时 propose_overlay，结构/校验复杂时 propose_parser_plugin 写本地解析脚本；\n"
     "   必须 validate_overlay / validate_parser_plugin 通过后再 promote_*，失败保持 candidate，可用 rollback_evolution_asset 回滚。\n"
+    "6) 串口控制：serial_list_ports / serial_status 看端口与当前状态；serial_open 打开（如 COM16 9600 E 校验）；\n"
+    "   generate_frame 组好请求帧后 serial_send 发送并等待应答（可传 protocol 自动分帧/解析）；serial_read 读取缓冲；serial_close 关闭。\n"
+    "   serial_open / serial_send / serial_close 属于写操作，桌面端询问模式会请求确认。\n"
     "所有工具失败时返回 {ok: false, error: ...}，不会抛异常。"
 )
 
@@ -97,7 +100,7 @@ def detect_protocol(text: str, default_protocol: int = 0) -> Dict[str, Any]:
 
 
 def parse_frame(
-    frame_hex: str,
+    frame_hex: Optional[str] = None,
     protocol: ProtocolArg = None,
     parse_level: Optional[str] = None,
     frame_type: Optional[str] = None,
@@ -106,11 +109,18 @@ def parse_frame(
     include_parsed: bool = False,
     max_rows: int = 1000,
     verify: bool = False,
+    row_offset: int = 0,
+    parse_ref: Optional[str] = None,
 ) -> Dict[str, Any]:
     """解析单帧报文（一帧 hex），返回状态、摘要、帧类型与逐字段解析表。
 
+    长帧分页：成功解析会返回 ``parse_ref``；如果 ``has_more=true``，用
+    ``parse_frame(parse_ref=..., row_offset=next_row_offset, max_rows=60)``
+    继续取后续 rows，直到 ``has_more=false``。分页时无需重传 frame_hex。
+
     Args:
-        frame_hex: 十六进制报文，如 "68 0E 00 00 00 00 01 00 01 E8 00 05 EF 16"。
+        frame_hex: 十六进制报文，如 "68 0E 00 00 00 00 01 00 01 E8 00 05 EF 16"；
+            传了 parse_ref 时可省略。
         protocol: 协议索引（0~15）或协议名/别名（"南网"、"645"、"698"、"国网"…）；
             留空/"auto" 时自动识别。
         parse_level: 解析级别（仅协议 8/9/10/11 有效）。
@@ -123,9 +133,12 @@ def parse_frame(
         include_parsed: 是否附带解析器原始 parse() 结构化结果（dict，默认 False）。
         max_rows: rows 最大返回行数（超出的截断并标记 rows_truncated）。
         verify: 是否附带协议校验器结果 validation（默认 False）。
+        row_offset: rows 起始行偏移（默认 0；配合 parse_ref 分页）。
+        parse_ref: 上一次 parse_frame / serial_send 返回的解析缓存引用（分页读取 rows）。
 
     返回 rows 每行字段：字段 / 原始值 / 解析值 / 说明 / 起始偏移 / 结束偏移 / 子字段。
     状态 status 为 "成功"/"失败"；失败时 summary 给出原因。
+    返回含 parse_ref / row_count / rows_returned / has_more / next_row_offset。
     """
     return svc.parse_frame(
         frame_hex,
@@ -137,6 +150,8 @@ def parse_frame(
         include_parsed=include_parsed,
         max_rows=max_rows,
         verify=verify,
+        row_offset=row_offset,
+        parse_ref=parse_ref,
     )
 
 
@@ -202,7 +217,8 @@ def list_frame_commands(protocol: Union[int, str], keyword: str = "", limit: int
     Args:
         protocol: 协议索引或名称。支持组帧：0 南网、6 DLT645、7 国网、8 698.45、
             9 新一代载波、12 模组化、13 依瓦645、14 南网上行、15 Modbus。
-        keyword: 名称/编号关键词过滤（如 "正向"、"E8"、"get"）。
+        keyword: 名称/编号/别名关键词（支持自然语言，如 "国网 CCO 详细版本"、
+            "CCO 版本"、"240:62"；国网详细版本命令为 240:62）。
         limit: 最多返回条数（0=全部）。
 
     每条命令给出 id（供 get_frame_command_schema / generate_frame 使用）与名称。
@@ -225,6 +241,9 @@ def get_frame_command_schema(protocol: Union[int, str], command: str) -> Dict[st
             13 依瓦645: 模板键如 "read_dev_type"，或 "custom"
             14 南网上行: "tpl:0" 或模板名
             15 Modbus: "03" / "10" 等功能码 hex
+
+    国网协议(7)还会返回 aliases（别名）、priority（推荐排序）与 doc（纯文本说明），
+    例如 command="240:62" 即「查询CCO详细版本信息（LME扩展）」。
     """
     return svc.get_frame_command_schema(protocol, command)
 
@@ -381,6 +400,122 @@ def check_test_step(
     无法判定/忽略）、match（规则匹配结果）、verdict（判决明细 lines 等）、step 信息。
     """
     return svc.check_test_step(response_hex, step, protocol=protocol, case_id=case_id)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# 串口控制：列端口 / 状态 / 打开 / 发送等待 / 读取 / 关闭
+# ══════════════════════════════════════════════════════════════════════
+
+def serial_list_ports() -> Dict[str, Any]:
+    """列出系统可用串口（端口名与描述）；打开前先用它确认 COM 端口号。"""
+    return svc.serial_list_ports()
+
+
+def serial_status() -> Dict[str, Any]:
+    """读取当前串口连接状态：是否已打开、端口、波特率、校验位、数据位、停止位与待读字节数。"""
+    return svc.serial_status()
+
+
+def serial_open(
+    port: str,
+    baudrate: int = 9600,
+    parity: str = "N",
+    bytesize: int = 8,
+    stopbits: float = 1.0,
+) -> Dict[str, Any]:
+    """按指定参数打开串口（或切换到新参数）；已相同参数打开时幂等返回。
+
+    Args:
+        port: 串口名，如 "COM16"。
+        baudrate: 波特率（默认 9600）。
+        parity: 校验位：N/E/O 或 无/偶/奇（默认 N 无校验；E=偶校验）。
+        bytesize: 数据位（5/6/7/8，默认 8）。
+        stopbits: 停止位（1/1.5/2，默认 1）。
+
+    桌面端此工具会复用主窗口串口并同步顶栏状态；属于写操作，询问模式需确认。
+    """
+    return svc.serial_open(
+        port,
+        baudrate=baudrate,
+        parity=parity,
+        bytesize=bytesize,
+        stopbits=stopbits,
+    )
+
+
+def serial_send(
+    frame_hex: str,
+    protocol: ProtocolArg = None,
+    wait_ms: int = 3000,
+    quiet_ms: int = 300,
+    parse_response: bool = True,
+    include_rows: bool = True,
+    max_rows: int = 40,
+) -> Dict[str, Any]:
+    """向已打开的串口发送十六进制报文并等待应答；可选按协议分帧并解析响应。
+
+    等待策略：收到完整帧（按协议长度域/定界符自证）立即返回；长帧（如国网
+    240:62 的 1919 字节应答）默认最多等 3000ms，不会被 120ms 静默提前截断。
+    解析结果含 parse_ref；rows 未取完时按 parse_hint 用
+    parse_frame(parse_ref=..., row_offset=next_row_offset, max_rows=60) 分页。
+
+    Args:
+        frame_hex: 要发送的十六进制报文（空格可有可无）。
+        protocol: 响应分帧/解析使用的协议索引或名称；国网协议必须显式传 7（"国网"），
+            因为南网/国网链路层同形，留空自动识别会按南网(0)解析。留空仅建议用于
+            确定是南网/645/698 等可自证帧。
+        wait_ms: 等待应答的最长毫秒数（默认 3000，0~30000）。
+        quiet_ms: 收全一帧前的静默毫秒数（默认 300，收全完整帧会立即返回）。
+        parse_response: 是否对收到的帧调用 parse_frame（默认 True）。
+        include_rows: 解析响应时是否返回逐字段 rows（默认 True）。
+        max_rows: 每帧解析 rows 最大行数（默认 40；超出返回 parse_ref 分页）。
+
+    返回 tx_hex / rx_hex / frames / frame_count / timed_out / elapsed_ms，
+    parse_response=True 时附带 parsed_frames（或 parsed_raw）。
+    发送成功但无应答时 ok=true 且 timed_out=true；属于写操作，询问模式需确认。
+    """
+    return svc.serial_send(
+        frame_hex,
+        protocol=protocol,
+        wait_ms=wait_ms,
+        quiet_ms=quiet_ms,
+        parse_response=parse_response,
+        include_rows=include_rows,
+        max_rows=max_rows,
+    )
+
+
+def serial_read(
+    timeout_ms: int = 500,
+    protocol: ProtocolArg = None,
+    parse_response: bool = True,
+    include_rows: bool = True,
+    max_rows: int = 40,
+) -> Dict[str, Any]:
+    """读取串口已到达/等待到达的数据（不发送），按协议分帧并自动解析响应。
+
+    Args:
+        timeout_ms: 无数据时最多等待毫秒数（默认 500，0 表示立即读取缓冲）。
+        protocol: 分帧/解析所用协议索引或名称（如 7/"国网"）；留空按 68 帧启发式切帧。
+        parse_response: 是否对收到的帧调用 parse_frame（默认 True）。
+        include_rows: 解析响应时是否返回逐字段 rows（默认 True）。
+        max_rows: 每帧解析 rows 最大行数（默认 40；超出返回 parse_ref 分页）。
+
+    返回 rx_hex / rx_byte_length / frames / frame_count / timed_out / elapsed_ms，
+    以及 parsed_frames（含 parse_ref，便于长帧分页）。
+    """
+    return svc.serial_read(
+        timeout_ms=timeout_ms,
+        protocol=protocol,
+        parse_response=parse_response,
+        include_rows=include_rows,
+        max_rows=max_rows,
+    )
+
+
+def serial_close() -> Dict[str, Any]:
+    """关闭当前串口（未打开时也返回成功）；属于写操作，询问模式需确认。"""
+    return svc.serial_close()
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -578,6 +713,7 @@ _TOOLS = (
     validate_frame, list_frame_commands, get_frame_command_schema, generate_frame,
     replace_frame_address, lookup_dictionary,
     get_test_plan, save_test_case, delete_test_case, evaluate_verdict, check_test_step,
+    serial_list_ports, serial_status, serial_open, serial_send, serial_read, serial_close,
     diagnose_frame, search_protocol_docs, get_doc_section, list_evolution_assets,
     propose_overlay, validate_overlay, promote_overlay,
     propose_parser_plugin, validate_parser_plugin, promote_parser_plugin,
@@ -609,6 +745,12 @@ _DIRECT_CALLS = {
     "delete_test_case": delete_test_case,
     "evaluate_verdict": evaluate_verdict,
     "check_test_step": check_test_step,
+    "serial_list_ports": serial_list_ports,
+    "serial_status": serial_status,
+    "serial_open": serial_open,
+    "serial_send": serial_send,
+    "serial_read": serial_read,
+    "serial_close": serial_close,
     "diagnose_frame": diagnose_frame,
     "search_protocol_docs": search_protocol_docs,
     "get_doc_section": get_doc_section,

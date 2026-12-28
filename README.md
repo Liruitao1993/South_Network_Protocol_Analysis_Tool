@@ -109,7 +109,7 @@ python main_gui.py --minimized
 | 查询与档案 | DI、AFN、645 DI、依瓦 DI、OBIS、PLC RF 命令字、Modbus 寄存器、南网上行 DI、新一代业务标识、HDC 报文 ID、拓扑组网统计；档案页按点抄 / 并发抄表 + 可选抄读数据项（645 DI / 698 OAD / STA 模块） |
 | 系统集成 | 托盘、全局热键、剪贴板自动识别、单实例、右键菜单、开机自启、自动更新 |
 | 多端 | PySide6 桌面端（功能全集）、Reflex Web（在线工具 + 产品首页，索引 0–11、13） |
-| MCP 接入 | 自带 MCP 服务器（`mcp_server.py`，stdio / SSE / Streamable HTTP），AI Agent 可直接调用报文解析、组帧、校验、帧提取、地址替换、字典查询、测试方案读写与离线判决等 16 个工具；编译版 exe 加 `--mcp` 即 MCP 服务器（用户无需 Python），`scripts/install_mcp.py` 可一键写入开发机客户端配置；内置技能 [SKILL.md](.agents/skills/nanwang-mcp/SKILL.md) 教 Agent 安装与使用，见 [docs/MCP接入说明.md](docs/MCP接入说明.md) |
+| MCP 接入 | 自带 MCP 服务器（`mcp_server.py`，stdio / SSE / Streamable HTTP），AI Agent 可直接调用报文解析、组帧、校验、帧提取、地址替换、字典查询、串口列端口/开关/发送等待/读取、长帧 `parse_ref` 分页、测试方案读写与离线判决等 33 个工具；编译版 exe 加 `--mcp` 即 MCP 服务器（用户无需 Python），`scripts/install_mcp.py` 可一键写入开发机客户端配置；内置技能 [SKILL.md](.agents/skills/nanwang-mcp/SKILL.md) 教 Agent 安装与使用，见 [docs/MCP接入说明.md](docs/MCP接入说明.md) |
 
 完整清单与逐模块用法见 **[docs/使用说明.md](docs/使用说明.md)**。
 
@@ -117,7 +117,9 @@ python main_gui.py --minimized
 
 桌面端内置「AI 助手」标签页（`agent_chat_widget.py` + `agent_core/`），在「配置 → 模型API管理」中配置任意 OpenAI 兼容模型即可使用：
 
-- **对话式操作**：流式回复按 30fps 合并渲染（避免整页闪空），内容递增时页面平滑向上滚动；消息使用真实圆角气泡 / 卡片（右侧绿色用户气泡、左侧白色 AI 气泡、圆角工具调用卡片、错误卡片与圆角提示胶囊，均带圆形文字头像），不再是 Qt 富文本中无效的 `border-radius`；字体紧凑、单屏信息更多；工具调用卡片默认折叠，点击卡片展开参数与结果；支持 Markdown 表格与代码块；当前协议等界面上下文自动注入提示词。
+- **对话式操作**：流式回复按 30fps 合并渲染，并按条目增量更新已有气泡/工具卡片（不整表重建，避免交互闪烁），内容递增时页面平滑向上滚动；**运行态有旋转图标 + 已用时**（对话区思考占位气泡、底部状态栏与工具卡片同步动效，工具完成/失败/拒绝切换勾/叉/禁用图标）；消息使用真实圆角气泡 / 卡片（右侧绿色用户气泡、左侧白色 AI 气泡、圆角工具调用卡片、错误卡片与圆角提示胶囊，均带圆形文字头像），不再是 Qt 富文本中无效的 `border-radius`；字体紧凑、单屏信息更多；工具调用卡片默认折叠，点击卡片展开参数与结果；支持 Markdown 表格与代码块；当前协议与串口状态等界面上下文自动注入提示词。
+- **串口控制**：Agent 可直接调用 `serial_list_ports` / `serial_status` / `serial_open` / `serial_send` / `serial_read` / `serial_close`，完成「打开 COM16 9600 E 校验读取国网 CCO 详细版本」这类操作；桌面端复用主窗口共享串口并同步顶栏，发送时按协议长度域收全长帧，默认解析响应并返回 `parse_ref`，长字段表可分页读完。
+- **版本命令与长帧**：`list_frame_commands` / `lookup_dictionary` 支持中英自然语言关键词与别名，国网 CCO 详细版本 `240:62` 一次命中，`generate_frame(7, "240:62")` 直接生成 17 字节模板帧；工具结果超长时仍返回合法 JSON 并保留 `parse_ref` / `next_row_offset` 分页信息。
 - **图标化输入区**：输入框全宽在最上方（文本从最左开始，无图标占位）；模型选择/模型管理、上下文估算/进度/协议摘要、附件（回形针）、思考（大脑）、等级、权限下拉、发送（纸飞机）/停止（方块）位于输入框容器底部工具条；状态显示在输入框下方。
 - **持久化交互日志**：用户消息、助手回复、工具调用/结果、报错与斜杠命令自动追加到数据目录 `agent_chat_log.jsonl`（JSONL，带时间戳）；标题栏日志图标可打开，上下文详情显示日志路径。
 - **上下文与思考**：输入框底部显示 token 估算 / 模型窗口 / 占用进度 / 当前协议与报文摘要，点击仪表盘图标查看模型、系统提示词与历史规模；「思考」图标开关 + 低/中/高等级通过 `reasoning_effort` 传给支持该参数的模型。
@@ -190,8 +192,8 @@ PyInstaller 单文件打包的程序常被启发式误报（不是本工具特�
 | [docs/使用说明.md](docs/使用说明.md) | 完整功能清单 + 逐模块使用说明（含截图） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本更新记录 |
 | [docs/开发与测试.md](docs/开发与测试.md) | 项目结构、测试脚本、开发文档 |
-| [docs/MCP接入说明.md](docs/MCP接入说明.md) | MCP 服务器接入：客户端配置、16 个工具、组帧参数速查、测试方案读写与离线判决（让 AI Agent 解析/组帧/核对测试方案） |
-| [.agents/skills/nanwang-mcp/SKILL.md](.agents/skills/nanwang-mcp/SKILL.md) | Agent 技能：MCP 安装/客户端配置、16 个工具速查、解析/组帧/测试方案工作流 |
+| [docs/MCP接入说明.md](docs/MCP接入说明.md) | MCP 服务器接入：客户端配置、33 个工具、串口控制、组帧参数速查、测试方案读写与离线判决（让 AI Agent 解析/组帧/操作串口/核对测试方案） |
+| [.agents/skills/nanwang-mcp/SKILL.md](.agents/skills/nanwang-mcp/SKILL.md) | Agent 技能：MCP 安装/客户端配置、33 个工具速查、解析/组帧/串口/测试方案工作流 |
 | [docs/Lua脚本使用说明.md](docs/Lua脚本使用说明.md) | Lua 脚本 API 参考 |
 | [docs/Web版局域网部署教程.md](docs/Web版局域网部署教程.md) | Web 版零安装部署 |
 | [docs/推广/00-推广总案与30天节奏.md](docs/推广/00-推广总案与30天节奏.md) | 传播渠道与内容节奏（含素材规范） |

@@ -125,7 +125,7 @@ from theme_settings import ThemeManager, ThemeSettingsDialog
 #: 目前只有 698.45（协议8）实现了 parse_to_table(..., verify=False)。
 TOLERANT_PARSE_PROTOCOLS = {8}
 
-APP_VERSION = "1.26.49"
+APP_VERSION = "1.26.51"
 BUILD_DATE = "2026-12-28"  # 编译日期，每次打包前更新
 
 # 作者 GitHub 仓库地址 —— 「关于」对话框 Star 按钮的**唯一来源**。
@@ -167,6 +167,55 @@ _WINDOW_STATE_TABLES = (
 )
 
 CHANGELOG = [
+    (
+        "1.26.51",
+        "2026-12-28",
+        [
+            "**内置 Agent 系统提示词与经验记忆（agent.md + 分层经验库）**：新增纯逻辑模块 `agent_core/agent_md.py`（`AgentMdStore` / `ensure_agent_md` / `DEFAULT_AGENT_MD_CONTENT` / `parse_experience_json`）。"
+            "工具启动（`MainWindow` / `AgentChatWidget`）与 Agent 启动（`AgentSession`）时自动加载 `<数据目录>/agent/agent.md`，文件不存在或为空则自动创建默认系统提示词模板（置于独立 `agent/` 子目录，避免 Windows 上与仓库根 `AGENTS.md` 大小写冲突）。"
+            "每次对话结束后（`AgentSession.update_experience_from_turn`）自动调用轻量经验总结器提取可复用规则/教训，去重合并后更新 `agent.md`（含摘要、标签、触发词、详情），防止同类问题重复发生；总结失败或被取消不影响主对话。",
+            "**分层存储与摘要触发经验库检索**：常规短经验内联保存在 `agent.md`；当 `agent.md` 超过 `max_chars`（默认 6000）或单条详情超过 `detail_inline_chars`（默认 800）时自动压缩，"
+            "详情移入同目录经验库 `agent/experience/`（`index.json` + `<id>.md`），`agent.md` 仅保留摘要、标签、触发词与检索指针。"
+            "每轮问答按用户消息匹配 `agent.md` 摘要/触发词，自动从经验库加载命中详情并注入系统提示词；同时新增 4 个 Agent 原生工具 `experience_search` / `experience_get` / `experience_list` / `experience_add` 供主动检索与记录。"
+            "`build_system_prompt` 注入 `agent.md` 与触发详情；`agent_config.json` 新增 `agent_md` 配置段（`enabled` / `auto_learn` / `path` / `max_chars` / `detail_inline_chars`），设置对话框新增开关。",
+            "**AI 助手 UI 配套**：上下文详情（`/context`）新增「Agent 经验文件（agent.md）」段（路径、体积、内联/经验库条目数）；新增斜杠命令 `/experience [list|search <词>|show <id>|add <摘要>]`（别名 `/exp`）；`.gitignore` 忽略 `/agent/` 与 `/agent_memory.json`。"
+            "回归：`test/test_agent_core.py` 新增 AgentMdStore/分层压缩/摘要触发/自动总结/降级容错用例（309 项全过），`test/test_agent_gui.py` 新增启动自动创建、上下文展示、`/experience`、设置开关用例（183 项全过）。",
+        ],
+    ),
+    (
+        "1.26.50",
+        "2026-12-28",
+        [
+            "**AI 助手对话区增量渲染防闪烁**：`agent_chat_widget.py` 的 `ChatTranscriptView` 新增 `append_rows()` / `relayout()`，"
+            "`AgentChatWidget` 维护已渲染条目身份与指纹、行控件和工具卡片引用；`tool_call` / `tool_result` / 流式增量 / 工具展开收起时"
+            "只原地更新已有助手气泡和工具卡片，或向尾部追加新行，不再全量销毁重建对话区；仅主题切换、清空或条目身份不匹配时走完整重建兜底。"
+            "`_BubbleTextView.set_bubble_html()` 在 `setHtml()` 期间暂时关闭自身更新，避免局部瞬态空白；原有平滑滚动、用户上滚不强制回底、"
+            "工具卡片折叠/展开与 `toPlainText()` 行为保持不变。",
+            "**Agent / MCP 串口控制工具（6 个）**：新增 `serial_list_ports` / `serial_status` / `serial_open` / `serial_send` / "
+            "`serial_read` / `serial_close`，支持端口、波特率、校验位（N/E/O 与 无/偶/奇）、数据位、停止位；`serial_send` 可等待应答、"
+            "按静默窗口收帧、复用 `frame_deframe` 按协议分帧，并直接调用 `parse_frame` 返回 `parsed_frames`。"
+            "桌面端新增 `serial_agent_bridge.DesktopSerialBackend`，把 Agent 后台线程调用排回主线程并复用主窗口共享 `SerialWorker`，"
+            "同步顶栏按钮/下拉框/状态标签/连接指示与 `config.json`；独立 MCP 进程由 `serial_service.StandaloneSerialBackend` 用 pyserial 自行打开。",
+            "**串口权限与上下文**：`_WRITE_TOOLS` 增加 `serial_open` / `serial_send` / `serial_close`（询问确认、自动执行、只读拒绝），"
+            "`serial_list_ports` / `serial_status` / `serial_read` 为只读；系统提示词增加串口工作流，主窗口 AI 上下文注入当前串口状态（线程安全快照）。"
+            "关闭主窗口时卸载桌面串口桥；提示词、MCP 接入说明、Agent 说明与各平台 `nanwang-mcp` 技能副本同步为 33 个 MCP 工具。",
+            "**国网 CCO 版本命令与长帧解析**：`mcp_service` 的 `list_frame_commands` / `lookup_dictionary` 支持自然语言关键词与别名/优先级评分，"
+            "「CCO 版本 / CCO 详细版本 / CCO version」首选 `240:62`（AFN=F0H F62，LME 扩展）；`generate_frame(7, \"240:62\")` 补齐 2B 保留字段，"
+            "生成与预置命令一致的 17 字节模板帧 `68 11 00 40 00 00 00 00 00 00 F0 20 07 00 00 57 16`；系统提示词与内置技能补充 `240:62` / `3:1` / `16:104` 速查，"
+            "并明确南网 `E800F032` 不可发到国网设备。`serial_service` / `serial_agent_bridge` 按协议长度域判断完整帧（68 家族校验长度与 `16H`、"
+            "HDLC `7E`、Wrapper 长度）并收全即返回；`serial_send` 默认 `wait_ms=3000` / `quiet_ms=300` / `max_rows=40`，1919 字节长帧不再被静默窗口截断。"
+            "`parse_frame` 新增 `row_offset` / `parse_ref` 分页，`serial_send` / `serial_read` 自动解析结果带 `parse_ref` 与 `parse_hint`；"
+            "`summarize_tool_result` 超长时输出合法 JSON 摘要并保留分页字段，不再截断 JSON 字符串。",
+            "**运行态活动指示（图标变化 + 用时）**：新增轻量 `_ActivitySpinner`（80ms 主定时器推进旋转弧，空闲时为状态点，不常驻 CPU）与 `_ThinkingActivityStrip`；"
+            "发送后对话区立即出现含旋转图标、`正在思考…` 与已用时的助手占位气泡，首个 delta 到达后原地切换为正文并隐藏活动条；"
+            "工具卡片执行中显示旋转图标，完成/失败/拒绝分别切换为勾/叉/禁用图标；底部状态栏同步显示旋转图标、阶段文案与 `0.0s` / `1m05s` 用时。"
+            "占位行撤回与末尾行类型替换通过 `ChatTranscriptView.remove_rows_from()` / `replace_row()` 原地处理，不触发整段重建。",
+            "回归：新增 `test/test_agent_serial_tools.py`（61 项：参数规范化/分帧、假后端下 list/status/open/send/read/close、1919 字节完整帧判定、"
+            "长帧收全即返回、自动解析与 `parse_ref` 分页、写权限标记、桌面桥跨线程调度、真实 `MainWindow` 顶栏/上下文/配置同步）并登记 `release_check.py:CORE_TESTS`；"
+            "`test_agent_gui.py` 增加增量渲染防闪烁与运行态活动指示（旋转帧推进/占位气泡/工具图标切换/占位行撤回不重建）断言；"
+            "`test_agent_core.py`（247 项）与 `test_mcp_server.py`（278 项）补充分页、合法 JSON 摘要与 CCO 检索/模板帧用例。",
+        ],
+    ),
     (
         "1.26.49",
         "2026-12-28",
@@ -4732,6 +4781,16 @@ class MainWindow(QMainWindow):
         self.serial_worker.baudrate_changed.connect(self._on_serial_baudrate_changed)
         self._refresh_serial_ports()
         self._load_serial_config()
+        # 桌面端 Agent/MCP 串口桥：复用上面这个共享 SerialWorker，并把调用排回主线程
+        self._agent_serial_bridge = None
+        try:
+            from serial_agent_bridge import DesktopSerialBackend
+            import mcp_service
+
+            self._agent_serial_bridge = DesktopSerialBackend(self)
+            mcp_service.set_serial_backend(self._agent_serial_bridge)
+        except Exception as exc:  # noqa: BLE001 - 串口桥异常不影响主界面启动
+            print(f"[串口桥] 初始化失败：{exc}")
 
         # 选项卡（图标为 Lucide 线性图标，颜色随亮/暗主题自适应，见 app_icons.py）
         self.tab_widget = QTabWidget()
@@ -4909,9 +4968,21 @@ class MainWindow(QMainWindow):
         )
         self.tab_widget.setTabVisible(self._transceiver_tab_index, False)
 
-        # AI 助手页面（常驻，与协议无关）：所有工具调用在后台线程执行
+        # AI 助手页面（常驻，与协议无关）：工具启动时加载 agent.md（缺失自动创建）
+        try:
+            from agent_core import ensure_agent_md, load_agent_config
+
+            _agent_md_cfg = load_agent_config()
+            _agent_md_section = (
+                _agent_md_cfg.get("agent_md") if isinstance(_agent_md_cfg, dict) else None
+            )
+            if not (isinstance(_agent_md_section, dict)
+                    and _agent_md_section.get("enabled", True) is False):
+                ensure_agent_md(config=_agent_md_cfg if isinstance(_agent_md_cfg, dict) else None)
+        except Exception:
+            pass
         self.agent_chat_widget = AgentChatWidget(
-            get_context=lambda: {"protocol": self.protocol_combo.currentText()}
+            get_context=self._agent_chat_context
         )
         self.agent_chat_widget.restyle_for_theme(self._is_dark_theme())
         self._agent_chat_tab_index = self.tab_widget.addTab(
@@ -11527,6 +11598,19 @@ class MainWindow(QMainWindow):
             _safe_wait(qt, 500)
 
         # 3) 串口工作线程
+        bridge = getattr(self, "_agent_serial_bridge", None)
+        if bridge is not None:
+            try:
+                bridge.shutdown()
+            except Exception:
+                pass
+            try:
+                import mcp_service
+
+                mcp_service.reset_serial_backend(bridge)
+            except Exception:
+                pass
+            self._agent_serial_bridge = None
         sw = getattr(self, "serial_worker", None)
         if sw is not None:
             try:
@@ -16849,6 +16933,24 @@ class MainWindow(QMainWindow):
         if callable(focus):
             focus()
 
+    def _agent_chat_context(self):
+        """返回 AI 助手界面上下文（可被 Agent 工作线程调用）。"""
+        context = {}
+        try:
+            context["protocol"] = self.protocol_combo.currentText()
+            context["protocol_index"] = self.protocol_combo.currentIndex()
+        except Exception:
+            pass
+        bridge = getattr(self, "_agent_serial_bridge", None)
+        if bridge is not None and not getattr(self, "_is_closing", False):
+            try:
+                status = bridge.status()
+                if isinstance(status, dict) and status.get("ok", True):
+                    context["serial"] = status
+            except Exception:
+                pass
+        return context
+
     def _refresh_serial_ports(self):
         """刷新可用串口列表"""
         from serial_worker import SerialWorker
@@ -16865,19 +16967,252 @@ class MainWindow(QMainWindow):
                 self.serial_port_combo.setCurrentIndex(idx)
         self._update_serial_statusbar()
 
+    def _set_serial_ui_state(self, connected: bool):
+        """统一刷新顶部串口按钮/下拉框/状态标签。"""
+        try:
+            if connected:
+                self.serial_open_btn.setText("关闭串口")
+                set_btn(self.serial_open_btn, "danger")
+                self.serial_status_label.setText("已连接")
+                self.serial_status_label.setStyleSheet(
+                    self._serial_status_style("#4CAF50")
+                )
+            else:
+                self.serial_open_btn.setText("打开串口")
+                set_btn(self.serial_open_btn, "success")
+                self.serial_status_label.setText("未连接")
+                self.serial_status_label.setStyleSheet(
+                    self._serial_status_style("#999")
+                )
+            for combo in (
+                self.serial_port_combo,
+                self.serial_baud_combo,
+                self.serial_parity_combo,
+            ):
+                combo.setEnabled(not connected)
+        except RuntimeError:
+            pass
+        self._update_serial_statusbar()
+
+    def _select_serial_ui_params(self, params: dict):
+        """把 Agent 传入的串口参数同步到顶栏控件（不触发打开动作）。"""
+        port = str(params.get("port") or "")
+        port_combo = getattr(self, "serial_port_combo", None)
+        if port_combo is not None:
+            port_combo.blockSignals(True)
+            try:
+                found = -1
+                for i in range(port_combo.count()):
+                    if port_combo.itemText(i).strip().casefold() == port.casefold():
+                        found = i
+                        break
+                if found < 0:
+                    port_combo.addItem(port)
+                    found = port_combo.count() - 1
+                port_combo.setCurrentIndex(found)
+            finally:
+                port_combo.blockSignals(False)
+        baud_combo = getattr(self, "serial_baud_combo", None)
+        if baud_combo is not None:
+            baud_combo.blockSignals(True)
+            try:
+                baud_combo.setCurrentText(str(params.get("baudrate")))
+            finally:
+                baud_combo.blockSignals(False)
+        parity_combo = getattr(self, "serial_parity_combo", None)
+        if parity_combo is not None:
+            parity_combo.blockSignals(True)
+            try:
+                parity_combo.setCurrentText(str(params.get("parity_label") or "无"))
+            finally:
+                parity_combo.blockSignals(False)
+        self._update_serial_statusbar()
+
+    def _agent_serial_status(self):
+        """给 Agent/MCP 的线程安全串口状态快照（由串口桥排回主线程调用）。"""
+        from serial_service import normalize_serial_parity, parity_label
+
+        worker = getattr(self, "serial_worker", None)
+        if worker is None:
+            return {"ok": False, "error": "串口工作线程尚未初始化"}
+        connected = bool(worker.is_open())
+        port = worker.port_name()
+        baud = worker.baudrate()
+        parity_raw = worker.parity()
+        bytesize = worker.bytesize()
+        stopbits = worker.stopbits()
+        try:
+            parity = normalize_serial_parity(parity_raw)
+        except ValueError:
+            parity = "N"
+        if not connected:
+            port_combo = getattr(self, "serial_port_combo", None)
+            baud_combo = getattr(self, "serial_baud_combo", None)
+            parity_combo = getattr(self, "serial_parity_combo", None)
+            if port_combo is not None:
+                text = port_combo.currentText().strip()
+                if text:
+                    port = text
+            if baud_combo is not None:
+                try:
+                    baud = int(baud_combo.currentText().strip())
+                except (TypeError, ValueError):
+                    pass
+            if parity_combo is not None:
+                try:
+                    parity = normalize_serial_parity(parity_combo.currentText())
+                except ValueError:
+                    pass
+        return {
+            "ok": True,
+            "connected": connected,
+            "port": port,
+            "baudrate": int(baud),
+            "parity": parity,
+            "parity_label": parity_label(parity),
+            "bytesize": int(bytesize),
+            "stopbits": float(stopbits),
+        }
+
+    def _agent_serial_open(
+        self,
+        port,
+        baudrate=9600,
+        parity="N",
+        bytesize=8,
+        stopbits=1.0,
+    ):
+        """打开/切换串口供 Agent 使用；参数与 UI、SerialWorker 保持一致。"""
+        from serial_service import normalize_serial_open_args
+
+        try:
+            params = normalize_serial_open_args(
+                port,
+                baudrate=baudrate,
+                parity=parity,
+                bytesize=bytesize,
+                stopbits=stopbits,
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        worker = getattr(self, "serial_worker", None)
+        if worker is None:
+            return {"ok": False, "error": "串口工作线程尚未初始化"}
+
+        if worker.is_open():
+            try:
+                current = normalize_serial_open_args(
+                    worker.port_name(),
+                    baudrate=worker.baudrate(),
+                    parity=worker.parity(),
+                    bytesize=worker.bytesize(),
+                    stopbits=worker.stopbits(),
+                )
+                same = (
+                    current["port"].casefold() == params["port"].casefold()
+                    and current["baudrate"] == params["baudrate"]
+                    and current["parity"] == params["parity"]
+                    and current["bytesize"] == params["bytesize"]
+                    and current["stopbits"] == params["stopbits"]
+                )
+            except ValueError:
+                same = False
+            if same:
+                self._select_serial_ui_params(params)
+                out = self._agent_serial_status()
+                out.update(
+                    {
+                        "already_open": True,
+                        "message": (
+                            f"串口已按相同参数打开：{params['port']} @ "
+                            f"{params['baudrate']} {params['parity_label']}校验"
+                        ),
+                    }
+                )
+                return out
+            worker.close_port()
+
+        self._select_serial_ui_params(params)
+        worker.configure(
+            params["port"],
+            baudrate=params["baudrate"],
+            parity=params["parity"],
+            bytesize=params["bytesize"],
+            stopbits=params["stopbits"],
+        )
+        try:
+            opened = bool(worker.open_port())
+        except Exception as exc:  # noqa: BLE001
+            self._set_serial_ui_state(False)
+            return {"ok": False, "error": f"打开串口失败：{exc}"}
+        if not opened:
+            self._set_serial_ui_state(False)
+            return {
+                "ok": False,
+                "error": (
+                    f"打开串口失败：{params['port']} @ {params['baudrate']} "
+                    f"{params['parity_label']}校验（请确认端口存在且未被占用）"
+                ),
+            }
+        self._set_serial_ui_state(True)
+        self._save_serial_config()
+        out = self._agent_serial_status()
+        out.update(
+            {
+                "already_open": False,
+                "message": (
+                    f"已打开 {params['port']} @ {params['baudrate']} "
+                    f"{params['parity_label']}校验"
+                ),
+            }
+        )
+        return out
+
+    def _agent_serial_send_prepare(self, data):
+        """在 UI 线程把 Agent 待发送字节写入共享 SerialWorker。"""
+        worker = getattr(self, "serial_worker", None)
+        if worker is None:
+            return {"ok": False, "error": "串口工作线程尚未初始化"}
+        try:
+            payload = bytes(data or b"")
+        except Exception:
+            return {"ok": False, "error": "发送数据格式非法"}
+        if not payload:
+            return {"ok": False, "error": "发送内容为空"}
+        if not worker.is_open():
+            return {"ok": False, "error": "串口未打开，请先调用 serial_open"}
+        try:
+            sent = worker.send_frame(payload)
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": f"发送失败：{exc}"}
+        if not sent:
+            return {"ok": False, "error": "发送失败（串口可能已断开）"}
+        return {"ok": True, "sent_bytes": len(payload)}
+
+    def _agent_serial_close(self):
+        """关闭共享串口并同步顶栏状态。"""
+        worker = getattr(self, "serial_worker", None)
+        if worker is None:
+            return {"ok": False, "error": "串口工作线程尚未初始化"}
+        was_open = bool(worker.is_open())
+        if was_open:
+            worker.close_port()
+        self._set_serial_ui_state(False)
+        if was_open:
+            self._save_serial_config()
+        out = self._agent_serial_status()
+        out.update(
+            {
+                "already_closed": not was_open,
+                "message": "串口已关闭" if was_open else "串口本就未打开",
+            }
+        )
+        return out
+
     def _on_serial_open_clicked(self):
         """打开/关闭串口按钮点击"""
         if self.serial_worker.is_open():
-            self.serial_worker.close_port()
-            self.serial_open_btn.setText("打开串口")
-            set_btn(self.serial_open_btn, "success")
-            self.serial_port_combo.setEnabled(True)
-            self.serial_baud_combo.setEnabled(True)
-            self.serial_parity_combo.setEnabled(True)
-            self.serial_status_label.setText("未连接")
-            self.serial_status_label.setStyleSheet(self._serial_status_style("#999"))
-            self._update_serial_statusbar()
-            self._save_serial_config()
+            self._agent_serial_close()
         else:
             port = self.serial_port_combo.currentText()
             if not port:
@@ -16887,32 +17222,11 @@ class MainWindow(QMainWindow):
             if baud is None:
                 return
             parity = self.serial_parity_combo.currentText()
-            self.serial_worker.configure(port, baudrate=baud, parity=parity)
-            if self.serial_worker.open_port():
-                self.serial_open_btn.setText("关闭串口")
-                set_btn(self.serial_open_btn, "danger")
-                self.serial_port_combo.setEnabled(False)
-                self.serial_baud_combo.setEnabled(False)
-                self.serial_parity_combo.setEnabled(False)
-                self.serial_status_label.setText("已连接")
-                self.serial_status_label.setStyleSheet(
-                    "color: #4CAF50; font-size: 12px;"
-                )
-                self._update_serial_statusbar()
-                self._save_serial_config()
+            self._agent_serial_open(port, baud, parity)
 
     def _on_serial_connection_changed(self, connected: bool):
         """串口连接状态变化回调"""
-        if not connected and self.serial_open_btn.text() == "关闭串口":
-            # 被动断开（如设备拔出）
-            self.serial_open_btn.setText("打开串口")
-            set_btn(self.serial_open_btn, "success")
-            self.serial_port_combo.setEnabled(True)
-            self.serial_baud_combo.setEnabled(True)
-            self.serial_parity_combo.setEnabled(True)
-            self.serial_status_label.setText("未连接")
-            self.serial_status_label.setStyleSheet(self._serial_status_style("#999"))
-            self._update_serial_statusbar()
+        self._set_serial_ui_state(bool(connected))
 
     def _on_serial_error(self, msg: str):
         """串口错误回调"""

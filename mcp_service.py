@@ -23,6 +23,9 @@ import html
 import json
 import os
 import re
+import threading
+import uuid
+from collections import OrderedDict
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -38,6 +41,7 @@ from parser_registry import get_parser_class
 # 说明：为让测试与调用方好替换，这里只在函数内部 import。
 
 MAX_ROWS_DEFAULT = 1000
+PARSE_CACHE_MAX = 64
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -342,6 +346,39 @@ def _rows_to_dicts(rows: Sequence[Any], max_rows: int = 0) -> Tuple[List[Dict[st
     return out, limit < total, total
 
 
+# ── 解析结果缓存（parse_ref 分页）────────────────────────────────────
+# 长帧（如国网 240:62 的 1919 字节应答）逐字段行数常达数百行；工具结果有字符
+# 预算，不能一次塞满。parse_frame 把完整行表缓存在内存里，返回 parse_ref，
+# 后续用 parse_frame(parse_ref=..., row_offset=..., max_rows=...) 分页读完。
+_PARSE_CACHE_LOCK = threading.RLock()
+_PARSE_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+
+
+def _store_parse_cache(entry: Dict[str, Any]) -> str:
+    """缓存一次完整解析结果并返回 parse_ref（FIFO/LRU 上限 PARSE_CACHE_MAX）。"""
+    ref = uuid.uuid4().hex[:12]
+    with _PARSE_CACHE_LOCK:
+        _PARSE_CACHE[ref] = entry
+        _PARSE_CACHE.move_to_end(ref)
+        while len(_PARSE_CACHE) > PARSE_CACHE_MAX:
+            _PARSE_CACHE.popitem(last=False)
+    return ref
+
+
+def _get_parse_cache(ref: str) -> Optional[Dict[str, Any]]:
+    with _PARSE_CACHE_LOCK:
+        entry = _PARSE_CACHE.get(str(ref or "").strip())
+        if entry is not None:
+            _PARSE_CACHE.move_to_end(str(ref).strip())
+        return entry
+
+
+def clear_parse_cache() -> None:
+    """清空 parse_ref 缓存（测试/长会话内存回收用）。"""
+    with _PARSE_CACHE_LOCK:
+        _PARSE_CACHE.clear()
+
+
 _EVO_CFG_CACHE: Dict[str, Any] = {"path": None, "mtime": None, "value": {}}
 
 
@@ -493,8 +530,29 @@ def _parse_bytes(
     }
 
 
+def _page_normalized_rows(
+    rows: Sequence[Any], max_rows: int, row_offset: int = 0
+) -> Tuple[List[Dict[str, Any]], int, int, int, bool]:
+    """按 row_offset/max_rows 切一页并转成统一 dict 行。"""
+    total = len(rows)
+    try:
+        offset = max(0, int(row_offset or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        limit_n = int(max_rows or 0)
+    except (TypeError, ValueError):
+        limit_n = 0
+    if limit_n <= 0:
+        limit_n = total
+    page = [_normalize_row(r) for r in rows[offset: offset + limit_n]]
+    next_offset = offset + len(page)
+    has_more = next_offset < total
+    return page, offset, total, next_offset, has_more
+
+
 def parse_frame(
-    frame_hex: Any,
+    frame_hex: Any = None,
     protocol: Any = None,
     parse_level: Optional[str] = None,
     frame_type: Optional[str] = None,
@@ -503,11 +561,70 @@ def parse_frame(
     include_parsed: bool = False,
     max_rows: int = MAX_ROWS_DEFAULT,
     verify: bool = False,
+    row_offset: int = 0,
+    parse_ref: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """解析单帧报文。
+    """解析单帧报文；长结果可用 parse_ref 分页读取 rows。
 
     protocol 为空/``"auto"`` 时自动识别；parse_level 仅协议 8/9/10/11 有意义。
+    成功解析会返回 ``parse_ref``，后续可只传 ``parse_ref`` + ``row_offset`` +
+    ``max_rows`` 分页取回完整 rows，无需重传长 hex。
     """
+    ref = str(parse_ref or "").strip()
+    if ref:
+        entry = _get_parse_cache(ref)
+        if entry is None:
+            return {
+                "ok": False,
+                "error": (
+                    f"parse_ref 已失效或不存在：{ref}；"
+                    "请重新 parse_frame 或 serial_send 获取新的 parse_ref"
+                ),
+            }
+        rows_raw = entry.get("rows") or []
+        out: Dict[str, Any] = {
+            "ok": True,
+            "parse_ref": ref,
+            "from_parse_ref": True,
+            "protocol": entry.get("protocol"),
+            "protocol_name": entry.get("protocol_name", ""),
+            "byte_length": entry.get("byte_length", 0),
+            "frame_hex_omitted": True,
+            "status": entry.get("status", ""),
+            "frame_type": entry.get("frame_type", ""),
+            "summary": entry.get("summary", ""),
+            "row_count": len(rows_raw),
+        }
+        for key in ("detected", "ed_wrapper", "overlays", "plugins"):
+            if entry.get(key):
+                out[key] = entry[key]
+        if include_rows:
+            page, offset, total, next_offset, has_more = _page_normalized_rows(
+                rows_raw, max_rows, row_offset
+            )
+            out["rows"] = page
+            out["row_offset"] = offset
+            out["rows_returned"] = len(page)
+            out["has_more"] = has_more
+            if has_more:
+                out["rows_truncated"] = True
+                out["next_row_offset"] = next_offset
+            elif offset > 0:
+                out["rows_truncated"] = True
+        else:
+            out["rows_available"] = bool(rows_raw)
+            out["rows_hint"] = (
+                "include_rows=True 或 parse_frame(parse_ref=..., row_offset=..., max_rows=...) 取字段表"
+            )
+        if include_parsed or verify:
+            out["note"] = "parse_ref 分页不返回 include_parsed/verify；需要时请用原始 frame_hex 重新调用"
+        return out
+
+    if frame_hex is None or str(frame_hex).strip() == "":
+        return {
+            "ok": False,
+            "error": "缺少 frame_hex（或传 parse_ref 分页读取已解析结果）",
+        }
     try:
         data, clean = parse_hex_text(frame_hex)
     except ValueError as exc:
@@ -542,8 +659,23 @@ def parse_frame(
             "frame_hex": clean,
         }
 
+    parse_ref_value = _store_parse_cache({
+        "protocol": idx,
+        "protocol_name": meta["name"],
+        "byte_length": len(data),
+        "status": parsed["status"],
+        "frame_type": parsed["frame_type"],
+        "summary": parsed["summary"],
+        "rows": list(parsed["rows"]),
+        **({"detected": detected} if detected else {}),
+        **({"ed_wrapper": parsed["ed_wrapper"]} if parsed.get("ed_wrapper") else {}),
+        **({"overlays": parsed["overlays"]} if parsed.get("overlays") else {}),
+        **({"plugins": parsed["plugins"]} if parsed.get("plugins") else {}),
+    })
+
     out: Dict[str, Any] = {
         "ok": True,
+        "parse_ref": parse_ref_value,
         "protocol": idx,
         "protocol_name": meta["name"],
         "frame_hex": _hex_spaced(data),
@@ -566,14 +698,22 @@ def parse_frame(
             "再决定 propose_overlay 或 propose_parser_plugin（验证通过后 promote）"
         )
     if include_rows:
-        rows, truncated, total = _rows_to_dicts(parsed["rows"], max_rows)
+        rows, offset, total, next_offset, has_more = _page_normalized_rows(
+            parsed["rows"], max_rows, row_offset
+        )
         out["row_count"] = total
         out["rows"] = rows
-        if truncated:
+        out["row_offset"] = offset
+        out["rows_returned"] = len(rows)
+        out["has_more"] = has_more
+        if has_more:
             out["rows_truncated"] = True
-            out["rows_returned"] = len(rows)
+            out["next_row_offset"] = next_offset
+        elif offset > 0:
+            out["rows_truncated"] = True
     else:
         out["row_count"] = len(parsed["rows"])
+        out["rows_available"] = bool(parsed["rows"])
 
     if verify:
         out["validation"] = validate_frame(clean, idx)
@@ -885,6 +1025,94 @@ def _summarize_schema_fields(fields: Iterable[Dict[str, Any]]) -> List[Dict[str,
     return out
 
 
+def _plain_doc_text(doc: Any, limit: int = 800) -> str:
+    """HTML 帮助文本 → 纯文本（给 Agent 阅读，去掉标签和多余空白）。"""
+    text = str(doc or "")
+    if not text:
+        return ""
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|tr|li|h[1-6])>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n", text).strip()
+    return text[:limit]
+
+
+def _search_tokens(keyword: Any) -> List[str]:
+    """自然语言关键词 → 检索 token（中英混排拆分，保留连写串）。"""
+    text = str(keyword or "").strip().lower()
+    if not text:
+        return []
+    tokens: List[str] = []
+    compact = re.sub(r"\s+", "", text)
+    if compact:
+        tokens.append(compact)
+    for part in re.split(r"[\s,，;；/\\|()（）\[\]【】<>=]+", text):
+        part = part.strip()
+        if not part:
+            continue
+        if re.fullmatch(r"[0-9a-fx:./]+", part) and re.search(r"[0-9:./]", part):
+            pieces = [part]
+        else:
+            pieces = re.findall(r"[a-z]+|[0-9]+|[\u4e00-\u9fff]+", part)
+        for piece in pieces:
+            piece = piece.strip(":./")
+            if piece and piece not in tokens:
+                tokens.append(piece)
+    return tokens
+
+
+def _search_score(
+    keyword: Any,
+    *,
+    id_text: str = "",
+    name: str = "",
+    aliases: Sequence[Any] = (),
+    doc: str = "",
+    priority: int = 0,
+) -> int:
+    """关键词匹配得分；0=不匹配，越大越相关（priority 用于同分排序）。"""
+    kw = str(keyword or "").strip().lower()
+    if not kw:
+        return 1
+    compact_kw = re.sub(r"\s+", "", kw)
+    alias_text = " ".join(str(a) for a in aliases if a is not None)
+    hay = {
+        "id": str(id_text or "").lower(),
+        "name": str(name or "").lower(),
+        "aliases": alias_text.lower(),
+        "doc": str(doc or "").lower(),
+    }
+    tokens = [t for t in _search_tokens(kw) if t != compact_kw]
+    if not tokens:
+        tokens = [compact_kw] if compact_kw else []
+    score = 0
+    for token in tokens:
+        if token in hay["id"]:
+            score += 30
+        elif token in hay["name"]:
+            score += 20
+        elif token in hay["aliases"]:
+            score += 16
+        elif token in hay["doc"]:
+            score += 4
+        else:
+            return 0
+    if compact_kw:
+        if compact_kw in hay["id"]:
+            score += 60
+        elif compact_kw in hay["aliases"]:
+            score += 40
+        elif compact_kw in hay["name"]:
+            score += 50
+        elif compact_kw in hay["doc"]:
+            score += 8
+    # priority 是业务排序权重（CCO 详细版本 > 基本版本 > 升级后版本 > 福建增补）；
+    # 放大到与关键词得分同量级，避免「CCO」这类短词被低价值同名命令压过。
+    return score * 10 + max(0, int(priority or 0)) * 5
+
+
 def _di_key_from_command(command: Any) -> Tuple[int, int, int, int]:
     if isinstance(command, (list, tuple)) and len(command) == 4:
         vals = tuple(_as_int(x) for x in command)
@@ -986,10 +1214,36 @@ def list_frame_commands(protocol: Any, keyword: str = "", limit: int = 100) -> D
         from gdw_send_frame_lib import GDWFrameGenerator
 
         gen = GDWFrameGenerator()
+        scored: List[Tuple[int, Dict[str, Any]]] = []
         for afn, fn, name in gen.get_supported_afn_fn():
+            schema = gen.get_schema(afn, fn) or {}
+            aliases = list(schema.get("aliases") or [])
+            priority = _as_int(schema.get("priority"), 0)
             cmd_id = f"{afn}:{fn}"
-            if keep(cmd_id, name, f"{afn:02X}", f"{fn:02X}"):
-                commands.append({"id": cmd_id, "name": name, "afn": afn, "fn": fn})
+            id_text = f"{cmd_id} {afn:02X}:{fn:02X} AFN={afn:02X}H F{fn} F{fn:02X}"
+            score = _search_score(
+                keyword,
+                id_text=id_text,
+                name=name,
+                aliases=aliases,
+                priority=priority,
+            )
+            if kw and score <= 0:
+                continue
+            item: Dict[str, Any] = {
+                "id": cmd_id,
+                "name": name,
+                "afn": afn,
+                "fn": fn,
+            }
+            if aliases:
+                item["aliases"] = aliases
+            if priority:
+                item["priority"] = priority
+            scored.append((score, item))
+        if kw:
+            scored.sort(key=lambda pair: (-pair[0], pair[1].get("afn", 0), pair[1].get("fn", 0)))
+        commands.extend(item for _score, item in scored)
 
     elif idx == 8:
         from dl_t698_45_frame_schema import DLT69845_FIELD_SCHEMA
@@ -1144,9 +1398,15 @@ def get_frame_command_schema(protocol: Any, command: str) -> Dict[str, Any]:
             schema = gen.get_schema(afn, fn)
             if schema is None:
                 raise ValueError(f"未知国网 AFN/Fn：{afn}:{fn}（可用 list_frame_commands 查询）")
+            aliases = list(schema.get("aliases") or [])
             return {
                 "ok": True, "protocol": idx, "command": f"{afn}:{fn}",
                 "name": schema.get("name", ""), "direction": schema.get("direction", ""),
+                **({"aliases": aliases} if aliases else {}),
+                **({"priority": _as_int(schema.get("priority"), 0)}
+                   if schema.get("priority") else {}),
+                **({"doc": _plain_doc_text(schema.get("doc", ""))}
+                   if schema.get("doc") else {}),
                 "fields": _summarize_schema_fields(schema.get("fields", [])),
                 "address_params": [
                     "src_addr", "dst_addr", "relay_addrs", "info(信息域配置字典)",
@@ -1388,6 +1648,16 @@ def _gen_gdw(command: Any, params: Dict[str, Any]) -> bytes:
     fields = params.get("fields")
     if fields is None:
         fields = {k: v for k, v in params.items() if k not in reserved}
+    field_values = dict(fields or {})
+    gen = GDWFrameGenerator()
+    schema = gen.get_schema(afn, fn) or {}
+    # 下行命令的 Schema 默认值必须落进数据单元：例如 240:62 的「保留(2B)=0x0000」。
+    # 上行命令的数据单元由 extra_data 提供，不能套用下行字段默认值。
+    if str(schema.get("direction") or "").lower() != "up":
+        for field in schema.get("fields", []):
+            fname = field.get("name")
+            if fname and "default" in field and fname not in field_values:
+                field_values[fname] = field.get("default")
 
     src = re.sub(r"\s", "", str(params.get("src_addr", "000000000000")))
     dst = re.sub(r"\s", "", str(params.get("dst_addr", "000000000000")))
@@ -1396,9 +1666,8 @@ def _gen_gdw(command: Any, params: Dict[str, Any]) -> bytes:
         relay = [x for x in re.split(r"[\s,;，；]+", relay) if x]
     extra = _coerce_bytes(params.get("extra_data", b""))
 
-    gen = GDWFrameGenerator()
     return gen.generate_frame(
-        afn, fn, dict(fields or {}), info_defaults,
+        afn, fn, field_values, info_defaults,
         src_addr=src, dst_addr=dst, relay_addrs=list(relay), extra_data=extra,
     )
 
@@ -2044,15 +2313,36 @@ def lookup_dictionary(protocol: Any, keyword: str, limit: int = 50) -> Dict[str,
     elif idx == 7:
         from gdw_send_frame_lib import GDWFrameGenerator
 
-        kw_u = kw.upper()
-        for afn, fn, name in GDWFrameGenerator().get_supported_afn_fn():
+        gen = GDWFrameGenerator()
+        scored: List[Tuple[int, Dict[str, Any]]] = []
+        for afn, fn, name in gen.get_supported_afn_fn():
+            schema = gen.get_schema(afn, fn) or {}
+            aliases = list(schema.get("aliases") or [])
+            priority = _as_int(schema.get("priority"), 0)
             cmd_id = f"{afn}:{fn}"
-            if kw_u and not (kw_u in name.upper() or kw_u in cmd_id or kw_u in f"{afn:02X}:{fn:02X}"):
+            id_text = f"{cmd_id} {afn:02X}:{fn:02X} AFN={afn:02X}H F{fn} F{fn:02X}"
+            score = _search_score(
+                kw,
+                id_text=id_text,
+                name=name,
+                aliases=aliases,
+                priority=priority,
+            )
+            if kw and score <= 0:
                 continue
-            items.append({"id": cmd_id, "afn": afn, "fn": fn, "name": name, "kind": "国网 AFN·Fn"})
-            if len(items) >= limit_n:
-                break
-        total = len(items)
+            item: Dict[str, Any] = {
+                "id": cmd_id, "afn": afn, "fn": fn, "name": name,
+                "kind": "国网 AFN·Fn",
+            }
+            if aliases:
+                item["aliases"] = aliases
+            if priority:
+                item["priority"] = priority
+            scored.append((score, item))
+        if kw:
+            scored.sort(key=lambda pair: (-pair[0], pair[1].get("afn", 0), pair[1].get("fn", 0)))
+        total = len(scored)
+        items = [item for _score, item in scored[:limit_n]]
     elif idx == 14:
         import csg_uplink_di as DI
 
@@ -3484,9 +3774,438 @@ def check_test_step(
     return out
 
 
+# ══════════════════════════════════════════════════════════════════════
+# 串口控制（桌面端由主窗口注入 SerialWorker 适配器；独立 MCP 用 pyserial）
+# ══════════════════════════════════════════════════════════════════════
+
+_SERIAL_BACKEND: Any = None
+_SERIAL_BACKEND_LOCK = threading.RLock()
+
+
+def set_serial_backend(backend: Any) -> None:
+    """安装当前进程使用的串口后端（桌面端传 DesktopSerialBackend）。"""
+    global _SERIAL_BACKEND
+    with _SERIAL_BACKEND_LOCK:
+        _SERIAL_BACKEND = backend
+
+
+def reset_serial_backend(backend: Any = None) -> None:
+    """卸载串口后端；传 backend 时仅当当前后端就是它才卸载。"""
+    global _SERIAL_BACKEND
+    with _SERIAL_BACKEND_LOCK:
+        if backend is None or _SERIAL_BACKEND is backend:
+            _SERIAL_BACKEND = None
+
+
+def get_serial_backend() -> Any:
+    """获取当前串口后端；未注入时懒创建独立 pyserial 后端。"""
+    global _SERIAL_BACKEND
+    with _SERIAL_BACKEND_LOCK:
+        if _SERIAL_BACKEND is None:
+            from serial_service import StandaloneSerialBackend
+
+            _SERIAL_BACKEND = StandaloneSerialBackend()
+        return _SERIAL_BACKEND
+
+
+def _serial_error_text(raw: Any, fallback: str) -> str:
+    if isinstance(raw, dict):
+        text = str(raw.get("error") or "").strip()
+        if text:
+            return text
+    return fallback
+
+
+def _serial_hex_value(value: Any) -> str:
+    """bytes / 任何 hex 文本 → 空格分隔大写 hex（保留原始字节顺序）。"""
+    from serial_service import format_hex_spaced
+
+    if isinstance(value, (bytes, bytearray)):
+        return format_hex_spaced(bytes(value))
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        data, _clean = parse_hex_text(text)
+        return format_hex_spaced(data)
+    except Exception:
+        return text.upper()
+
+
+def _normalize_serial_status(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {"ok": False, "error": "串口后端返回格式异常"}
+    if raw.get("ok") is False:
+        return {"ok": False, "error": _serial_error_text(raw, "串口操作失败")}
+    from serial_service import normalize_serial_parity, parity_label
+
+    connected = bool(raw.get("connected") or raw.get("is_open"))
+    port = str(raw.get("port") or "").strip()
+    try:
+        baud = int(raw.get("baudrate") or 0)
+    except (TypeError, ValueError):
+        baud = 0
+    try:
+        parity = normalize_serial_parity(raw.get("parity") or "N")
+    except ValueError:
+        parity = "N"
+    try:
+        bytesize = int(raw.get("bytesize") or 8)
+    except (TypeError, ValueError):
+        bytesize = 8
+    try:
+        stopbits = float(raw.get("stopbits") or 1.0)
+    except (TypeError, ValueError):
+        stopbits = 1.0
+    try:
+        pending = int(raw.get("pending_bytes") or 0)
+    except (TypeError, ValueError):
+        pending = 0
+    out: Dict[str, Any] = {
+        "ok": True,
+        "connected": connected,
+        "port": port,
+        "baudrate": baud,
+        "parity": parity,
+        "parity_label": parity_label(parity),
+        "bytesize": bytesize,
+        "stopbits": stopbits,
+        "pending_bytes": pending,
+    }
+    if raw.get("already_open") is not None:
+        out["already_open"] = bool(raw.get("already_open"))
+    if raw.get("already_closed") is not None:
+        out["already_closed"] = bool(raw.get("already_closed"))
+    if raw.get("message"):
+        out["message"] = str(raw.get("message"))
+    return out
+
+
+def _serial_resolve_protocol(protocol: Any):
+    from serial_service import strategy_for_protocol_index
+
+    if protocol is None or str(protocol).strip().lower() in (
+        "",
+        "auto",
+        "自动",
+        "检测",
+    ):
+        return None, None
+    idx = resolve_protocol(protocol)
+    return idx, strategy_for_protocol_index(idx)
+
+
+def _serial_parse_frames(
+    frames: List[str],
+    protocol_idx: Optional[int],
+    include_rows: bool,
+    max_rows: int,
+) -> List[Dict[str, Any]]:
+    parsed: List[Dict[str, Any]] = []
+    for i, frame_hex in enumerate(frames[:8]):
+        item = parse_frame(
+            frame_hex,
+            protocol=protocol_idx,
+            include_rows=include_rows,
+            max_rows=max_rows,
+        )
+        item["frame_index"] = i
+        parsed.append(item)
+    return parsed
+
+
+def _serial_pagination_hint(parsed_items: Sequence[Any]) -> str:
+    """从解析结果里生成下一条可执行的 parse_ref 分页提示。"""
+    for item in parsed_items or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("has_more") or item.get("rows_truncated"):
+            shown = item.get("rows_returned")
+            if shown is None:
+                shown = len(item.get("rows") or [])
+            return (
+                f"该帧共 {item.get('row_count', '?')} 行，本次返回 {shown} 行；"
+                f"用 parse_frame(parse_ref=\"{item.get('parse_ref', '')}\", "
+                f"row_offset={item.get('next_row_offset', 0)}, max_rows=60) 继续分页读完，"
+                "不要用被截断的 rx_hex 拼帧或猜字段。"
+            )
+    return ""
+
+
+def serial_list_ports() -> Dict[str, Any]:
+    """列出系统可用串口（独立 MCP 用 pyserial，桌面端共用主窗口串口列表）。"""
+    try:
+        backend = get_serial_backend()
+        raw = backend.list_ports()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"枚举串口失败：{exc}"}
+    if not isinstance(raw, dict):
+        return {"ok": False, "error": "串口后端返回格式异常"}
+    if raw.get("ok") is False:
+        return {"ok": False, "error": _serial_error_text(raw, "枚举串口失败")}
+    ports: List[Dict[str, str]] = []
+    for item in raw.get("ports") or []:
+        if isinstance(item, dict):
+            port = str(item.get("port") or item.get("device") or "").strip()
+            desc = str(item.get("description") or "").strip()
+        else:
+            port = str(item or "").strip()
+            desc = ""
+        if port:
+            ports.append({"port": port, "description": desc})
+    ports.sort(key=lambda x: x["port"].lower())
+    return {"ok": True, "count": len(ports), "ports": ports}
+
+
+def serial_status() -> Dict[str, Any]:
+    """读取当前串口连接状态（端口/波特率/校验位/待读字节数）。"""
+    try:
+        backend = get_serial_backend()
+        raw = backend.status()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"读取串口状态失败：{exc}"}
+    return _normalize_serial_status(raw)
+
+
+def serial_open(
+    port: str,
+    baudrate: int = 9600,
+    parity: str = "N",
+    bytesize: int = 8,
+    stopbits: float = 1.0,
+) -> Dict[str, Any]:
+    """按指定参数打开串口；已按相同参数打开时幂等返回 already_open=true。"""
+    from serial_service import normalize_serial_open_args
+
+    try:
+        params = normalize_serial_open_args(
+            port, baudrate=baudrate, parity=parity, bytesize=bytesize, stopbits=stopbits
+        )
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        backend = get_serial_backend()
+        raw = backend.open(
+            params["port"],
+            baudrate=params["baudrate"],
+            parity=params["parity"],
+            bytesize=params["bytesize"],
+            stopbits=params["stopbits"],
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"打开串口失败：{exc}"}
+    out = _normalize_serial_status(raw)
+    if out.get("ok"):
+        out["connected"] = bool(out.get("connected", True))
+        if not out.get("message"):
+            out["message"] = (
+                f"已打开 {params['port']} @ {params['baudrate']} "
+                f"{params['parity_label']}校验"
+            )
+    return out
+
+
+def serial_close() -> Dict[str, Any]:
+    """关闭当前串口（未打开时幂等成功）。"""
+    try:
+        backend = get_serial_backend()
+        raw = backend.close()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"关闭串口失败：{exc}"}
+    out = _normalize_serial_status(raw)
+    if out.get("ok"):
+        out["connected"] = False
+    return out
+
+
+def serial_read(
+    timeout_ms: int = 500,
+    protocol: Any = None,
+    parse_response: bool = True,
+    include_rows: bool = True,
+    max_rows: int = 40,
+) -> Dict[str, Any]:
+    """读取串口当前/等待到达的数据（不发送），按协议可选分帧。"""
+    try:
+        timeout = int(timeout_ms)
+        rows_limit = int(max_rows)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": f"timeout_ms / max_rows 必须为整数：{timeout_ms!r}/{max_rows!r}"}
+    if timeout < 0 or timeout > 30000:
+        return {"ok": False, "error": "timeout_ms 有效范围 0~30000"}
+    if rows_limit <= 0:
+        rows_limit = 40
+    try:
+        proto_idx, strategy = _serial_resolve_protocol(protocol)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        backend = get_serial_backend()
+        raw = backend.read(timeout_ms=timeout, strategy=strategy)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"读取串口失败：{exc}"}
+    if not isinstance(raw, dict):
+        return {"ok": False, "error": "串口后端返回格式异常"}
+    if raw.get("ok") is False:
+        return {"ok": False, "error": _serial_error_text(raw, "读取串口失败")}
+    rx_hex = _serial_hex_value(raw.get("rx_hex", b""))
+    raw_frames = raw.get("frames") or []
+    frames = [_serial_hex_value(f) for f in raw_frames if _serial_hex_value(f)]
+    try:
+        rx_len = int(raw.get("rx_byte_length"))
+    except (TypeError, ValueError):
+        rx_len = len(parse_hex_text(rx_hex)[0]) if rx_hex else 0
+    out: Dict[str, Any] = {
+        "ok": True,
+        "rx_hex": rx_hex,
+        "rx_byte_length": rx_len,
+        "frames": frames,
+        "frame_count": len(frames),
+        "timed_out": bool(raw.get("timed_out")) or rx_len == 0,
+        "elapsed_ms": int(raw.get("elapsed_ms") or 0),
+    }
+    if proto_idx is not None:
+        out["protocol"] = proto_idx
+    parsed_list: List[Dict[str, Any]] = []
+    if parse_response and frames:
+        parsed_list = _serial_parse_frames(
+            frames, proto_idx, bool(include_rows), rows_limit
+        )
+        out["parsed_frames"] = parsed_list
+    elif parse_response and rx_hex:
+        item = parse_frame(
+            rx_hex,
+            protocol=proto_idx,
+            include_rows=bool(include_rows),
+            max_rows=rows_limit,
+        )
+        parsed_list = [item]
+        out["parsed_raw"] = item
+    page_hint = _serial_pagination_hint(parsed_list)
+    if page_hint:
+        out["parse_hint"] = page_hint
+    elif frames:
+        out["parse_hint"] = (
+            "已自动解析；如需重新解析可调用 parse_frame(frame_hex=frames[i], protocol=...)"
+        )
+    elif rx_hex:
+        out["parse_hint"] = "未切出完整帧；可把 rx_hex 交给 parse_frame / parse_stream 尝试解析"
+    return out
+
+
+def serial_send(
+    frame_hex: Any,
+    protocol: Any = None,
+    wait_ms: int = 3000,
+    quiet_ms: int = 300,
+    parse_response: bool = True,
+    include_rows: bool = True,
+    max_rows: int = 40,
+) -> Dict[str, Any]:
+    """向已打开的串口发送报文并等待应答；可选直接解析响应帧。"""
+    try:
+        data, _clean = parse_hex_text(frame_hex)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    if not data:
+        return {"ok": False, "error": "发送内容为空"}
+    if len(data) > 8192:
+        return {"ok": False, "error": "发送报文过长（上限 8192 字节）"}
+    try:
+        wait = int(wait_ms)
+        quiet = int(quiet_ms)
+        rows_limit = int(max_rows)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "wait_ms / quiet_ms / max_rows 必须为整数"}
+    if wait < 0 or wait > 30000:
+        return {"ok": False, "error": "wait_ms 有效范围 0~30000"}
+    if quiet < 0 or quiet > 5000:
+        return {"ok": False, "error": "quiet_ms 有效范围 0~5000"}
+    if rows_limit <= 0:
+        rows_limit = 40
+    try:
+        proto_idx, strategy = _serial_resolve_protocol(protocol)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    try:
+        backend = get_serial_backend()
+        raw = backend.send(
+            data,
+            wait_ms=wait,
+            quiet_ms=quiet,
+            strategy=strategy,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"串口发送失败：{exc}"}
+    if not isinstance(raw, dict):
+        return {"ok": False, "error": "串口后端返回格式异常"}
+    if raw.get("ok") is False:
+        return {"ok": False, "error": _serial_error_text(raw, "串口发送失败")}
+    tx_hex = _serial_hex_value(raw.get("tx_hex") or data)
+    rx_hex = _serial_hex_value(raw.get("rx_hex", b""))
+    raw_frames = raw.get("frames") or []
+    frames = [_serial_hex_value(f) for f in raw_frames if _serial_hex_value(f)]
+    try:
+        rx_len = int(raw.get("rx_byte_length"))
+    except (TypeError, ValueError):
+        rx_len = len(parse_hex_text(rx_hex)[0]) if rx_hex else 0
+    out: Dict[str, Any] = {
+        "ok": True,
+        "tx_hex": tx_hex,
+        "rx_hex": rx_hex,
+        "rx_byte_length": rx_len,
+        "frames": frames,
+        "frame_count": len(frames),
+        "timed_out": bool(raw.get("timed_out")) or rx_len == 0,
+        "elapsed_ms": int(raw.get("elapsed_ms") or 0),
+    }
+    if proto_idx is not None:
+        out["protocol"] = proto_idx
+    for key in ("dropped_pending_bytes", "wait_ms", "quiet_ms"):
+        if raw.get(key) is not None:
+            out[key] = raw.get(key)
+    out["wait_ms"] = wait
+    out["quiet_ms"] = quiet
+    parsed_list: List[Dict[str, Any]] = []
+    if parse_response:
+        if frames:
+            parsed_list = _serial_parse_frames(
+                frames, proto_idx, bool(include_rows), rows_limit
+            )
+            out["parsed_frames"] = parsed_list
+        elif rx_hex:
+            item = parse_frame(
+                rx_hex,
+                protocol=proto_idx,
+                include_rows=bool(include_rows),
+                max_rows=rows_limit,
+            )
+            parsed_list = [item]
+            out["parsed_raw"] = item
+        page_hint = _serial_pagination_hint(parsed_list)
+        if page_hint:
+            out["parse_hint"] = page_hint
+        elif parsed_list and not include_rows:
+            ref = next(
+                (p.get("parse_ref") for p in parsed_list if isinstance(p, dict) and p.get("parse_ref")),
+                "",
+            )
+            if ref:
+                out["parse_hint"] = (
+                    f"已解析但未返回 rows；可用 parse_frame(parse_ref=\"{ref}\", max_rows=60) 取逐字段表。"
+                )
+    if not rx_hex:
+        out["hint"] = (
+            "已发送但未收到应答；可确认端口/波特率/校验位、设备供电与接线，"
+            "或增大 wait_ms 后重试 serial_read"
+        )
+    return out
+
+
 __all__ = [
     "resolve_protocol",
     "parse_hex_text",
+    "clear_parse_cache",
     "list_protocols",
     "detect_protocol",
     "parse_frame",
@@ -3503,4 +4222,13 @@ __all__ = [
     "delete_test_case",
     "evaluate_verdict",
     "check_test_step",
+    "set_serial_backend",
+    "reset_serial_backend",
+    "get_serial_backend",
+    "serial_list_ports",
+    "serial_status",
+    "serial_open",
+    "serial_send",
+    "serial_read",
+    "serial_close",
 ]

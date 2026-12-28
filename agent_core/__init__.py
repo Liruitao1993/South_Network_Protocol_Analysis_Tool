@@ -4,6 +4,13 @@
 公开契约（FROZEN CONTRACT）全部在此导出。
 """
 
+from .agent_md import (
+    DEFAULT_AGENT_MD_CONTENT,
+    AgentMdStore,
+    default_agent_md_path,
+    ensure_agent_md,
+    parse_experience_json,
+)
 from .config import (
     DEFAULT_AGENT_CONFIG,
     get_active_profile,
@@ -39,6 +46,11 @@ __all__ = [
     "summarize_tool_result",
     "MemoryStore",
     "SkillRegistry",
+    "AgentMdStore",
+    "ensure_agent_md",
+    "default_agent_md_path",
+    "DEFAULT_AGENT_MD_CONTENT",
+    "parse_experience_json",
     "build_system_prompt",
     "AgentSession",
     "SessionStore",

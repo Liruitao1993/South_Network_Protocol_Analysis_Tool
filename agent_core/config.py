@@ -30,6 +30,13 @@ DEFAULT_AGENT_CONFIG: Dict[str, Any] = {
     "system_prompt_extra": "",
     "history_max_messages": 40,
     "request_timeout": 120,
+    "agent_md": {
+        "enabled": True,
+        "auto_learn": True,
+        "path": "",
+        "max_chars": 6000,
+        "detail_inline_chars": 800,
+    },
     "evolution": {
         "enabled": True,
         "docs_dirs": ["协议文档", "docs", "国网新一代协议", "南网新一代20260226校对"],

@@ -82,6 +82,22 @@ class SerialWorker(QThread):
         """当前波特率（热切换后即为新值）。"""
         return int(self._baudrate)
 
+    def port_name(self) -> str:
+        """当前配置的串口名（不触碰底层句柄）。"""
+        return str(self._port or "")
+
+    def parity(self) -> str:
+        """当前校验位（可能为 N/E/O 或 无/偶/奇）。"""
+        return str(self._parity or "N")
+
+    def bytesize(self) -> int:
+        """当前数据位。"""
+        return int(self._bytesize)
+
+    def stopbits(self) -> float:
+        """当前停止位。"""
+        return float(self._stopbits)
+
     def set_baudrate(self, baudrate: int) -> bool:
         """切换波特率 —— **端口开着也安全**：先排空发送缓冲、再改 DCB，不关端口、不断读线程。
 

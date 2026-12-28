@@ -1109,3 +1109,58 @@ table_data.insert(0, make_wakeup_row(skip, "…非帧内容，解析已跳过"))
 # ③ 校验器同一判定；HCS/FCS 交给已容忍的解析器（传原始字节，不复制剥离逻辑）
 frame, skip = strip_wakeup_prefix(frame_bytes)
 ```
+
+## Scenario: AI 助手增量渲染与串口工具（1.26.50 起）
+
+### 1. Scope / Trigger
+
+修改 `agent_chat_widget.py` 的对话区刷新逻辑，或给内置 Agent / MCP 增加真实串口能力时必读。
+
+### 2. Contracts
+
+- **对话区禁止整表重建**：`ChatTranscriptView.set_rows()` 只用于主题切换、清空、条目身份不匹配等兜底；正常的 `tool_call` / `tool_result` / `assistant_delta` / 工具展开收起必须走增量路径：
+  - 助手条目指纹变化：只对现有 `_BubbleTextView` 调用 `set_bubble_html()`；
+  - 工具条目变化：只更新 `_tool_cards[idx]` 中固定子标签（chevron/status/preview/args/summary）与显隐，不销毁卡片；
+  - 新条目：`append_rows()` 只向布局尾部插入并扩展宽度规格；不得 `setParent(None)`/`deleteLater()` 已有行。
+- **运行态必须有可感知动效**：请求开始立即追加空文本 streaming 助手占位，由 `_ThinkingActivityStrip`（`_ActivitySpinner` + `正在思考…` + 用时）显示；首个 delta 到达后隐藏占位条并原地转正文；工具执行中卡片显示旋转图标，完成后切换为 `circle-check` / `circle-x` / `circle-slash` 状态图标；底部 `status_spinner` 与 `status_elapsed` 同步旋转/计时。所有动画只由 `AgentChatWidget._activity_timer`（80ms）统一推进，空闲必须停止，禁止为每个指示器各建定时器或在 `paintEvent` 里自启定时器。
+- **临时占位行的撤回与替换不得整段重建**：尾部空 streaming 占位出栈走 `ChatTranscriptView.remove_rows_from()`；末尾单行类型替换（如占位→错误/信息）走 `ChatTranscriptView.replace_row()`，其余行对象必须保持恒等。
+- **保留兼容行为**：`_assistant_views`、`_entries`、`chat_browser.toPlainText()`、工具卡片 `tooltoggle:<idx>` 锚点、平滑滚动与用户上滚不强制回底全部保持不变。
+- **串口后端契约**（`serial_service.py` / `serial_agent_bridge.py` / `mcp_service.py`）：
+  - `mcp_service` 的 6 个工具统一返回 JSON dict，失败 `{ok:false,error}`；`serial_open/send/close` 进入 `agent_core.tool_registry._WRITE_TOOLS`，`list_ports/status/read` 只读。
+  - 桌面主窗口构造时 `DesktopSerialBackend(self)` 注入 `mcp_service`，关闭时 `shutdown()` + `reset_serial_backend()`；Agent 工作线程只通过 queued signal 调主窗口 `_agent_serial_*`，不得直接碰 QWidget。
+  - 接收字节由 `SerialWorker.raw_data_received` 的 `DirectConnection` 写入线程安全缓冲，`serial_send` 在工作线程中轮询；每轮先用 `serial_service.is_frame_complete()` 按协议长度域判断完整帧（68 家族校验 L 与 `16H`、HDLC `7E`、Wrapper 长度），收全立即返回，不再依赖短静默窗口截断长帧。默认 `wait_ms=3000`、`quiet_ms=300`、`max_rows=40`。主线程不得阻塞等待串口应答。
+  - 串口参数只在 `serial_service.normalize_serial_open_args()` 校验；分帧策略只在 `frame_deframe.STRATEGY_BY_PROTOCOL` 映射；`serial_send` / `serial_read` 解析响应只调用 `mcp_service.parse_frame()`，禁止复制协议逻辑。
+  - 长结果分页契约：`mcp_service.parse_frame()` 将完整 normalized rows 缓存到线程安全 LRU（`parse_ref`），返回 `parse_ref` / `row_count` / `row_offset` / `rows_returned` / `has_more` / `next_row_offset`；传 `parse_ref` 时不再要求 `frame_hex`。`serial_send` / `serial_read` 的 `parsed_frames` / `parsed_raw` 保留同一 `parse_ref`，并由 `parse_hint` 给出下一页调用参数。
+  - 工具结果摘要契约：`agent_core.tool_registry.summarize_tool_result()` 始终输出可 `json.loads()` 的合法 JSON；超长时缩短 `rx_hex`/`tx_hex`/`frame_hex`、按预算保留 rows，但必须保留 `parse_ref` / `row_count` / `next_row_offset` / `has_more` 等分页字段，禁止直接截断 JSON 字符串。
+  - 命令检索契约：`list_frame_commands` / `lookup_dictionary` 对中英混排关键词做 alias + priority 评分，国网「CCO 版本 / CCO 详细版本 / CCO version」首选 `240:62`（AFN=F0H F62，LME 扩展）；`_gen_gdw` 对下行命令补齐 Schema 默认字段，`240:62` 必须生成含 2B 保留的 17 字节模板帧 `68 11 00 40 00 00 00 00 00 00 F0 20 07 00 00 57 16`；不要把南网 `E800F032` 推荐给国网设备。
+
+### 3. Validation & Error Matrix
+
+| 场景 | 期望 |
+|---|---|
+| 连续 tool_call → tool_result | 既有用户/助手行对象恒等不变；工具卡片对象恒等，状态/摘要原地更新 |
+| 流式多段 delta | 只刷新最后一条助手气泡；旧行对象不变；用户上滚不被拉回 |
+| 发送后 / 工具结果后模型思考 | 立即或 120ms 去抖后出现带旋转图标与用时的思考占位；delta 到达后同气泡原地转正文；完成后无空 streaming 残留 |
+| 工具执行中 → 完成 | 卡片内旋转图标 → 勾/叉/禁用图标，卡片对象不变；底部旋转图标与用时随运行态启停 |
+| 临时占位撤回 / 替换 | 仅移除或替换该行，其他行对象 `is` 恒等不变 |
+| 服务端非法参数（空端口/非法校验位/波特率 0/超限 timeout） | 返回 `{ok:false,error}`，不触达后端、不抛异常 |
+| 发送成功但设备无应答 | `ok=true, timed_out=true`，附 `hint`；不得误判为发送失败 |
+| 1919 字节国网 CCO 详情长帧 | 长度到齐且末字节 `16H` 即判定完整；收全立即返回，不被 300ms 静默窗口截断 |
+| 长帧字段表超出 `max_rows` | 首屏带 `parse_ref`/`has_more`/`next_row_offset`/`parse_hint`；`parse_frame(parse_ref=..., row_offset=next_row_offset)` 可接力读完 |
+| Agent 工具结果超字符预算 | 摘要仍是合法 JSON，含分页元信息；不允许半截 JSON 或丢失 `parse_ref` |
+| `list_frame_commands(7, keyword="CCO 版本")` | 首条为 `240:62`；`lookup_dictionary(7, "CCO 详细版本")` 同样命中 |
+| 桌面模式读写权限 | `ask` 弹确认；`auto` 直接执行；`readonly` 返回 `tool_denied(reason=readonly)` |
+| 关闭主窗口 | 桌面桥 shutdown，`mcp_service` 当前后端卸载，串口线程回收 |
+
+### 4. Tests Required
+
+- `test/test_agent_gui.py`：`test_incremental_render_no_flicker`（行/卡片对象身份、流式增量）与 `test_activity_indicator_animation`（旋转帧推进、占位气泡、工具图标切换、用时格式、占位撤回/替换不重建）。
+- `test/test_agent_serial_tools.py`：纯逻辑 + 假后端 + 1919 字节完整帧判定 / 长帧收全 / `parse_ref` 分页 + 桌面桥跨线程调度 + 真实 `MainWindow` 接线；已登记 `release_check.py:CORE_TESTS`。
+- `test/test_agent_core.py` / `test/test_mcp_server.py`：工具总数与名单、写工具标记、提示词、技能副本一致性、合法 JSON 摘要、CCO 版本检索与分页。
+
+### 5. Wrong vs Correct
+
+- **Wrong**：每次 `_render_conversation()` 都 `set_rows()` 清空全部行并 `deleteLater()`；或在 Agent 工作线程直接读 `serial_port_combo` / 调 `SerialWorker`。
+- **Wrong**：运行态只有静态 `正在思考…` 文案或等首个 delta 才出现助手气泡；每个工具卡片/气泡各自建 `QTimer` 常驻重绘；占位行撤回时改用整段 `set_rows()` 造成闪屏。
+- **Wrong**：长帧只等 `quiet_ms` 静默；`summarize_tool_result()` 直接切片 JSON 字符串；`serial_send` 丢帧后让 Agent 从截断 `rx_hex` 里猜。
+- **Correct**：按指纹增量更新现有控件、新行尾部追加；所有 QWidget 操作经 `DesktopSerialBackend` queued signal 回到主线程，工作线程只轮询线程安全缓冲并按长度域判断完整帧；长结果用 `parse_ref` 分页、摘要保持合法 JSON。

@@ -315,6 +315,8 @@ HIDDENIMPORTS = [
     'test_plan_widget',
     'diff_widget',
     'serial_worker',
+    'serial_service',  # 串口控制纯逻辑（main_gui/mcp_service 函数级 import）
+    'serial_agent_bridge',  # 桌面串口桥（main_gui 函数级 import）
     'meter_sim_widget',  # 虚拟表 tab（698.45 从站模拟器）
     'meter_sim',
     'meter_sim.archive',

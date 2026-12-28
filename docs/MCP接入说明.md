@@ -1,8 +1,8 @@
 # MCP 接入说明（让 AI Agent 调用本工具解析 / 组帧）
 
 本工具自带一个 **MCP（Model Context Protocol）服务器** `mcp_server.py`，把现有的报文解析、组帧、校验、
-帧提取、地址替换、字典查询能力暴露成标准 MCP 工具。Claude Desktop / Cursor / Codex / Cherry Studio /
-Dify / 自研 Agent 等任何 MCP 客户端都能直接接入，由 AI 完成报文解析与组帧。
+帧提取、地址替换、字典查询与串口收发能力暴露成标准 MCP 工具。Claude Desktop / Cursor / Codex / Cherry Studio /
+Dify / 自研 Agent 等任何 MCP 客户端都能直接接入，由 AI 完成报文解析、组帧与串口收发。
 
 核心文件：
 
@@ -10,10 +10,12 @@ Dify / 自研 Agent 等任何 MCP 客户端都能直接接入，由 AI 完成报
 | --- | --- |
 | `mcp_server.py` | MCP 服务器入口（stdio / SSE / Streamable HTTP） |
 | `mcp_service.py` | 纯逻辑核心层（无 Qt 依赖），封装项目既有解析器 / 校验器 / 组帧器 |
+| `serial_service.py` | 串口参数规范化 / 分帧策略 / 独立 MCP 进程的 pyserial 后端（无 Qt） |
+| `serial_agent_bridge.py` | 桌面端串口桥：Agent 后台线程调用排回主线程，复用主窗口 `SerialWorker` |
 | `scripts/install_mcp.py` | 一键把 MCP 写进 Claude Desktop / Cursor / Claude Code / Codex 配置（或任意 JSON） |
-| `test/test_mcp_server.py` | 回归测试（260 项，独立脚本） |
+| `test/test_mcp_server.py` | 回归测试（278 项，独立脚本） |
 | `mcp_config.example.json` | MCP 客户端配置示例（stdio） |
-| `.agents/skills/nanwang-mcp/SKILL.md`（同步于 `.claude/skills/`、`.codex/skills/`、Alma `~/.config/alma/skills/`） | 给 AI Agent 的技能说明：安装、配置、27 个工具用法与工作流 |
+| `.agents/skills/nanwang-mcp/SKILL.md`（同步于 `.claude/skills/`、`.codex/skills/`、Alma `~/.config/alma/skills/`） | 给 AI Agent 的技能说明：安装、配置、33 个工具用法与工作流 |
 
 ---
 
@@ -184,7 +186,7 @@ start "" "C:\Program Files\南网协议解析工具\协议解析工具.exe" --mc
 
 ---
 
-## 4. MCP 工具一览（共 27 个）
+## 4. MCP 工具一览（共 33 个）
 
 失败一律返回 `{"ok": false, "error": "..."}`，不抛异常。
 
@@ -192,20 +194,26 @@ start "" "C:\Program Files\南网协议解析工具\协议解析工具.exe" --mc
 | --- | --- | --- |
 | `list_protocols` | 列出 16 个协议（索引、别名、解析级别、是否支持组帧/校验） | — |
 | `detect_protocol` | 自动识别协议索引（带识别依据 `reason`） | `text`、`default_protocol`（0=南网，7=国网） |
-| `parse_frame` | 解析单帧，返回状态 / 摘要 / 帧类型 / 逐字段表 | `frame_hex`、`protocol`、`parse_level`、`frame_type`、`channel`、`include_rows`、`include_parsed`、`max_rows`、`verify` |
+| `parse_frame` | 解析单帧，返回状态 / 摘要 / 帧类型 / 逐字段表；长帧可用 `parse_ref` 分页 | `frame_hex`（传 `parse_ref` 时可空）、`protocol`、`parse_level`、`frame_type`、`channel`、`include_rows`、`include_parsed`、`max_rows`、`verify`、`row_offset`、`parse_ref` |
 | `parse_stream` | 日志/多帧文本：提取 + 逐帧解析（批量） | `text`、`protocol`（可留空自动猜）、`max_frames`、`include_rows`、`max_rows` |
 | `extract_frames` | 只提帧不解析 | `text`、`protocol`、`parse_level`、`limit` |
 | `validate_frame` | 逐项校验（起始符 / 长度 / 校验和 / CRC…） | `frame_hex`、`protocol` |
-| `list_frame_commands` | 列出某协议可组帧的命令/模板（可关键词过滤） | `protocol`、`keyword`、`limit` |
+| `list_frame_commands` | 列出某协议可组帧的命令/模板（关键词支持自然语言与别名，按相关度/优先级排序） | `protocol`、`keyword`、`limit` |
 | `get_frame_command_schema` | 看某条命令的字段名 / 类型 / 默认值 / 说明 | `protocol`、`command` |
 | `generate_frame` | 组帧并自动回读自检 | `protocol`、`command`、`params` |
 | `replace_frame_address` | 改报文地址并重算校验（协议 0/6/7/8/13/14） | `frame_hex`、`protocol`、`addresses` |
-| `lookup_dictionary` | 查字典（645 DI / 698 OI / 南网 DI / 国网 AFN·Fn / 南网上行 DI） | `protocol`、`keyword`、`limit` |
+| `lookup_dictionary` | 查字典（645 DI / 698 OI / 南网 DI / 国网 AFN·Fn / 南网上行 DI；支持别名/自然语言关键词） | `protocol`、`keyword`、`limit` |
 | `get_test_plan` | 读桌面端「测试方案」页的方案（test_plan.json）：用例列表 + 选中用例步骤 | `case_id`（可空）、`include_steps` |
 | `save_test_case` | 新建/更新测试用例并原子写回（保留其它用例） | `name`、`steps`、`case_id`、`append`、`active`、`round_count`、`round_gap_ms` 等 |
 | `delete_test_case` | 删除一个测试用例（至少保留一个） | `case_id`（id 或唯一名称） |
 | `evaluate_verdict` | 按判决条件离线判定一帧响应（复用 `verdict_engine`） | `frame_hex`、`protocol`、`conditions`、`logic` |
 | `check_test_step` | 按方案步骤离线核对响应帧：匹配规则（HEX/HEX包含/ASCII，XX 通配）+ 判决条件 | `response_hex`、`step`（序号/step_id/名称/内联对象）、`protocol`、`case_id` |
+| `serial_list_ports` | 列出系统可用串口（端口名 + 描述） | — |
+| `serial_status` | 读当前串口连接状态 / 端口 / 波特率 / 校验位 / 数据位 / 停止位 / 待读字节数 | — |
+| `serial_open` | 打开或切换串口（同参数重复打开幂等） | `port`、`baudrate`、`parity`(N/E/O 或 无/偶/奇)、`bytesize`、`stopbits` |
+| `serial_send` | 向已打开串口发送 hex 报文并等待完整应答帧（默认 3000ms，收全即返回），按协议分帧并直接解析响应 | `frame_hex`、`protocol`、`wait_ms`(默认 3000)、`quiet_ms`(默认 300)、`parse_response`、`include_rows`、`max_rows`(默认 40) |
+| `serial_read` | 读取串口已到达 / 等待到达的数据，按协议分帧并可直接解析 | `timeout_ms`、`protocol`、`parse_response`、`include_rows`、`max_rows` |
+| `serial_close` | 关闭串口（未打开时幂等成功） | — |
 | `diagnose_frame` | 解析失败/未知字段诊断：状态、校验失败项、未解析字节区间、文档与现有资产 | `frame_hex`、`protocol`、`parse_level`、`include_rows`、`max_rows` |
 | `search_protocol_docs` | 检索本地协议文档（Markdown/txt） | `query`、`protocol`、`limit`、`rebuild`、`strict_protocol` |
 | `get_doc_section` | 读取协议文档指定章节 | `doc_path`、`heading`、`max_chars` |
@@ -230,6 +238,7 @@ start "" "C:\Program Files\南网协议解析工具\协议解析工具.exe" --mc
   "status": "成功",
   "frame_type": "确认",
   "summary": "确认 | 等待:1280秒 | SEQ:0",
+  "parse_ref": "pr_1a2b3c4d5e6f",
   "row_count": 15,
   "rows": [
     {
@@ -246,6 +255,7 @@ start "" "C:\Program Files\南网协议解析工具\协议解析工具.exe" --mc
 ```
 
 - `status`：`成功` / `失败`；失败时 `summary` 给出原因。
+- 成功解析总是返回 `parse_ref`、`row_count`、`row_offset`、`rows_returned`、`has_more`（`rows` 为当前页；`include_rows=false` 时返回 `rows_available`，仍可用 `parse_ref` 后续取表）。`has_more=true` 时带 `next_row_offset` / `rows_truncated`，下一页调用 `parse_frame(parse_ref="…", row_offset=next_row_offset, max_rows=60)`，无需重传长 `frame_hex`。
 - `rows` 行键与项目约定一致：`字段`、`原始值`、`解析值`、`说明`、`起始偏移`、`结束偏移`（闭区间，字节偏移）、`子字段`。
 - `protocol` 可传索引（0~15）或协议名/别名（`南网`、`645`、`698`、`国网`、`modbus`…）；留空或 `auto` 时自动识别。
 - 协议 9/10/11 的 `ED..EE` 监控包装帧会自动解包（`ed_wrapper` 字段给出包装格式、通道、PB 信息），
@@ -322,12 +332,35 @@ def parse(frame_hex, protocol=0, parse_level=None, context=None):
 - 脚本只允许纯计算/编解码标准库（`struct`、`binascii`、`json`、`re`、`math`、`datetime`、`crcmod` 等），禁止 `os`/`subprocess`/`socket`/`urllib`/`open`/`eval`/`exec` 等；
 - 资产存放于 `app_paths.data_path("protocol_overlays")` / `protocol_plugins`，历史备份可回滚；`protocol_docs_index.sqlite` 为文档索引缓存。
 
+### 4.4 串口控制（Agent 直接操作 COM 口）
+
+适用于「打开 COM16 9600 E 校验读国网 CCO 版本」这类真实设备操作：
+
+1. `serial_list_ports()` / `serial_status()` 确认端口与当前连接状态；
+2. `serial_open(port="COM16", baudrate=9600, parity="E")`（`parity` 可写 `N/E/O` 或 `无/偶/奇`；可加 `bytesize`、`stopbits`）；
+3. 国网 CCO 详细版本命令速查：`protocol=7`、`command="240:62"`（AFN=F0H F62、LME 扩展），可直接 `generate_frame(7, "240:62")`，默认补齐 2B 保留字段并生成 17 字节模板帧 `68 11 00 40 00 00 00 00 00 00 F0 20 07 00 00 57 16`；`list_frame_commands(7, keyword="CCO 版本")` / `lookup_dictionary(7, "CCO 详细版本")` 也会把 `240:62` 排在首位（支持中英关键词，如 `CCO version`）。国网基本版本用 `3:1`，升级后回读用 `16:104`；南网 `E800F032` 只用于协议 0，不要发到国网设备。
+4. 按 §5 组好请求帧后，`serial_send(frame_hex="68 ... 16", protocol=7)`：
+   - 默认 `wait_ms=3000`、`quiet_ms=300`、`max_rows=40`；按协议长度域判断，收到完整帧立即返回，不靠短静默窗口截断长帧（1919 字节 CCO 详情应答在 9600 波特率下约 2 秒）；
+   - 按 `protocol` 分帧（复用 `frame_deframe`），默认 `parse_response=true`，响应帧交给 `parse_frame` 返回 `parsed_frames`（每帧含 `parse_ref`）；`include_rows=true` 默认最多返回 40 行；
+   - 发送成功但设备没回：`ok=true`、`timed_out=true`，用 `hint` 提示核对端口/波特率/校验/接线；
+5. 长帧 / 长结果分页：若 `parsed_frames[*].has_more=true` 或 `rows_truncated=true`，按 `parse_hint` 用 `parse_frame(parse_ref="…", row_offset=next_row_offset, max_rows=60)` 继续分页读完，不要拿截断的 `rx_hex` 拼帧或猜字段；
+6. 设备主动上报或迟到应答：`serial_read(timeout_ms=500, protocol=7)`（同样默认 `parse_response=true`、`include_rows=true`、`max_rows=40`，返回 `parsed_frames` / `parsed_raw` 与 `parse_hint`）；
+7. 完成后 `serial_close()`。
+
+- 桌面端内置 Agent：复用主窗口共享的 `SerialWorker`，打开/关闭会同步顶栏按钮、下拉框、状态标签与连接指示；关闭窗口时自动卸载桌面串口桥。
+- 独立 MCP 进程（含 `python mcp_server.py --call`）：使用 `pyserial` 在进程内自行打开端口。若桌面端已占用同一个 COM 口，独立进程会打开失败；请先关闭桌面串口，或直接用桌面内置 AI 助手。
+- 国网与南网链路层同形，`serial_send` / `serial_read` 处理国网设备时务必显式传 `protocol=7`，避免自动识别按南网 0 解析。
+- `serial_open` / `serial_send` / `serial_close` 属于写操作：桌面 Agent 在「询问」模式下会请求确认，「只读」模式拒绝；`serial_list_ports` / `serial_status` / `serial_read` 为只读。
+- 没有 `pyserial`、端口不存在/被占用、发送失败都会返回 `{ok:false,error:"可读中文原因"}`，不抛异常。
+
 ---
 
 ## 5. 组帧（`generate_frame`）速查
 
 流程：`list_frame_commands(protocol)` → `get_frame_command_schema(protocol, command)` →
 `generate_frame(protocol, command, params)`。
+
+`list_frame_commands` / `lookup_dictionary` 的 `keyword` 支持中英自然语言与别名（如「国网 CCO 详细版本」「CCO 版本」「CCO version」）并按相关度 + 优先级排序；国网 CCO 详细版本可直接用 `command="240:62"`，默认生成 17 字节模板帧。
 
 `params` 通用约定：
 
@@ -409,7 +442,7 @@ def parse(frame_hex, protocol=0, parse_level=None, context=None):
 ## 6.1 测试方案（桌面端「测试方案」页）
 
 桌面端「测试方案」页会把方案自动保存到 `test_plan.json`（开发模式=项目根，安装版=exe 目录）。
-MCP 暴露了方案的**读写**与**离线判定**（真正串口发送 / 等待应答 / 轮次统计仍在桌面端页面运行）：
+MCP 暴露了方案的**读写**与**离线判定**；单次设备收发可用 §4.4 的串口工具，但方案里的多轮循环 / 轮次统计仍由桌面端页面运行：
 
 | 工具 | 说明 |
 | --- | --- |
@@ -492,7 +525,7 @@ MCP 暴露了方案的**读写**与**离线判定**（真正串口发送 / 等�
   各协议组帧器，没有第二份协议实现。
 - **stdout 有横幅会不会影响协议？**
   不会：FastMCP 的横幅与日志写的是 stderr，stdout 只走 MCP 协议帧；想更干净可加 `--no-banner`。
-- **客户端里看不到这 27 个工具？**
+- **客户端里看不到这 33 个工具？**
   用 `python scripts/install_mcp.py --client <你的客户端> --print` 核对 `command`/`args` 是否为真实存在的
   python 与 `mcp_server.py` 绝对路径；确认已 `pip install "fastmcp>=2.0"`，再重启客户端。
 - **发给用户的编译版 exe 怎么接 MCP？**
@@ -502,7 +535,11 @@ MCP 暴露了方案的**读写**与**离线判定**（真正串口发送 / 等�
 - **能操作桌面端「测试方案」页吗？**
   能：`get_test_plan` 读方案/步骤，`save_test_case` / `delete_test_case` 增删改用例（原子写回
   `test_plan.json`），`check_test_step` / `evaluate_verdict` 用匹配规则 + 判决条件离线核对响应帧。
-  串口发送 / 等待应答 / 轮次统计仍需在桌面端页面运行；见 §6.1。
+  单次串口收发用 §4.4 的 `serial_*` 工具；方案的多轮循环 / 轮次统计仍需在桌面端页面运行；见 §6.1。
+- **Agent 能自己控制串口读设备吗？**
+  能：`serial_list_ports` → `serial_status` → `serial_open` → `serial_send` / `serial_read` → `serial_close`。
+  桌面端复用主窗口串口并同步顶栏，独立 MCP 进程用 pyserial 自行打开；写操作在询问模式下会确认。
+  `serial_send` 默认等待完整帧（`wait_ms=3000`、`quiet_ms=300`），长帧响应自动返回 `parse_ref`，用 `parse_frame(parse_ref=..., row_offset=next_row_offset)` 分页读完。见 §4.4。
 - **Agent 拿到解析结果后怎么回复用户？**
   SKILL.md 的「4. 回复展示规范」要求：除非用户明确要原始 JSON，否则把解析结果转成 Markdown 展示——
   单帧解析用「字段 / 原始值 / 解析值 / 说明」表格，校验用「校验项 / 结果 / 期望 / 实际 / 说明」表格，

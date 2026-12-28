@@ -59,8 +59,18 @@ GDW_AFNFN_SCHEMA: Dict[Tuple[int, int], Dict[str, Any]] = {
     # =========================================================================
     # AFN=03H 查询数据
     # =========================================================================
-    (0x03, 1):  {"name": "厂商代码和版本信息", "direction": "down", "fields": [],
-                 "doc": "<b>AFN=03H F1</b><br>无下行数据单元。"},
+    (0x03, 1):  {
+        "name": "厂商代码和版本信息",
+        "direction": "down",
+        "fields": [],
+        "aliases": [
+            "CCO基本版本", "基本版本", "CCO版本", "厂商代码和版本", "读版本",
+            "CCO basic version", "basic version",
+        ],
+        "priority": 50,
+        "doc": "<b>AFN=03H F1 厂商代码和版本信息</b><br>无下行数据单元。"
+               "国网 CCO/模块的基本厂商代码与版本信息（非详细版本；查 CCO 详细版本用 240:62）。"
+    },
     (0x03, 2):  {"name": "噪声值", "direction": "down", "fields": [],
                  "doc": "<b>AFN=03H F2</b><br>无下行数据单元。"},
     (0x03, 3):  {
@@ -444,6 +454,11 @@ GDW_AFNFN_SCHEMA: Dict[Tuple[int, int], Dict[str, Any]] = {
     },
     (0x10, 104): {
         "name": "查询升级后模块版本信息",
+        "aliases": [
+            "升级后版本", "升级后模块版本", "升级后CCO版本", "回读版本",
+            "upgraded version", "version after upgrade", "post-upgrade version",
+        ],
+        "priority": 40,
         "direction": "down",
         "fields": [
             {"name": "节点起始序号", "type": "uint16", "endian": "little", "default": 0,
@@ -460,7 +475,8 @@ GDW_AFNFN_SCHEMA: Dict[Tuple[int, int], Dict[str, Any]] = {
                "+n×[节点地址(BCD 6B)+节点信息(9B)]；<br>"
                "节点信息 = 软件版本号(BCD 2B)+版本日期 日/月/年(BCD 各 1B)"
                "+模块厂商代码(ASCII 2B)+芯片代码(ASCII 2B)。<br>"
-               "用途：升级后回读 CCO/STA 版本，确认升级是否成功（空网时只会被否认）。"},
+               "用途：升级后回读 CCO/STA 版本，确认升级是否成功（空网时只会被否认）。<br>"
+               "注意：升级前读取 CCO 详细版本请用 240:62（AFN=F0H F62）。"},
     (0x10, 111): {"name": "查询网络信息", "direction": "down", "fields": [],
                   "doc": "<b>AFN=10H F111</b><br>无下行数据单元。"},
     (0x10, 112): {
@@ -738,13 +754,37 @@ GDW_AFNFN_SCHEMA: Dict[Tuple[int, int], Dict[str, Any]] = {
     # AFN=F0H 内部调试 / LME扩展
     # =========================================================================
     (0xF0, 62): {
-        "name": "LME扩展 查询双模主详细信息",
+        "name": "查询CCO详细版本信息（LME扩展）",
+        "aliases": [
+            "LME扩展 查询双模主详细信息",
+            "查询双模主详细信息",
+            "CCO详细版本",
+            "CCO详细版本信息",
+            "CCO 详细版本",
+            "CCO版本",
+            "国网CCO版本",
+            "国网CCO详细版本",
+            "国网CCO详细版本信息",
+            "模块详细版本",
+            "厂商详细版本信息",
+            "主节点详细版本",
+            "CCO version",
+            "CCO detailed version",
+            "CCO detail version",
+            "detailed version",
+            "module detailed version",
+            "version",
+        ],
+        "priority": 100,
         "direction": "down",
         "fields": [
             {"name": "保留", "type": "uint16", "endian": "little", "default": 0,
              "description": "固定为0x0000"},
         ],
-        "doc": "<b>AFN=F0H F62 LME扩展 查询双模主详细信息</b><br>数据单元：保留(2B)，固定为0x0000"
+        "doc": "<b>AFN=F0H F62 查询CCO详细版本信息（LME扩展）</b><br>"
+               "下行数据单元：保留(2B)，固定为0x0000；generate_frame(protocol=7, command='240:62') 可直接生成请求帧。<br>"
+               "上行：按 TLV 信息条目返回外部/内部厂商代码、芯片代码、版本日期、版本号、编译时间、产品型号等（常见 66 条）。<br>"
+               "用途：国网协议(7) 读 CCO 详细版本；基本版本用 3:1，升级后回读用 16:104；勿与南网协议(0) 的 E800F032 混淆。"
     },
 
     # =========================================================================
@@ -871,11 +911,16 @@ GDW_AFNFN_SCHEMA: Dict[Tuple[int, int], Dict[str, Any]] = {
                 "doc": "<b>福建增补 AFN=53H F1</b><br>无下行数据单元。"},
     (0x53, 2): {"name": "主节点地址", "direction": "down", "fields": [],
                 "doc": "<b>福建增补 AFN=53H F2</b><br>无下行数据单元。"},
-    (0x53, 4): {"name": "厂商代码和版本信息", "direction": "down", "fields": [
+    (0x53, 4): {"name": "厂商代码和版本信息", "direction": "down",
+                "aliases": [
+                    "福建增补厂商代码和版本信息", "福建CCO版本", "福建版本信息",
+                    "Fujian vendor version", "Fujian version",
+                ],
+                "priority": 10, "fields": [
         {"name": "通信对象类型", "type": "enum", "default": 1,
          "enum_map": {0: "主节点模块", 1: "电能表通信模块", 2: "I型采集器通信模块", 3: "II型采集器通信模块"}},
         {"name": "通信对象地址", "type": "bcd", "length": 6, "default": "000000000000"},
-    ], "doc": "<b>福建增补 AFN=53H F4</b><br>下行：通信对象类型(1B)+通信对象地址(6B)"},
+    ], "doc": "<b>福建增补 AFN=53H F4 厂商代码和版本信息</b><br>下行：通信对象类型(1B)+通信对象地址(6B)"},
     (0x53, 5): {"name": "通信信道信息", "direction": "down", "fields": [
         {"name": "通信对象类型", "type": "enum", "default": 1,
          "enum_map": {0: "主节点模块", 1: "电能表通信模块", 2: "I型采集器通信模块", 3: "II型采集器通信模块"}},

@@ -7,7 +7,7 @@
   [3] 模型 Profile：active 标记 / 回退第一个 / 空 / 不修改配置文件
   [4] MemoryStore：增删查、中文检索、持久化、损坏容错、默认路径沙箱
   [5] SkillRegistry：frontmatter 解析、回退规则、目录优先级去重、get/reload、内置技能
-  [6] 工具：27 MCP + 6 Agent、schema、writes 标记、真实解析/组帧/校验/方案写入、错误兜底
+  [6] 工具：33 MCP + 6 Agent、schema、writes 标记、真实解析/组帧/校验/方案/串口、错误兜底
   [7] build_system_prompt
   [8] LLMClient（mock 网络）：URL 规范化、tool_calls 归一化、HTTP 错误
   [9] AgentSession（fake client）：工具循环、事件序列、审批拒绝、最大轮数、会话保存
@@ -84,6 +84,8 @@ def test_exports():
         "AgentTool", "build_builtin_tools", "build_tool_schemas", "call_tool",
         "summarize_tool_result", "MemoryStore", "SkillRegistry", "build_system_prompt",
         "AgentSession", "SessionStore",
+        "AgentMdStore", "ensure_agent_md", "default_agent_md_path",
+        "DEFAULT_AGENT_MD_CONTENT", "parse_experience_json",
     }
     check("__all__ 包含契约全部名称", expected.issubset(set(AC.__all__)), str(expected - set(AC.__all__)))
     missing = [n for n in expected if not hasattr(AC, n)]
@@ -95,6 +97,13 @@ def test_exports():
         "thinking_enabled": False, "thinking_level": "medium",
         "system_prompt_extra": "",
         "history_max_messages": 40, "request_timeout": 120,
+        "agent_md": {
+            "enabled": True,
+            "auto_learn": True,
+            "path": "",
+            "max_chars": 6000,
+            "detail_inline_chars": 800,
+        },
         "evolution": {
             "enabled": True,
             "docs_dirs": ["协议文档", "docs", "国网新一代协议", "南网新一代20260226校对"],
@@ -228,6 +237,162 @@ def test_memory():
         check("默认路径 = data_path('agent_memory.json')", (db / "agent_memory.json").is_file())
 
 
+# ── [4b] AgentMdStore（agent.md 与经验库）──────────────────────────
+def test_agent_md():
+    print("== [4b] AgentMdStore（agent.md 与分层经验库）==")
+    with tempfile.TemporaryDirectory(prefix="nw_agent_md_") as tmp:
+        root = Path(tmp)
+        md_path = root / "agent" / "agent.md"
+        store = AC.AgentMdStore(md_path, max_chars=6000, detail_inline_chars=800)
+
+        check("初始文件不存在", not md_path.is_file())
+        text = store.ensure()
+        check("ensure 自动创建默认 agent.md", md_path.is_file() and "核心工作规范" in text
+              and "AGENT_MD_EXPERIENCES_START" in text, text[:120])
+
+        # 已有自定义内容时 ensure 不覆盖
+        manual = "# 自定义规则\n- 总是输出完整表格\n"
+        md_path.write_text(manual, encoding="utf-8")
+        store2 = AC.AgentMdStore(md_path)
+        t2 = store2.ensure()
+        check("已有文件保留用户原文", t2.startswith("# 自定义规则") and "总是输出完整表格" in t2)
+
+        # 新增内联经验
+        r1 = store.record_experience(
+            "国网 CCO 详细版本用 240:62",
+            detail="国网协议(7) 扩展命令 240:62（AFN=F0H F62），不要用南网 E800F032。",
+            tags="国网, CCO, 版本",
+            triggers="CCO 详细版本, 240:62, AFN=F0H",
+        )
+        exp1 = r1["item"]
+        check("record_experience 新增内联条目", r1["created"] is True and not r1["compacted"]
+              and exp1["summary"] == "国网 CCO 详细版本用 240:62"
+              and exp1["external"] is False and exp1["tags"] == ["国网", "CCO", "版本"],
+              str(exp1)[:200])
+        now_text = md_path.read_text(encoding="utf-8")
+        check("内联详情写入 agent.md", exp1["id"] in now_text and "240:62" in now_text
+              and "E800F032" in now_text)
+        check("用户自定义段落保留", "总是输出完整表格" in now_text)
+
+        # 去重：相同/近似摘要合并而非新增
+        r1b = store.record_experience(
+            "国网 CCO 详细版本用 240:62",
+            detail="补充：返回 TLV 条目常见 66 条 / 1919 字节。",
+            tags="CCO, 分页",
+            triggers="CCO版本",
+        )
+        check("重复摘要合并更新", r1b["created"] is False and r1b["updated"] is True
+              and r1b["experience_count"] == 1, str(r1b)[:200])
+        merged = store.get_experience(exp1["id"])
+        check("合并保留新旧详情与标签触发词",
+              merged and "E800F032" in merged["detail"] and "1919" in merged["detail"]
+              and "分页" in merged["tags"] and "CCO版本" in merged["triggers"],
+              str(merged)[:260])
+
+        # 检索
+        hits = store.search("国网 CCO 详细版本")
+        check("search 命中摘要/触发词", hits and hits[0]["id"] == exp1["id"],
+              str([h["summary"] for h in hits]))
+        hits2 = store.search("1919 字节")
+        check("search 可命中详情", hits2 and hits2[0]["id"] == exp1["id"])
+        got = store.get_experience(exp1["id"])
+        check("get_experience 返回完整详情", got and "240:62" in got["detail"])
+        check("get_experience 未知 → None", store.get_experience("exp_nope") is None)
+        listed = store.list_experiences()
+        check("list_experiences 返回摘要列表", len(listed) == 1 and listed[0]["id"] == exp1["id"])
+
+        # 单条详情超长 → 自动移入经验库
+        long_detail = "详细步骤：" + "先调用 diagnose_frame 再查文档；" * 40
+        r2 = store.record_experience(
+            "未知协议字段先诊断后自进化",
+            detail=long_detail,
+            tags="自进化, 诊断",
+            triggers="字段不认识, 解析失败",
+        )
+        exp2 = r2["item"]
+        check("超长详情自动分层移入经验库", r2["compacted"] is True
+              and exp2["external"] is True
+              and (store.experience_dir / exp2["detail_file"]).is_file()
+              and store.index_path.is_file(), str(r2)[:220])
+        md_external = md_path.read_text(encoding="utf-8")
+        check("agent.md 仅保留摘要与触发词/指针",
+              exp2["summary"] in md_external and "先调用 diagnose_frame 再查文档" not in md_external
+              and "experience/" in md_external)
+        full2 = store.get_experience(exp2["id"])
+        check("经验库可读回完整详情", full2 and "先调用 diagnose_frame 再查文档" in full2["detail"])
+        check("search 检索经验库详情命中", any(h["id"] == exp2["id"]
+              for h in store.search("diagnose_frame 查文档")))
+
+        # 摘要匹配触发经验库详情（用较小 detail_inline_chars 强制外置）
+        trigger_store = AC.AgentMdStore(root / "trigger" / "agent.md", detail_inline_chars=80)
+        trig_res = trigger_store.record_experience(
+            "国网 CCO 详细版本用 240:62",
+            detail="国网协议(7) 扩展命令 240:62（AFN=F0H F62），不要用南网 E800F032；返回 66 条 TLV / 1919 字节，长帧按 parse_ref 分页读完。",
+            tags="国网, CCO, 版本",
+            triggers="CCO 详细版本, 240:62, AFN=F0H",
+        )
+        trig_id = trig_res["item"]["id"]
+        check("触发测试条目已外置到经验库", trig_res["item"]["external"] is True
+              and trig_res["compacted"] is True)
+
+        matches = trigger_store.match_external("帮我查一下国网 CCO 详细版本命令")
+        check("match_external 命中外置摘要", any(m["id"] == trig_id for m in matches),
+              str([(m["id"], m["score"]) for m in matches]))
+        prompt_hit = trigger_store.load_for_prompt(message="国网 CCO 详细版本怎么读？")
+        check("load_for_prompt 触发加载经验库详情",
+              "相关经验详情" in prompt_hit and trig_id in prompt_hit
+              and "1919 字节" in prompt_hit, prompt_hit[-300:])
+        prompt_miss = trigger_store.load_for_prompt(message="今天天气怎么样")
+        check("不相关消息不注入经验详情", "相关经验详情" not in prompt_miss)
+        check("不相关消息仍加载 agent.md", "核心工作规范" in prompt_miss)
+
+        # 总量超过 max_chars → 多条目压缩到阈值内，摘要保留
+        small_md = root / "small" / "agent.md"
+        small = AC.AgentMdStore(small_md, max_chars=1300, detail_inline_chars=900)
+        for i in range(8):
+            small.record_experience(
+                f"测试经验条目{i}：处理协议{i}的长帧分页规则",
+                detail=f"第{i}条详细经验内容：" + "长帧必须分页读完直到 has_more=false；" * 8,
+                tags=f"协议{i}, 分页",
+                triggers=f"long_frame_{i}, 分页{i}",
+            )
+        small_text = small_md.read_text(encoding="utf-8")
+        small_status = small.status()
+        check("多条经验压缩后 agent.md 不超过 max_chars", len(small_text) <= 1300,
+              f"chars={len(small_text)} max=1300")
+        check("压缩后摘要仍在 agent.md，详情进入经验库",
+              small_status["experience_count"] == 8 and small_status["external_count"] >= 1,
+              str(small_status))
+        check("最新摘要保留在 agent.md（或归档提示）",
+              "测试经验条目7" in small_text and ("归档" in small_text or small_status["external_count"] >= 1))
+
+        # 索引缺失时从 agent.md 恢复
+        saved_index = store.index_path.read_text(encoding="utf-8")
+        store.index_path.unlink()
+        recovered = store.list_experiences(include_detail=True)
+        check("index.json 缺失可从 agent.md 恢复条目", len(recovered) >= 2,
+              str([r["id"] for r in recovered]))
+        store.index_path.write_text(saved_index, encoding="utf-8")
+
+        # parse_experience_json
+        parsed = AC.parse_experience_json(
+            '```json\n[{"summary":"规则A","detail":"细节A","tags":["t1"],"triggers":["k1"]}]\n```'
+        )
+        check("parse_experience_json 解析围栏 JSON 数组", len(parsed) == 1 and parsed[0]["summary"] == "规则A")
+        parsed2 = AC.parse_experience_json('{"experiences":[{"summary":"规则B","tags":"a,b"}]}')
+        check("parse_experience_json 解析对象包装与字符串标签",
+              len(parsed2) == 1 and parsed2[0]["tags"] == ["a", "b"])
+        check("parse_experience_json 非 JSON 返回空", AC.parse_experience_json("没有 json") == [])
+
+    with _Sandbox() as db:
+        default_store = AC.AgentMdStore()
+        default_store.ensure()
+        check("默认路径 = data_path('agent')/agent.md", (db / "agent" / "agent.md").is_file())
+        check("默认经验库目录在 agent/experience", default_store.experience_dir == db / "agent" / "experience")
+        ensured = AC.ensure_agent_md()
+        check("ensure_agent_md 可用", ensured.exists())
+
+
 # ── [5] SkillRegistry ─────────────────────────────────────────────
 def test_skills():
     print("== [5] SkillRegistry ==")
@@ -277,6 +442,8 @@ MCP_NAMES = [
     "validate_frame", "list_frame_commands", "get_frame_command_schema", "generate_frame",
     "replace_frame_address", "lookup_dictionary", "get_test_plan", "save_test_case",
     "delete_test_case", "evaluate_verdict", "check_test_step",
+    "serial_list_ports", "serial_status", "serial_open", "serial_send",
+    "serial_read", "serial_close",
     "diagnose_frame", "search_protocol_docs", "get_doc_section",
     "list_evolution_assets", "propose_overlay", "validate_overlay", "promote_overlay",
     "propose_parser_plugin", "validate_parser_plugin", "promote_parser_plugin",
@@ -291,24 +458,28 @@ def test_tools():
         reg = AC.SkillRegistry([str(Path(__file__).resolve().parent.parent / "agent_skills")])
         tools = AC.build_builtin_tools(memory=mem, skills=reg)
         by_name = {t.name: t for t in tools}
-        check("27 MCP + 6 Agent = 33 个工具", len(tools) == 33, str(len(tools)))
-        check("27 个 MCP 工具名与 mcp_server 一致",
+        check("33 MCP + 6 Agent = 39 个工具", len(tools) == 39, str(len(tools)))
+        check("33 个 MCP 工具名与 mcp_server 一致",
               all(n in by_name for n in MCP_NAMES) and
               sorted(t.name for t in tools if t.source == "mcp") == sorted(MCP_NAMES),
               str([t.name for t in tools if t.source == "mcp"]))
         writes = sorted(t.name for t in tools if t.writes)
-        check("writes 含测试方案与协议资产写工具",
+        check("writes 含测试方案、协议资产与串口写工具",
               writes == sorted([
                   "save_test_case", "delete_test_case",
                   "propose_overlay", "promote_overlay",
                   "propose_parser_plugin", "promote_parser_plugin",
                   "rollback_evolution_asset",
+                  "serial_open", "serial_send", "serial_close",
               ]), str(writes))
+        check("串口只读工具未标记 writes",
+              all(by_name[n].writes is False for n in
+                  ("serial_list_ports", "serial_status", "serial_read")))
         check("Agent 工具齐全且 source=agent",
               sorted(t.name for t in tools if t.source == "agent") ==
               sorted(["memory_add", "memory_search", "memory_list", "memory_delete", "list_skills", "load_skill"]))
         only_mcp = AC.build_builtin_tools(include_agent_tools=False)
-        check("include_agent_tools=False → 27 个", len(only_mcp) == 27)
+        check("include_agent_tools=False → 33 个", len(only_mcp) == 33)
         no_mem = AC.build_builtin_tools(skills=reg)
         check("无 memory 不附记忆工具", not any(t.name.startswith("memory_") for t in no_mem))
 
@@ -319,7 +490,12 @@ def test_tools():
         check("OpenAI schema 结构", sf["type"] == "function" and sf["function"]["description"] and sf["function"]["parameters"]["type"] == "object")
         props = sf["function"]["parameters"]["properties"]
         req = sf["function"]["parameters"]["required"]
-        check("frame_hex 必填 string", props["frame_hex"]["type"] == "string" and "frame_hex" in req)
+        check("frame_hex 为 string 且非必填（parse_ref 分页时可不传）",
+              props["frame_hex"]["type"] == "string" and "frame_hex" not in req)
+        check("parse_ref 非必填 string",
+              props.get("parse_ref", {}).get("type") == "string" and "parse_ref" not in req)
+        check("row_offset 非必填 integer",
+              props.get("row_offset", {}).get("type") == "integer" and "row_offset" not in req)
         check("protocol 非必填且含 int/str", "protocol" not in req and
               (props["protocol"].get("anyOf") or props["protocol"].get("type")), str(props.get("protocol")))
         check("max_rows integer 非必填", props["max_rows"]["type"] == "integer" and "max_rows" not in req)
@@ -392,6 +568,41 @@ def test_tools():
         r = AC.call_tool(tools, "load_skill", {"name": "no-such"})
         check("load_skill 未知 → ok False", r.get("ok") is False and "未知技能" in r.get("error", ""))
 
+        # agent.md 经验工具（传入 agent_md 后附加）
+        md_store = AC.AgentMdStore(str(db / "agent" / "agent.md"), detail_inline_chars=100)
+        tools_md = AC.build_builtin_tools(memory=mem, skills=reg, agent_md=md_store)
+        by_name_md = {t.name: t for t in tools_md}
+        check("传入 agent_md 后工具数 43（+4 经验工具）", len(tools_md) == 43, str(len(tools_md)))
+        check("经验工具名与 source=agent",
+              all(n in by_name_md and by_name_md[n].source == "agent"
+                  and by_name_md[n].writes is False
+                  for n in ("experience_search", "experience_get", "experience_list", "experience_add")))
+        schemas_md = AC.build_tool_schemas(tools_md)
+        add_schema = next(s for s in schemas_md if s["function"]["name"] == "experience_add")
+        check("experience_add schema 参数正确",
+              add_schema["function"]["parameters"]["required"] == ["summary"]
+              and "detail" in add_schema["function"]["parameters"]["properties"])
+        r = AC.call_tool(tools_md, "experience_add", {
+            "summary": "国网 CCO 详细版本用 240:62",
+            "detail": "国网协议(7) 扩展命令 240:62（AFN=F0H F62），不要发南网 E800F032；详细步骤：先用 list_frame_commands 再 generate_frame 最后 serial_send 并分页读完。",
+            "tags": "国网,CCO,版本",
+            "triggers": "CCO 详细版本,240:62",
+        })
+        check("experience_add 成功写入", r.get("ok") is True and r.get("item", {}).get("summary") == "国网 CCO 详细版本用 240:62",
+              str(r)[:200])
+        eid = r["item"]["id"]
+        check("detail 超阈值自动压缩到经验库", r.get("compacted") is True and r["item"].get("external") is True)
+        r = AC.call_tool(tools_md, "experience_search", {"query": "CCO 详细版本"})
+        check("experience_search 命中", r.get("ok") is True and r.get("count", 0) >= 1
+              and any(i["id"] == eid for i in r.get("items", [])), str(r)[:200])
+        r = AC.call_tool(tools_md, "experience_get", {"id": eid})
+        check("experience_get 返回完整详情", r.get("ok") is True and "list_frame_commands" in r["item"]["detail"])
+        r = AC.call_tool(tools_md, "experience_get", {"id": "exp_missing"})
+        check("experience_get 未知 → ok False", r.get("ok") is False and "未找到经验" in r.get("error", ""))
+        r = AC.call_tool(tools_md, "experience_list", {"limit": 10})
+        check("experience_list 返回摘要与状态", r.get("ok") is True and r.get("count") == 1
+              and r.get("status", {}).get("experience_count") == 1)
+
         # 错误兜底
         r = AC.call_tool(tools, "no_such_tool", {})
         check("未知工具 → ok False + 中文错误", r == {"ok": False, "error": "未知工具: no_such_tool"}, str(r))
@@ -412,7 +623,35 @@ def test_tools():
         check("summarize 保留中文原样", '"你好"' in s)
         big = {"ok": True, "data": "x" * 1000}
         s2 = AC.summarize_tool_result(big, max_chars=100)
-        check("summarize 截断标注", len(s2) == 100 + len("…(已截断)") and s2.endswith("…(已截断)"))
+        p2 = json.loads(s2)
+        check("summarize 超长输出仍是合法 JSON 且受控",
+              len(s2) <= 100 and p2.get("_truncated") is True and p2.get("ok") is True,
+              s2)
+        rows = [
+            {"字段": f"行{i}", "原始值": "0x01", "解析值": str(i), "说明": "说明" * 10,
+             "起始偏移": i, "结束偏移": i, "子字段": False}
+            for i in range(12)
+        ]
+        long_res = {
+            "ok": True, "protocol": 7, "status": "成功", "summary": "上行",
+            "rx_hex": "68 7F 07 " * 400, "rx_byte_length": 1919,
+            "parse_ref": "ref123456789", "row_count": 120,
+            "rows": rows, "row_offset": 0, "rows_returned": 12,
+            "has_more": True, "next_row_offset": 12, "rows_truncated": True,
+        }
+        s3 = AC.summarize_tool_result(long_res, max_chars=1200)
+        p3 = json.loads(s3)
+        shown3 = len(p3.get("rows") or [])
+        check("summarize 长结果保留 parse_ref/分页字段并缩短 rx_hex",
+              len(s3) <= 1200 and p3.get("parse_ref") == "ref123456789"
+              and p3.get("has_more") is True and p3.get("row_count") == 120
+              and p3.get("rx_byte_length") == 1919
+              and len(str(p3.get("rx_hex", ""))) < 200,
+              s3[:200])
+        check("summarize 截断了 rows 且 next_row_offset 连续",
+              shown3 < 12 and p3.get("rows_shown") == shown3
+              and p3.get("next_row_offset") == shown3,
+              f"shown={shown3} next={p3.get('next_row_offset')}")
 
 
 # ── [7] 系统提示词 ────────────────────────────────────────────────
@@ -435,6 +674,26 @@ def test_system_prompt():
         check("无附加指令时无附加段", "## 附加指令" not in AC.build_system_prompt({}, skills=None))
         check("context 非 dict 容错", isinstance(AC.build_system_prompt(cfg, skills=None, context="bad"), str))
         check("chat 语气约束", "中文" in prompt and "Markdown" in prompt)
+        check("串口工作流写入系统提示词",
+              "serial_open" in prompt and "serial_send" in prompt
+              and "serial_close" in prompt and "串口" in prompt)
+        check("系统提示词自动加载 agent.md（缺失自动创建）",
+              "系统提示词与经验（agent.md）" in prompt and "核心工作规范" in prompt
+              and (db / "agent" / "agent.md").is_file())
+        md_store = AC.AgentMdStore(str(db / "prompt_agent" / "agent.md"), detail_inline_chars=50)
+        md_store.record_experience(
+            "国网 CCO 详细版本用 240:62",
+            detail="扩展命令 240:62（AFN=F0H F62），禁止使用南网 E800F032 发到国网设备；返回 TLV 需完整展示表格。",
+            tags="国网, CCO",
+            triggers="CCO 详细版本, 240:62",
+        )
+        prompt_md = AC.build_system_prompt(cfg, skills=None, agent_md=md_store,
+                                           user_message="国网 CCO 详细版本怎么查询")
+        check("外部经验按摘要触发注入详情",
+              "系统提示词与经验（agent.md）" in prompt_md
+              and "相关经验详情" in prompt_md and "E800F032" in prompt_md)
+        prompt_off = AC.build_system_prompt({**cfg, "agent_md": {"enabled": False}})
+        check("agent_md 禁用时不注入", "系统提示词与经验（agent.md）" not in prompt_off)
 
 
 # ── [8] LLMClient（mock 网络）────────────────────────────────────
@@ -701,13 +960,33 @@ def test_llm_client():
 
 # ── [9] AgentSession（fake llm）──────────────────────────────────
 class _FakeLLM:
-    """符合新契约的 fake LLMClient。"""
+    """符合新契约的 fake LLMClient。
 
-    def __init__(self, replies):
+    自动识别经验总结器（system 含 EXPERIENCE_SUMMARIZER）调用并记录到 summary_calls，
+    不消耗主对话的 scripted replies，保证既有对话循环断言不受影响。
+    """
+
+    def __init__(self, replies, summary_replies=None):
         self.replies = list(replies)
+        self.summary_replies = list(summary_replies or [])
         self.calls = []
+        self.summary_calls = []
 
     def chat(self, messages, tools=None, stream=True, on_delta=None, stop_event=None):
+        first_system = ""
+        if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+            first_system = str(messages[0].get("content") or "")
+        if "EXPERIENCE_SUMMARIZER" in first_system:
+            self.summary_calls.append({
+                "messages": copy.deepcopy(messages), "tools": tools,
+                "stream": stream, "stop_event": stop_event,
+            })
+            if not self.summary_replies:
+                return _reply("[]")
+            reply = self.summary_replies.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return copy.deepcopy(reply)
         self.calls.append({"messages": copy.deepcopy(messages), "tools": tools,
                            "stream": stream, "stop_event": stop_event})
         if not self.replies:
@@ -768,18 +1047,25 @@ def test_agent_session():
         ])
         sess = AC.AgentSession(profile=None, config=cfg, llm=llm, tools=None, memory=mem, skills=reg,
                                on_event=events.append, history=[])
-        check("默认工具 33 个", len(sess.tools) == 33)
+        tool_names = sorted(t.name for t in sess.tools)
+        check("默认工具 43 个（33 MCP + 6 Agent + 4 agent.md 经验）", len(sess.tools) == 43, str(len(sess.tools)))
+        check("默认工具含经验检索/记录工具",
+              all(n in tool_names for n in ("experience_search", "experience_get", "experience_list", "experience_add")),
+              str(tool_names[-6:]))
+        check("Agent 启动自动创建 agent/agent.md",
+              (db / "agent" / "agent.md").is_file() and "核心工作规范" in (db / "agent" / "agent.md").read_text(encoding="utf-8"))
 
         res = sess.run("帮我解析 " + SOUTH_FRAME)
         check("run 返回键完整", set(res) == {"ok", "content", "messages", "error", "tool_calls"}, str(set(res)))
         check("run 成功", res["ok"] is True and res["content"] == "解析完成：南网协议，链路层帧。" and res["error"] is None)
         check("llm 调用 2 次", len(llm.calls) == 2)
         check("chat 以 stream=True 调用", all(c["stream"] is True for c in llm.calls))
-        check("请求携带全部工具 schema", llm.calls[0]["tools"] and len(llm.calls[0]["tools"]) == 33)
+        check("请求携带全部工具 schema", llm.calls[0]["tools"] and len(llm.calls[0]["tools"]) == 43)
         first_msgs = llm.calls[0]["messages"]
-        check("首条 system 含技能/附加指令/上下文段无 context",
+        check("首条 system 含技能/附加指令/agent.md/上下文段无 context",
               first_msgs[0]["role"] == "system" and "nanwang-protocol" in first_msgs[0]["content"]
-              and "测试附加指令" in first_msgs[0]["content"])
+              and "测试附加指令" in first_msgs[0]["content"]
+              and "agent.md" in first_msgs[0]["content"])
         check("system 不带 tools 列表（按契约调用 build_system_prompt(config, skills, context)）",
               "## 可用工具" not in first_msgs[0]["content"])
         check("首轮 msgs = [system, user]", [m["role"] for m in first_msgs] == ["system", "user"]
@@ -826,6 +1112,9 @@ def test_agent_session():
             {"name": "parse_frame", "arguments": {"frame_hex": SOUTH_FRAME, "protocol": 0}, "ok": True},
             {"name": "memory_add", "arguments": {"content": "用户关注南网帧", "tags": "南网"}, "ok": True},
         ], str(res["tool_calls"]))
+        check("自动经验总结器已被调用一次（返回 [] 不写经验）",
+              len(llm.summary_calls) == 1 and llm.summary_calls[0]["stream"] is False,
+              str(len(llm.summary_calls)))
         check("sess.messages 已更新", len(sess.messages) == 5)
 
         # ── 二次 run：传回 messages 作为 history 往返 ────────
@@ -1213,17 +1502,187 @@ def test_session_store():
         check("默认路径 = data_path('agent_sessions.json')", (db / "agent_sessions.json").is_file())
 
 
+# ── [9c] AgentMd 对话结束自动总结与触发检索 ──────────────────────
+def test_agent_md_session_learning():
+    print("== [9c] AgentMd 对话自动总结 / 分层经验库触发检索 ==")
+    with _Sandbox() as db:
+        reg = AC.SkillRegistry([str(Path(__file__).resolve().parent.parent / "agent_skills")])
+        cfg = copy.deepcopy(AC.DEFAULT_AGENT_CONFIG)
+        md_path = db / "learn" / "agent.md"
+        md = AC.AgentMdStore(str(md_path))
+        lesson_json = json.dumps([
+            {
+                "summary": "国网 CCO 详细版本用 240:62",
+                "detail": "国网协议(7) 扩展命令 240:62（AFN=F0H F62），不要用南网 E800F032。",
+                "tags": ["国网", "CCO"],
+                "triggers": ["CCO 详细版本", "240:62"],
+            }
+        ], ensure_ascii=False)
+
+        events = []
+        llm = _FakeLLM(
+            [_reply("已确认：国网 CCO 详细版本用 240:62。")],
+            summary_replies=[_reply(lesson_json)],
+        )
+        sess = AC.AgentSession(
+            profile=None, config=cfg, llm=llm, tools=[], memory=None, skills=reg,
+            agent_md=md, on_event=events.append, history=[],
+        )
+        res = sess.run("怎么查国网 CCO 详细版本？")
+        check("自动总结轮次成功返回", res["ok"] is True and res["content"] == "已确认：国网 CCO 详细版本用 240:62。")
+        check("对话结束调用经验总结 LLM（非流式）",
+              len(llm.summary_calls) == 1 and llm.summary_calls[0]["stream"] is False
+              and llm.summary_calls[0]["tools"] is None,
+              str(len(llm.summary_calls)))
+        check("总结消息包含用户请求/回答/已有经验",
+              "怎么查国网 CCO 详细版本" in llm.summary_calls[0]["messages"][1]["content"]
+              and "已确认" in llm.summary_calls[0]["messages"][1]["content"])
+        check("agent.md 已写入总结的经验",
+              md_path.is_file() and "国网 CCO 详细版本用 240:62" in md_path.read_text(encoding="utf-8"))
+        exp_list = md.list_experiences(include_detail=True)
+        check("经验条目带标签/触发词/详情",
+              len(exp_list) == 1 and exp_list[0]["tags"] == ["国网", "CCO"]
+              and "240:62" in exp_list[0]["triggers"] and "E800F032" in exp_list[0]["detail"],
+              str(exp_list)[:200])
+        check("final 仍为最后事件", events[-1]["type"] == "final"
+              and events[-2]["type"] == "assistant_complete")
+
+        # 第二轮再次返回同一经验 → 去重合并，不重复添加
+        llm.replies.append(_reply("再次确认。"))
+        llm.summary_replies.append(_reply(json.dumps([
+            {
+                "summary": "国网 CCO 详细版本用 240:62",
+                "detail": "补充：返回 TLV 常见 66 条 / 1919 字节。",
+                "tags": "CCO,分页",
+                "triggers": "CCO版本",
+            }
+        ], ensure_ascii=False)))
+        res2 = sess.run("再查一次 CCO 版本")
+        check("第二轮自动总结去重", res2["ok"] is True and len(md.list_experiences()) == 1,
+              str(len(md.list_experiences())))
+        merged = md.list_experiences(include_detail=True)[0]
+        check("去重后详情/标签/触发词合并",
+              "E800F032" in merged["detail"] and "1919" in merged["detail"]
+              and "分页" in merged["tags"] and "CCO版本" in merged["triggers"],
+              str(merged)[:260])
+
+        # 分层压缩 + 下一轮自动触发经验库检索
+        md2 = AC.AgentMdStore(str(db / "learn2" / "agent.md"),
+                              max_chars=1600, detail_inline_chars=80)
+        long_detail = (
+            "国网 CCO 详细版本应使用协议7的 240:62（AFN=F0H F62），"
+            "不要使用南网 E800F032；返回 TLV 条目约 66 条、1919 字节，"
+            "长帧需要按 parse_ref 分页读完直到 has_more=false，再用表格完整展示。"
+        )
+        llm2 = _FakeLLM(
+            [_reply("好的，本轮采用完整流程。")],
+            summary_replies=[_reply(json.dumps([
+                {
+                    "summary": "国网 CCO 详细版本用 240:62 且长帧分页读完",
+                    "detail": long_detail,
+                    "tags": ["国网", "CCO", "分页"],
+                    "triggers": ["CCO 详细版本", "240:62", "长帧分页"],
+                }
+            ], ensure_ascii=False))],
+        )
+        sess2 = AC.AgentSession(
+            profile=None, config=cfg, llm=llm2, tools=[], memory=None, skills=reg,
+            agent_md=md2, history=[],
+        )
+        sess2.run("记录 CCO 详细版本经验")
+        ext_items = md2.list_experiences()
+        check("超出 detail_inline_chars 自动分层到经验库",
+              len(ext_items) == 1 and ext_items[0]["external"] is True
+              and (md2.experience_dir / ext_items[0]["detail_file"]).is_file(),
+              str(ext_items)[:200])
+        md2_text = (db / "learn2" / "agent.md").read_text(encoding="utf-8")
+        check("agent.md 保留摘要/触发词，体验库保存细节",
+              "国网 CCO 详细版本用 240:62 且长帧分页读完" in md2_text
+              and "CCO 详细版本" in md2_text and "长帧需要按 parse_ref 分页读完" not in md2_text)
+
+        # 下一轮问题命中摘要触发词 → 自动从经验库注入详情
+        llm3 = _FakeLLM([_reply("根据经验库，用 240:62 并分页读完。")])
+        sess2.llm = llm3
+        res3 = sess2.run("CCO 详细版本怎么读？")
+        sys_msg = llm3.calls[0]["messages"][0]["content"]
+        check("下一轮按 agent.md 摘要触发经验库详情加载",
+              res3["ok"] is True and "相关经验详情" in sys_msg
+              and "长帧需要按 parse_ref 分页读完" in sys_msg and "240:62" in sys_msg,
+              sys_msg[-300:])
+
+        # 总结器异常不影响主流程
+        llm_fail = _FakeLLM(
+            [_reply("正常回答")],
+            summary_replies=[AC.LLMError("summary network boom")],
+        )
+        sess_fail = AC.AgentSession(
+            profile=None, config=cfg, llm=llm_fail, tools=[], memory=None, skills=reg,
+            agent_md=md, history=[],
+        )
+        res_fail = sess_fail.run("测试失败容错")
+        check("总结器失败不破坏主回复",
+              res_fail["ok"] is True and res_fail["content"] == "正常回答"
+              and set(res_fail) == {"ok", "content", "messages", "error", "tool_calls"})
+
+        # auto_learn=False：仍加载/创建 agent.md，但不调用总结器
+        cfg_no_learn = copy.deepcopy(cfg)
+        cfg_no_learn["agent_md"] = dict(cfg.get("agent_md") or {}, auto_learn=False)
+        llm_nl = _FakeLLM([_reply("不总结")])
+        sess_nl = AC.AgentSession(
+            profile=None, config=cfg_no_learn, llm=llm_nl, memory=None, skills=reg,
+            agent_md=md, history=[],
+        )
+        res_nl = sess_nl.run("hi")
+        check("auto_learn=False 跳过经验总结调用",
+              res_nl["ok"] is True and len(llm_nl.summary_calls) == 0)
+
+        # stop_event 已置位：不调用总结器
+        ev = threading.Event()
+        llm_stop = _FakeLLM([_reply("已停止")], summary_replies=[_reply(lesson_json)])
+        sess_stop = AC.AgentSession(
+            profile=None, config=cfg, llm=llm_stop, tools=[], memory=None, skills=reg,
+            agent_md=md, history=[],
+        )
+
+        def reply_and_stop(messages, on_delta, stop_event):
+            if on_delta:
+                on_delta("已停止")
+            ev.set()
+            return _reply("已停止")
+
+        llm_stop.replies = [reply_and_stop]
+        sess_stop.run("取消后不总结", stop_event=ev)
+        check("stop_event 置位时不调用经验总结器", len(llm_stop.summary_calls) == 0)
+
+    with _Sandbox() as db2:
+        cfg_off = copy.deepcopy(AC.DEFAULT_AGENT_CONFIG)
+        cfg_off["agent_md"] = dict(cfg_off.get("agent_md") or {}, enabled=False)
+        llm_off = _FakeLLM([_reply("ok")])
+        sess_off = AC.AgentSession(
+            profile=None, config=cfg_off, llm=llm_off, memory=None, skills=None,
+            on_event=None, history=[],
+        )
+        res_off = sess_off.run("hi")
+        check("agent_md.enabled=False 不自动创建/不加载经验工具",
+              res_off["ok"] is True
+              and not (db2 / "agent" / "agent.md").exists()
+              and not any(t.name.startswith("experience_") for t in sess_off.tools)
+              and len(llm_off.summary_calls) == 0)
+
+
 def main():
     test_exports()
     test_config()
     test_profiles()
     test_memory()
+    test_agent_md()
     test_skills()
     test_tools()
     test_system_prompt()
     test_llm_client()
     test_agent_session()
     test_permissions_and_thinking()
+    test_agent_md_session_learning()
     test_session_store()
     print(f"\n==== 结果: PASS={PASS} FAIL={FAIL} ====")
     return 0 if FAIL == 0 else 1
