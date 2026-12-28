@@ -4326,13 +4326,15 @@ class ProtocolFrameParser:
 
     def _parse_query_network_topology_data(self, data: bytes) -> Dict[str, Any]:
         """解析查询网络拓扑信息下行数据（E8 03 03 65）
-        格式：节点地址(6B BIN)
+        格式（PLUZ 表 36）：节点起始序号(2B BIN, 小端序) + 节点数量 n(1B BIN)
         """
-        if len(data) < 6:
+        if len(data) < 3:
             return {"原始数据": data.hex().upper(), "说明": "数据长度不足"}
-        addr = data[0:6][::-1].hex().upper()
+        start_seq = int.from_bytes(data[0:2], 'little')
+        node_count = data[2]
         return {
-            "节点地址": {"原始值": data[0:6].hex().upper(), "解析值": addr}
+            "节点起始序号": {"原始值": data[0:2].hex().upper(), "十进制": start_seq},
+            "节点数量": {"原始值": f"0x{node_count:02X}", "十进制": node_count}
         }
 
     def _parse_query_slave_detail_info_data(self, data: bytes) -> Dict[str, Any]:

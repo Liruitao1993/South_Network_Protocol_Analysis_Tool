@@ -330,6 +330,42 @@ def test_conflict_fixes():
           "PLUZ扩展" in str(c.get("任务模式字", {}).get("转发标识", "")), str(c.get("任务模式字")))
 
 
+# ==================== 3.5 查询网络拓扑信息（E8 03 03 65，表 36） ====================
+
+def test_query_network_topology_table36():
+    print("== 查询网络拓扑信息（E8 03 03 65，表 36）==")
+    parser = ProtocolFrameParser()
+
+    # 现场报文：节点起始序号=1（01 00 小端），节点数量 n=2
+    frame = bytes.fromhex("680F00400300650303E80100029916")
+    r = parser.parse(frame)
+    check("现场帧解析成功", r.get("解析状态") == "成功", str(r.get("错误信息")))
+    ud = r.get("用户数据区", {})
+    check("现场帧 DI 为查询网络拓扑信息",
+          (ud.get("数据标识(DI)") or {}).get("整数值") == "0xE8030365",
+          str(ud.get("数据标识(DI)")))
+    c = ud.get("数据标识内容", {})
+    check("现场帧 节点起始序号=1（2B 小端 0100）",
+          (c.get("节点起始序号") or {}).get("十进制") == 1
+          and (c.get("节点起始序号") or {}).get("原始值") == "0100", str(c))
+    check("现场帧 节点数量=2（1B）",
+          (c.get("节点数量") or {}).get("十进制") == 2
+          and (c.get("节点数量") or {}).get("原始值") == "0x02", str(c))
+    check("现场帧 不再误报数据长度不足", "数据长度不足" not in str(c), str(c))
+
+    # 模板帧：起始序号=0、数量=2
+    r2 = parser.parse(bytes.fromhex("680F00000300650303E80000025816"))
+    c2 = r2.get("用户数据区", {}).get("数据标识内容", {})
+    check("模板帧 起始序号=0 数量=2",
+          (c2.get("节点起始序号") or {}).get("十进制") == 0
+          and (c2.get("节点数量") or {}).get("十进制") == 2, str(c2))
+
+    # 容错：不足 3 字节仍提示长度不足
+    c3 = parse_content(parser, (0xE8, 0x03, 0x03, 0x65), bytes.fromhex("0100"))
+    check("不足 3 字节仍报数据长度不足",
+          c3.get("说明") == "数据长度不足" and c3.get("原始数据") == "0100", str(c3))
+
+
 # ==================== 4. NW_command.json 预设帧回归 ====================
 
 def test_preset_regression():
@@ -355,6 +391,7 @@ if __name__ == "__main__":
     test_new_di_parsers()
     test_frame_gen_round_trip()
     test_conflict_fixes()
+    test_query_network_topology_table36()
     test_preset_regression()
     print(f"\n结果: {PASS} 通过, {FAIL} 失败")
     sys.exit(1 if FAIL else 0)
