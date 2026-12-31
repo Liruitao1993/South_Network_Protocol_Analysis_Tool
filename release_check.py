@@ -479,9 +479,13 @@ def run_test_script(rel: str, timeout: int = 180) -> tuple[bool, str]:
         return False, str(e)
     if p.returncode == 0:
         return True, "ok"
-    tail = (p.stderr or p.stdout or "").strip().splitlines()
-    tail_s = " | ".join(tail[-3:]) if tail else f"exit={p.returncode}"
-    return False, tail_s[:300]
+    out_lines = (p.stdout or "").strip().splitlines()
+    err_lines = (p.stderr or "").strip().splitlines()
+    parts = out_lines[-3:]
+    if err_lines:
+        parts += ["stderr:"] + err_lines[-2:]
+    tail_s = " | ".join(parts) if parts else f"exit={p.returncode}"
+    return False, tail_s[:400]
 
 
 def check_tests(rep: Report, with_gui: bool) -> None:

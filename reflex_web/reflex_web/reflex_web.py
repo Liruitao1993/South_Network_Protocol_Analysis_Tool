@@ -22,7 +22,6 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
 from . import (
-    agent_page,
     app_data,
     landing_web,
     spectrum_web,
@@ -30,6 +29,12 @@ from . import (
     web_utils,
 )
 from . import share_model as sm  # noqa: F401  顶部导入：构建期完成 rx.Model 元数据注册
+# agent_page 放在 share_model 之后：它引用 rx.State 会触发 pydantic 提前初始化；
+# 而上面的 spectrum_web 会导入 PySide6（安装 shiboken 导入钩子）。若 pydantic 只
+# 初始化了一半、之后 sqlmodel 再触发其延迟子模块加载，会在 reflex 0.12 + pydantic
+# 2.14 下形成循环 ImportError（CI 复现）。保持原先 app_data…web_utils 与 share_model
+# 的导入顺序，再把 AI 助手页追加在最后。
+from . import agent_page
 
 # 批量摘要每页条数选项（值给 rx.el.option 用字符串，State 侧 int(value)）
 PAGE_SIZE_OPTIONS = (100, 200, 500, 1000)

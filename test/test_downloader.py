@@ -48,15 +48,22 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def _write_slow(self, chunk: bytes):
-        """分块写出，块间可插延迟（让「暂停」有足够时间窗口可观测）。"""
-        if not self.block_delay:
-            self.wfile.write(chunk)
+        """分块写出，块间可插延迟（让「暂停」有足够时间窗口可观测）。
+
+        客户端取消/暂停时会主动断开连接，服务端写入抛出 ConnectionAborted /
+        BrokenPipe 属于预期行为，静默结束，不把 traceback 喷到 stderr。
+        """
+        try:
+            if not self.block_delay:
+                self.wfile.write(chunk)
+                return
+            step = 16 * 1024
+            for i in range(0, len(chunk), step):
+                self.wfile.write(chunk[i:i + step])
+                self.wfile.flush()
+                time.sleep(self.block_delay)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
             return
-        step = 16 * 1024
-        for i in range(0, len(chunk), step):
-            self.wfile.write(chunk[i:i + step])
-            self.wfile.flush()
-            time.sleep(self.block_delay)
 
     def _count(self):
         with self.request_lock:
@@ -104,6 +111,16 @@ class _Handler(BaseHTTPRequestHandler):
             self._write_slow(data)
 
 
+class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """静默预期中的客户端断开异常（取消/暂停会中止连接），其余异常照常抛出。"""
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def _start_server(payload: bytes, support_range: bool = True,
                   block_delay: float = 0.0,
                   honor_zero_range_only: bool = False):
@@ -113,7 +130,7 @@ def _start_server(payload: bytes, support_range: bool = True,
     _Handler.fail_after = None
     _Handler.block_delay = block_delay
     _Handler.honor_zero_range_only = honor_zero_range_only
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server = _QuietThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, f"http://127.0.0.1:{server.server_address[1]}/file.bin"
@@ -498,7 +515,7 @@ def test_cancel_returns_promptly():
     import tempfile
 
     data = bytes((i * 13 + 9) % 256 for i in range(2 * 1024 * 1024))
-    server, url = _start_server(data, block_delay=0.02)
+    server, url = _start_server(data, block_delay=0.04)
     try:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "out.bin"
@@ -524,7 +541,7 @@ def test_cancel_keep_leaves_resumable_part():
     import tempfile
 
     data = bytes((i * 17 + 3) % 256 for i in range(2 * 1024 * 1024))
-    server, url = _start_server(data, block_delay=0.02)
+    server, url = _start_server(data, block_delay=0.04)
     try:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "out.bin"
@@ -554,7 +571,7 @@ def test_pause_then_resume_completes_correctly():
     import tempfile
 
     data = os.urandom(2 * 1024 * 1024)
-    server, url = _start_server(data, block_delay=0.005)
+    server, url = _start_server(data, block_delay=0.02)
     try:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "out.bin"
@@ -607,7 +624,7 @@ def test_cancel_raises_and_cleans_cache():
     import tempfile
 
     data = os.urandom(2 * 1024 * 1024)
-    server, url = _start_server(data, block_delay=0.005)
+    server, url = _start_server(data, block_delay=0.03)
     try:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "out.bin"
@@ -649,7 +666,7 @@ def test_cancel_works_on_single_stream_fallback():
     import tempfile
 
     data = os.urandom(3 * 1024 * 1024)
-    server, url = _start_server(data, support_range=False, block_delay=0.005)
+    server, url = _start_server(data, support_range=False, block_delay=0.02)
     try:
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "out.bin"

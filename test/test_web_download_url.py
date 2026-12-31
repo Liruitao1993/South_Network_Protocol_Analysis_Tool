@@ -279,7 +279,20 @@ def test_source_guards():
 
 def test_download_meta():
     print("\n[5] 下载元数据（版本号 / 体积 / 日期 / 可下载性）")
-    vj = json.loads((WEB / "downloads" / "version.json").read_text(encoding="utf-8"))
+    # 源码守卫先跑：不依赖 version.json 是否存在
+    src = (WEB / "reflex_web" / "reflex_web.py").read_text(encoding="utf-8")
+    check("State 走 resolve_download_meta", "resolve_download_meta" in src)
+    check("不再用「扫到的第一个 exe」的名称当显示名",
+          "self.download_exe_name = primary_exe.name" not in src)
+
+    # version.json 是发布管理生成的运行时产物（reflex_web/.gitignore 显式忽略），
+    # 干净 CI 检出没有它；缺失时跳过发布数据完整性校验，避免把「产物未入库」
+    # 误报成回归。本地/部署环境存在该文件时照常全量验证。
+    vj_path = WEB / "downloads" / "version.json"
+    if not vj_path.exists():
+        print(f"  [SKIP] 未找到 {vj_path}（干净检出无发布产物）→ 跳过下载元数据实读校验")
+        return
+    vj = json.loads(vj_path.read_text(encoding="utf-8"))
     # 资产体积**跟着 version.json 走**，不要在测试里写死某个版本的 MB 数
     # （写死会在每次发版重新生成 version.json 后集体变红：实测 1.26.32 后写死的 100.62 全错）
     asset_mb = str(round(int(vj["exe_size_bytes"]) / 1024 / 1024, 2))
@@ -325,13 +338,6 @@ def test_download_meta():
     check("version.json 的 exe_name 带版本号",
           vj["version"].replace(".", "") in str(vj["exe_name"]).replace(".", ""),
           (vj["version"], vj["exe_name"]))
-
-    # 源码守卫：State 必须走这个单一实现，不许再各自 stat() 算体积
-    src = (WEB / "reflex_web" / "reflex_web.py").read_text(encoding="utf-8")
-    check("State 走 resolve_download_meta", "resolve_download_meta" in src)
-    check("不再用「扫到的第一个 exe」的名称当显示名",
-          "self.download_exe_name = primary_exe.name" not in src)
-
 
 def main():
     print("=" * 62)
