@@ -99,6 +99,7 @@ CORE_TESTS = [
     "test/test_gw10_app_dispatch.py",
     "test/test_gw_batch_parse.py",
     "test/test_gdw_fujian.py",
+    "test/test_ai_module_neighbor.py",
     "test/test_hdc10.py",
     "test/test_hdc10_batch_strip_level.py",
     "test/test_hdc10_meter_reading.py",
@@ -119,6 +120,8 @@ CORE_TESTS = [
     "test/test_dlt645_net_info_ext.py",
     # 山东量测开关扩展 DI 02810000（下挂电表数量/6B地址+1B协议类型）
     "test/test_dlt645_sd_switch_ext.py",
+    # 台区拓扑关系识别扩展（09080109/09080018/090805xx/090807xx：解析 + 组帧 + 协议0 内层展开）
+    "test/test_dlt645_topology_ext.py",
     # 南网645功率因数 DI（061205xx：协议0负荷曲线 + 协议6 DI 表）
     "test/test_dlt645_south_curve_pf.py",
     # 南网光伏无线模组接口手册 V1.6（无线模组扩展 DI/控制码：频段/地址列表/拓扑/升级/在网状态）
@@ -246,6 +249,10 @@ GUI_TESTS = [
     # 协议7 国网协议测试页（AFN/Fn 分类树 + EB 扩展）：组帧/判定/EB 黄金 + offscreen 页面 + 真实接线
     "test/test_gdw_testbench.py",
     "test/test_gdw_test_tab_wiring.py",
+    # 协议0 南网本地接口一致性/互换性测试页：纯逻辑内核（37条+假设备回放）+ offscreen 页面 + 真实 MainWindow 接线
+    "test/test_nw_local_test_core.py",
+    "test/test_nw_local_test_widget.py",
+    "test/test_nw_local_test_tab_wiring.py",
     # 协议7 测试页的参数存档 / 支持统计 / 日志落盘 / 多页全选（纯逻辑 + offscreen 页面）
     "test/test_gdw_test_store.py",
     # 协议7 测试页的 1 对 2 组网遍历（组网参数/字段绑定/节点展开/级联勾选/报告）
@@ -263,6 +270,7 @@ GUI_TESTS = [
     "test/test_gdw_archive_copy_items.py",
     "test/test_south_archive_node_info.py",   # 协议0 查询从节点信息应答显示（南网 E8 03 03 06）
     "test/test_south_archive_version.py",     # 协议0 从节点版本/详细版本（添加任务 + 上报任务数据）
+    "test/test_south_archive_task_copy.py",   # 协议0 按协议切换抄读按钮（添加/初始化/启动任务 vs 点抄/并发）
     "test/test_proto_first_frame.py",         # 启动首帧：协议初始化 + 下拉宽度（白框）
     # 协议测试页的串口/蓝牙双通道控制器（就绪/文案/整帧单写/超限/双通道 RX 隔离）
     "test/test_channel_link.py",
@@ -304,6 +312,8 @@ GUI_TESTS = [
     "test/test_south_deep_summary_filter.py",
     # AI 助手面板（Markdown 渲染 / 假会话流式收发 / 停止与回收 / 确认写入 / 真实 AgentSession 集成）
     "test/test_agent_gui.py",
+    # Agent GUI 自动化（标签页/控件/点击/改值/截图）+ 档案管理页语义工具（表格/配置/抄读动作）
+    "test/test_agent_gui_tools.py",
 ]
 
 # 已知环境失败：不因它挡发布，但会标 WARN

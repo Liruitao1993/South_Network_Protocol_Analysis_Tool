@@ -20,11 +20,17 @@ class ProtocolFrameGenerator:
                      src_addr: bytes = b'\x00\x00\x00\x00\x00\x00',
                      dst_addr: bytes = b'\x00\x00\x00\x00\x00\x00',
                      data: bytes = b'',
-                     dir_flag: int = 0, prm: int = 1, add_flag: int = 0) -> bytes:
+                     dir_flag: int = 0, prm: int = 1, add_flag: int = 0,
+                     seq: int = 0) -> bytes:
+        """组装一帧南网协议报文。
+
+        ``seq`` 默认 0，与历史调用方保持一致；协议一致性测试需要由调用方显式指定
+        帧序列号（应答回显/连续请求），因此开放为可选参数（1.26.54）。
+        """
         di = (di3 << 24) | (di2 << 16) | (di1 << 8) | di0
         control = ControlField(dir=dir_flag, prm=prm, add=add_flag, ver=0, reserved=0)
         frame = Frame(control=control, src_addr=src_addr, dst_addr=dst_addr,
-                     afn=di1, seq=0, di=di, data=data)
+                     afn=di1, seq=max(0, min(255, int(seq))) & 0xFF, di=di, data=data)
         return frame.frame_pack()
 
     def create_afn00_di00(self, sub_code: int, **kwargs) -> bytes:
@@ -390,7 +396,8 @@ class ProtocolFrameGenerator:
     def generate_frame(self, di_key: Tuple[int, int, int, int], field_values: Dict[str, Any],
                        src_addr: bytes = b'\x00' * 6,
                        dst_addr: bytes = b'\x00' * 6,
-                       dir_flag: int = 0, prm: int = 1, add_flag: int = 0) -> bytes:
+                       dir_flag: int = 0, prm: int = 1, add_flag: int = 0,
+                       seq: int = 0) -> bytes:
         """通用组帧入口：根据DI键和字段值生成完整协议帧
 
         Args:
@@ -401,6 +408,7 @@ class ProtocolFrameGenerator:
             dir_flag: 传输方向（0=下行，1=上行）
             prm: 启动标志（0=从动站，1=启动站）
             add_flag: 地址域标识（0=不带地址，1=带地址）
+            seq: 帧序列号（0~255，默认 0 保持旧行为）
 
         Returns:
             完整协议帧字节流
@@ -408,8 +416,9 @@ class ProtocolFrameGenerator:
         data = self.generate_data(di_key, field_values)
         di3, di2, di1, di0 = di_key
         return self._build_frame(di3, di2, di1, di0,
-                                 src_addr=src_addr, dst_addr=dst_addr, data=data,
-                                 dir_flag=dir_flag, prm=prm, add_flag=add_flag)
+                                  src_addr=src_addr, dst_addr=dst_addr, data=data,
+                                  dir_flag=dir_flag, prm=prm, add_flag=add_flag,
+                                  seq=seq)
 
     # ------------------- 内部打包工具方法 -------------------
 

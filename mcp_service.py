@@ -24,6 +24,7 @@ import json
 import os
 import re
 import threading
+import time
 import uuid
 from collections import OrderedDict
 from datetime import datetime
@@ -4202,6 +4203,313 @@ def serial_send(
     return out
 
 
+# ══════════════════════════════════════════════════════════════════════
+# 桌面 GUI 自动化 + 档案管理语义工具（桌面端由主窗口注入 DesktopGuiBackend）
+# ══════════════════════════════════════════════════════════════════════
+
+_GUI_BACKEND: Any = None
+_GUI_BACKEND_LOCK = threading.RLock()
+
+
+def set_gui_backend(backend: Any) -> None:
+    """安装桌面 GUI/档案桥（主窗口启动时传 DesktopGuiBackend）。"""
+    global _GUI_BACKEND
+    with _GUI_BACKEND_LOCK:
+        _GUI_BACKEND = backend
+
+
+def reset_gui_backend(backend: Any = None) -> None:
+    """卸载 GUI 桥；传 backend 时仅当当前就是它才卸载。"""
+    global _GUI_BACKEND
+    with _GUI_BACKEND_LOCK:
+        if backend is None or _GUI_BACKEND is backend:
+            _GUI_BACKEND = None
+
+
+def get_gui_backend() -> Any:
+    """获取当前 GUI 桥；独立 MCP 进程没有 Qt 界面时为 None。"""
+    with _GUI_BACKEND_LOCK:
+        return _GUI_BACKEND
+
+
+def _gui_unavailable() -> Dict[str, Any]:
+    return {
+        "ok": False,
+        "error": (
+            "GUI 未连接：gui_* / archive_* 工具需要在桌面端运行的主程序里使用"
+            "（Agent 助手标签页或桌面端 --mcp）；独立 MCP 进程没有 Qt 界面。"
+            "可改用 serial_* + generate_frame 等纯协议工具。"
+        ),
+    }
+
+
+def _gui_call(op: str, **kwargs: Any) -> Dict[str, Any]:
+    backend = get_gui_backend()
+    if backend is None:
+        return _gui_unavailable()
+    try:
+        result = backend.call(op, **kwargs)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"GUI 操作失败（{op}）：{type(exc).__name__}: {exc}"}
+    if not isinstance(result, dict):
+        return {"ok": False, "error": f"GUI 桥返回格式异常（{op}）"}
+    return result
+
+
+# ── 通用 GUI 自动化（DevTools 风格）────────────────────────────────────
+
+def gui_get_state() -> Dict[str, Any]:
+    """读取桌面主窗口整体状态（当前标签页、协议、串口、可见对话框）。"""
+    return _gui_call("gui.get_state")
+
+
+def gui_list_tabs() -> Dict[str, Any]:
+    """列出主窗口的可见标签页（索引、标题、当前是否选中）。"""
+    return _gui_call("gui.list_tabs")
+
+
+def gui_select_tab(tab: Any) -> Dict[str, Any]:
+    """切换主窗口标签页；tab 可传索引、标题（如「档案管理」/archive）或包含片段。"""
+    return _gui_call("gui.select_tab", tab=tab)
+
+
+def gui_list_widgets(
+    tab: Any = None,
+    scope: str = "tab",
+    include_hidden: bool = False,
+    filter: str = "",
+    limit: int = 200,
+) -> Dict[str, Any]:
+    """列出控件树（每个控件带 ref，可用于 click/set_value/inspect）。
+
+    Args:
+        tab: 标签页索引/标题；scope='tab' 时生效，留空=当前标签页。
+        scope: tab（默认）/ window / dialog（当前弹窗）/ dialogs（全部可见弹窗）。
+        include_hidden: 是否包含隐藏控件（默认 False）。
+        filter: 只返回文本/对象名/类名/提示包含该关键字的控件。
+        limit: 最多返回控件数（默认 200）。
+    """
+    return _gui_call(
+        "gui.list_widgets", tab=tab, scope=scope,
+        include_hidden=include_hidden, filter=filter, limit=limit,
+    )
+
+
+def gui_inspect_widget(ref: str) -> Dict[str, Any]:
+    """查看单个控件详情（文本/值/提示/几何/是否可点击或可编辑）。"""
+    return _gui_call("gui.inspect_widget", ref=ref)
+
+
+def gui_click(target: str, wait_ms: int = 0) -> Dict[str, Any]:
+    """点击控件（按钮/复选框/单选框）。
+
+    Args:
+        target: gui_list_widgets 返回的 ref；或 objectName；或 "text:按钮文字"。
+        wait_ms: 点击后额外等待毫秒并附带最新窗口状态（0=立即返回）。
+    """
+    res = _gui_call("gui.click", target=target)
+    try:
+        wait = int(wait_ms or 0)
+    except (TypeError, ValueError):
+        wait = 0
+    if wait > 0 and res.get("ok"):
+        time.sleep(min(wait, 5000) / 1000.0)
+        res["state"] = _gui_call("gui.get_state")
+    return res
+
+
+def gui_set_value(target: str, value: Any) -> Dict[str, Any]:
+    """修改控件值（输入框/文本框/下拉框/复选框/数字框）。
+
+    Args:
+        target: ref、objectName 或 "text:控件文字"。
+        value: 新值；下拉框可传选项文本或索引，复选框传 true/false。
+    """
+    return _gui_call("gui.set_value", target=target, value=value)
+
+
+def gui_set_protocol(protocol: Any) -> Dict[str, Any]:
+    """切换主窗口当前协议（索引/协议名/别名，如 0 / '南网' / '国网' / 7）。"""
+    return _gui_call("gui.set_protocol", protocol=protocol)
+
+
+def gui_screenshot(path: Optional[str] = None) -> Dict[str, Any]:
+    """截取主窗口图片保存为 PNG（默认保存到工作区 agent_screenshots/）。"""
+    return _gui_call("gui.screenshot", path=path)
+
+
+# ── 档案管理页语义工具 ────────────────────────────────────────────────
+
+def archive_get_state(
+    include_rows: bool = True,
+    log_tail: int = 0,
+    max_rows: int = 500,
+) -> Dict[str, Any]:
+    """读取档案管理页状态：协议模式/配置/运行态/表格行/统计/日志尾部。"""
+    return _gui_call(
+        "archive.get_state", include_rows=include_rows,
+        log_tail=log_tail, max_rows=max_rows,
+    )
+
+
+def archive_get_log(limit: int = 100) -> Dict[str, Any]:
+    """读取档案管理页操作日志尾部（发送/接收/应答/超时等）。"""
+    return _gui_call("archive.get_log", limit=limit)
+
+
+def archive_set_config(
+    protocol_mode: Optional[str] = None,
+    src_addr: Optional[str] = None,
+    dst_addr: Optional[str] = None,
+    dir: Any = None,
+    prm: Any = None,
+    add: Any = None,
+    gdw_src_addr: Optional[str] = None,
+    gdw_dst_addr: Optional[str] = None,
+    gdw_dir: Any = None,
+    gdw_prm: Any = None,
+    gdw_comm_module: Any = None,
+    gdw_relay_level: Any = None,
+    gdw_seq: Any = None,
+    copy_count: Optional[int] = None,
+    timeout_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    """修改档案页配置（协议模式、南网/国网帧参数、抄读次数与超时）。"""
+    kwargs: Dict[str, Any] = {}
+    for key, val in (
+        ("protocol_mode", protocol_mode), ("src_addr", src_addr),
+        ("dst_addr", dst_addr), ("dir", dir), ("prm", prm), ("add", add),
+        ("gdw_src_addr", gdw_src_addr), ("gdw_dst_addr", gdw_dst_addr),
+        ("gdw_dir", gdw_dir), ("gdw_prm", gdw_prm),
+        ("gdw_comm_module", gdw_comm_module),
+        ("gdw_relay_level", gdw_relay_level), ("gdw_seq", gdw_seq),
+        ("copy_count", copy_count), ("timeout_ms", timeout_ms),
+    ):
+        if val is not None:
+            kwargs[key] = val
+    return _gui_call("archive.set_config", **kwargs)
+
+
+def archive_add_meter(
+    meter_id: str,
+    protocol: str = "DL/T645-2007",
+    phase: str = "-",
+    status: str = "在线",
+    comm_type: str = "电力载波",
+    module_id: str = "",
+    meter_type: str = "电能表",
+    remark: str = "",
+    extra: str = "",
+) -> Dict[str, Any]:
+    """向档案表格添加一块电表（等价「添加电表」对话框，不弹窗）。"""
+    return _gui_call(
+        "archive.add_meter", meter_id=meter_id, protocol=protocol,
+        phase=phase, status=status, comm_type=comm_type,
+        module_id=module_id, meter_type=meter_type,
+        remark=remark, extra=extra,
+    )
+
+
+def archive_delete_meters(
+    indices: Any = None,
+    addresses: Any = None,
+    all_rows: bool = False,
+) -> Dict[str, Any]:
+    """从档案表格删除电表行（0 基行号 indices 或 addresses 或 all_rows=True）。"""
+    return _gui_call(
+        "archive.delete_meters", indices=indices,
+        addresses=addresses, all_rows=all_rows,
+    )
+
+
+def archive_select_rows(
+    indices: Any = None,
+    addresses: Any = None,
+    checked: bool = True,
+    all_rows: bool = False,
+    clear_first: bool = False,
+) -> Dict[str, Any]:
+    """勾选/取消勾选表格行（后续查询/抄读/批量动作按勾选行执行）。"""
+    return _gui_call(
+        "archive.select_rows", indices=indices, addresses=addresses,
+        checked=checked, all_rows=all_rows, clear_first=clear_first,
+    )
+
+
+def archive_get_copy_items() -> Dict[str, Any]:
+    """读取「抄读数据项」配置（645 DI / 698 OAD / STA 模块项及勾选状态）。"""
+    return _gui_call("archive.get_copy_items")
+
+
+def archive_set_copy_items(
+    enabled: Optional[List[str]] = None,
+    items: Optional[List[Dict[str, Any]]] = None,
+    replace: bool = False,
+) -> Dict[str, Any]:
+    """修改抄读数据项配置。
+
+    Args:
+        enabled: 勾选集合（key/name/di/oad 任一匹配）；空数组=全部取消，不传=保持。
+        items: 新增/覆盖项列表（name/di/oad/proto/kind/enabled…）。
+        replace: True 时用 items 整体替换现有列表。
+    """
+    return _gui_call(
+        "archive.set_copy_items", enabled=enabled,
+        items=items, replace=replace,
+    )
+
+
+def archive_export(path: str) -> Dict[str, Any]:
+    """导出档案到指定 JSON 文件（不弹文件选择框）。"""
+    return _gui_call("archive.export_archive", path=path)
+
+
+def archive_import(path: str) -> Dict[str, Any]:
+    """从指定 JSON 文件导入档案（覆盖当前表格，不弹确认框）。"""
+    return _gui_call("archive.import_archive", path=path)
+
+
+def archive_action(action: str) -> Dict[str, Any]:
+    """执行档案页按钮动作（不弹模态框）。
+
+    动作：add_nodes / delete_nodes / init_archive / query_node_count /
+    query_node_info / query_version / query_version_detail / copy_test /
+    concurrent_copy / add_task / init_task / start_task / pause_task /
+    stop_copy / clear_records / clear_table
+    """
+    return _gui_call("archive.action", action=action)
+
+
+def archive_wait_idle(timeout_ms: int = 30000, poll_ms: int = 200) -> Dict[str, Any]:
+    """等待档案页抄读/版本查询/节点信息查询全部结束（轮询状态，最多 timeout_ms）。"""
+    try:
+        timeout = max(0, int(timeout_ms))
+        poll = max(50, int(poll_ms))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "timeout_ms / poll_ms 必须为整数"}
+    deadline = time.monotonic() + timeout / 1000.0
+    started = time.monotonic()
+    last: Dict[str, Any] = {}
+    while True:
+        state = _gui_call("archive.get_state", include_rows=False, log_tail=0)
+        if not state.get("ok"):
+            return state
+        last = state
+        if not state.get("busy"):
+            return {
+                "ok": True, "idle": True, "timed_out": False,
+                "waited_ms": int((time.monotonic() - started) * 1000),
+                "state": state,
+            }
+        if time.monotonic() >= deadline:
+            return {
+                "ok": True, "idle": False, "timed_out": True,
+                "waited_ms": int((time.monotonic() - started) * 1000),
+                "state": last,
+            }
+        time.sleep(poll / 1000.0)
+
+
 __all__ = [
     "resolve_protocol",
     "parse_hex_text",
@@ -4231,4 +4539,28 @@ __all__ = [
     "serial_send",
     "serial_read",
     "serial_close",
+    "set_gui_backend",
+    "reset_gui_backend",
+    "get_gui_backend",
+    "gui_get_state",
+    "gui_list_tabs",
+    "gui_select_tab",
+    "gui_list_widgets",
+    "gui_inspect_widget",
+    "gui_click",
+    "gui_set_value",
+    "gui_set_protocol",
+    "gui_screenshot",
+    "archive_get_state",
+    "archive_get_log",
+    "archive_set_config",
+    "archive_add_meter",
+    "archive_delete_meters",
+    "archive_select_rows",
+    "archive_get_copy_items",
+    "archive_set_copy_items",
+    "archive_export",
+    "archive_import",
+    "archive_action",
+    "archive_wait_idle",
 ]

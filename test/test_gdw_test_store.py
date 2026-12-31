@@ -320,13 +320,13 @@ def test_select_all_pages():
     # 「主动上报」页 19 条全是上行命令（06H/56H 上报、00H/50H 确认否认）：
     # 由被测设备主动发出，本页不下发，因此全选不会勾上它们
     # 流程页条数 = 内置 9 + 文档补充 7（+ 自定义，见 test_gdw_flow_custom）
-    check(f"六页全选（EB 75 / 读取 47 / 设置 56 / 上报 0 上行 / 自定义 0 / 流程 {flow_n}）",
-          got, {"read": 47, "write": 56, "report": 0, "eb": 75, "custom": 0,
+    check(f"六页全选（EB 75 / 读取 48 / 设置 56 / 上报 0 上行 / 自定义 0 / 流程 {flow_n}）",
+          got, {"read": 48, "write": 56, "report": 0, "eb": 75, "custom": 0,
                 "flow": flow_n})
     # 流程页是脚本化用例，不进命令队列，因此不计入合计
-    check("合计等于各页可下发之和（流程页不计）", sum(got.values()) - got["flow"], 47 + 56 + 75)
+    check("合计等于各页可下发之和（流程页不计）", sum(got.values()) - got["flow"], 48 + 56 + 75)
     check_true("标签含本页与合计", "（本页）" in w.lbl_checked.text()
-               and "合计 178 / 178" in w.lbl_checked.text(), w.lbl_checked.text())
+               and "合计 179 / 179" in w.lbl_checked.text(), w.lbl_checked.text())
     # 树上真的勾上了（不只是字典）
     leaf = w._find_leaf(w._trees[C.PAGE_READ], "03-1")
     check("读取页树上已勾选", leaf.checkState(0).name, "Checked")
@@ -337,7 +337,7 @@ def test_select_all_pages():
           {"read": 0, "write": 0, "report": 0, "eb": 0, "custom": 0, "flow": 0})
     check("全清后树上取消勾选", w._find_leaf(w._trees[C.PAGE_READ], "03-1").checkState(0).name,
           "Unchecked")
-    check_true("全清后标签归零", "已选 0 / 47（本页）· 合计 0 /" in w.lbl_checked.text(),
+    check_true("全清后标签归零", "已选 0 / 48（本页）· 合计 0 /" in w.lbl_checked.text(),
                w.lbl_checked.text())
     w.close()
 

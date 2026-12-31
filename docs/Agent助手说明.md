@@ -9,7 +9,7 @@
 | `agent_core/__init__.py` | 公开导出（冻结契约） |
 | `agent_core/config.py` | Agent 配置读写（`agent_config.json`）+ 模型 Profile 列表/活跃项（读取 `config.json` 的 `llm_profiles`） |
 | `agent_core/agent_md.py` | `AgentMdStore` / `ensure_agent_md`：系统提示词与经验文件 `agent.md` 自动创建与加载、经验去重、分层压缩到 `experience/` 经验库、摘要触发检索 |
-| `agent_core/tool_registry.py` | `AgentTool`、33 个 MCP 工具 + 记忆/技能/agent.md 经验原生工具、OpenAI schema、调用与摘要 |
+| `agent_core/tool_registry.py` | `AgentTool`、54 个 MCP 工具 + 记忆/技能/agent.md 经验原生工具、OpenAI schema、调用与摘要 |
 | `agent_core/memory.py` | `MemoryStore` 持久记忆（`agent_memory.json`） |
 | `agent_core/skills.py` | `SkillRegistry` 技能扫描（`SKILL.md`） |
 | `agent_core/llm_client.py` | `LLMClient` / `LLMError`，多协议客户端（OpenAI 兼容 / Anthropic Messages / Google Gemini / Ollama 原生 / Azure OpenAI，纯 urllib，支持 tools 与流式） |
@@ -69,7 +69,7 @@ from agent_core import (
 
 - `AgentTool(name, description, parameters, func, writes=False, source="mcp")`。
 - `build_builtin_tools(memory=None, skills=None, include_agent_tools=True, agent_md=None)`：
-  - 33 个 MCP 工具，来自 `mcp_server._TOOLS`（单一来源），名称一致；`writes=True` 含 `save_test_case` / `delete_test_case`、协议自进化写工具（`propose_overlay` / `promote_overlay` / `propose_parser_plugin` / `promote_parser_plugin` / `rollback_evolution_asset`）与串口写工具（`serial_open` / `serial_send` / `serial_close`）；`serial_list_ports` / `serial_status` / `serial_read` 为只读。
+  - 54 个 MCP 工具，来自 `mcp_server._TOOLS`（单一来源），名称一致；`writes=True` 含 `save_test_case` / `delete_test_case`、协议自进化写工具（`propose_overlay` / `promote_overlay` / `propose_parser_plugin` / `promote_parser_plugin` / `rollback_evolution_asset`）与串口写工具（`serial_open` / `serial_send` / `serial_close`）；`serial_list_ports` / `serial_status` / `serial_read` 为只读；GUI/档案写工具（`gui_click`/`gui_set_value`/`gui_set_protocol`/`gui_screenshot`、`archive_set_config`/`archive_add_meter`/`archive_delete_meters`/`archive_select_rows`/`archive_set_copy_items`/`archive_export`/`archive_import`/`archive_action`）亦标记 writes，只读查询/列表类为只读。
   - 串口工具：桌面端由 `main_gui` 构造 `DesktopSerialBackend` 注入 `mcp_service`，复用主窗口共享 `SerialWorker`（Agent 后台线程调用经 queued signal 排回主线程，接收字节由 `raw_data_received` 的 DirectConnection 写入线程安全缓冲）；独立 MCP 进程未注入时懒创建 `StandaloneSerialBackend`（pyserial 按需导入）。`serial_send` 默认 `wait_ms=3000` / `quiet_ms=300`，按协议长度域收全完整帧即提前返回（1919 字节长帧不再被短静默窗口截断），按 `frame_deframe` 分帧并直接返回 `parsed_frames` / `parsed_raw`。
   - 长帧分页：`parse_frame` / `serial_send` / `serial_read` 返回 `parse_ref`、`row_count`、`has_more`、`next_row_offset`；当 `has_more=true` 或 `rows_truncated=true` 时，用 `parse_frame(parse_ref="…", row_offset=next_row_offset, max_rows=60)` 分页读完，不重传长 hex。
   - 版本命令检索：`list_frame_commands` / `lookup_dictionary` 支持中英自然语言关键词与别名/优先级评分；国网 CCO 详细版本 `240:62`（AFN=F0H F62，LME 扩展）排在首位，`generate_frame(7, "240:62")` 默认补齐 2B 保留字段，生成与预置命令一致的 17 字节模板帧 `68 11 00 40 00 00 00 00 00 00 F0 20 07 00 00 57 16`；基本版本 `3:1`、升级后版本 `16:104`；南网 `E800F032` 只用于协议 0，不要发到国网设备。

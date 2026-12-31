@@ -173,8 +173,8 @@ def test_catalog():
     names = [c.name for c in cats]
     check("顶层分类与顺序",
           names == ["电能量", "最大需量", "电压 / 电流", "功率 / 功率因数 / 谐波",
-                    "参变量", "结算日电能", "记录", "冻结次数", "LME 自定义", "光伏扩展",
-                    "光伏无线扩展（V1.6）"],
+                    "参变量", "结算日电能", "记录", "冻结次数", "拓扑识别（扩展）",
+                    "LME 自定义", "光伏扩展", "光伏无线扩展（V1.6）"],
           str(names))
     total = C.item_count()
     merged = C._load_merged()
@@ -183,7 +183,7 @@ def test_catalog():
     overlap = [d for d in WIRELESS_DI_MAP if d in merged]
     check("叶子数 = 合并 DI − 残键 − 无线重叠 + 无线独有",
           total == len(merged) - len(malformed) - len(overlap) + len(WIRELESS_DI_MAP)
-          and total == 1776,
+          and total == 2040,
           f"{total} vs {len(merged)}-{len(malformed)}-{len(overlap)}+{len(WIRELESS_DI_MAP)}")
     check("无线与基础表的重叠只有 04E60001（以无线手册为准）",
           overlap == ["04E60001"], str(overlap))
@@ -437,7 +437,7 @@ def test_gui_pages():
         check("初始只构建「读数据」页（其余懒加载）",
               list(widget._pages) == ["read"], str(list(widget._pages)))
         read_tree = widget._pages["read"]["tree"]
-        check("读数据页 11 个顶层分类", read_tree.topLevelItemCount() == 11,
+        check("读数据页 12 个顶层分类", read_tree.topLevelItemCount() == 12,
               str(read_tree.topLevelItemCount()))
 
         leaf = find_leaf(read_tree, lambda t: "02010100" in t)

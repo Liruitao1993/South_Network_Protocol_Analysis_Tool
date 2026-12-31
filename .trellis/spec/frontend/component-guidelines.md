@@ -807,7 +807,7 @@ engine = self._engine_factory()            # 否则才是发给本虚拟表的�
 - **树与页面是一份映射表**：`AFN_PAGE` 把 21 个 AFN 分到 3 个命令页（读/设置/上报），另有 EB 与自定义页；
   测试断言「并集 == AFN_MAP」「每页 catalog 叶子数 == 该页命令数」「无重复」。层级 = 功能域 → AFN → Fn，
   叶子文案必须带 `AFNH Fn 名称（方向）`。
-- **命令与字段只来自 `GDW_AFNFN_SCHEMA`**（122 条，含福建增补与扩展）；表单按 8 种字段类型生成，
+- **命令与字段只来自 `GDW_AFNFN_SCHEMA`**（123 条，含福建增补与扩展）；表单按 8 种字段类型生成，
   `enum` 传 int、`bytes` 传 hex 串、`list` 传 list[dict]；派生字段（报文长度 / 数量）由 core 回填。
 - **上行模拟必须用 `extra_data`**：schema 的上行命令没有字段，`build_frame(raw_data=...)` 把用户输入的
   数据单元附加在 DT 之后（为此给 `GDWFrameGenerator.generate_frame` 增加可选参数 `extra_data=b""`，

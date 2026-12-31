@@ -5,7 +5,7 @@
   [1] 单一来源：AFN 页面归属恰好覆盖解析器 AFN_MAP、命令数与 schema 对拍、
       分类树叶子数 == 各页命令数（含 EB / 自定义）、名称与 AFN_MAP/FN_MAP 一致
   [2] 组帧：03-1 / 05-1 / 10-2 / 55-1(福建) / F1-1(扩展) 逐字节 golden；
-      全部 122 条命令「默认值组帧 → 自家解析器回读 AFN/Fn 一致且校验通过」
+      全部 123 条命令「默认值组帧 → 自家解析器回读 AFN/Fn 一致且校验通过」
   [3] EB 扩展：DI 线上序、645 帧逐字节（+0x33 加扰 / CS）、写入字段编码、
       转发外层 AFN=02H F1 的报文长度字段自洽、解析器能识别内嵌 EB
   [4] 判定矩阵：00H F1 确认 / F2 否认、错误代码、AFN 不符、Fn 不符、坏 CS、截断
@@ -159,7 +159,7 @@ def test_framing():
                 bad.append((cmd.key, cmd.name))
         except Exception as exc:                     # noqa: BLE001
             bad.append((cmd.key, cmd.name, f"{type(exc).__name__}: {exc}"))
-    check("全部 122 条命令组帧后回读 AFN/Fn 且校验通过", bad, [])
+    check(f"全部 {len(C.GDW_AFNFN_SCHEMA)} 条命令组帧后回读 AFN/Fn 且校验通过", bad, [])
 
     # 值语义：05H F1 的地址字段真的进了帧
     cmd = C.find_command(5, 1)

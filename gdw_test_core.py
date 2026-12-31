@@ -2,7 +2,7 @@
 """国网协议（Q/GDW 10376.2—2024）「协议测试」页纯逻辑层。
 
 职责（**禁止 import Qt**）：
-- 分类树：按功能域 → AFN → Fn 组织 `GDW_AFNFN_SCHEMA` 的 122 条命令（含福建增补 50H~56H、F0/F1 扩展）；
+- 分类树：按功能域 → AFN → Fn 组织 `GDW_AFNFN_SCHEMA` 的命令（含福建增补 50H~56H、F0/F1 扩展；当前 123 条）；
 - EB 扩展：附件1 的 75 条 EB 数据标识，按前缀分组；构造 645 帧（DI 低字节在前、数据域 +0x33 加扰）；
 - 组帧：一律委托 `GDWFrameGenerator`（唯一实现，不手拼国网帧）；
 - 判定：只读 `GDW10376Parser.parse_to_table` 的行 + `verify`，**不新增协议判据**；

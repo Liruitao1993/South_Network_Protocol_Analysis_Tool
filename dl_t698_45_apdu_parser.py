@@ -3,6 +3,7 @@
 from typing import Dict, Any, Tuple, Optional
 from dl_t698_45_axdr import AXDRCoder, get_tag_name
 from dl_t698_45_oi_lookup import OILookup
+from ai_module_neighbor import NEIGHBOR_MAX_NODES, NEIGHBOR_NODE_LEN, parse_neighbor_quality
 
 
 class DLT69845APDUParser:
@@ -168,6 +169,61 @@ class DLT69845APDUParser:
             pass
         return ""
 
+    def _decode_eb030313_neighbor_quality(self, data_dict: Any) -> Optional[Dict[str, Any]]:
+        """解析 OAD=EB030313 STA 邻居节点通信质量信息（AI模组通信协议 V1.1 附录2）
+
+        数据内容为 octet-string（09）：节点数量(1B，≤100) +
+        n×[地址6B BCD 大端 + 载波成功率/SNR/RSSI + 无线成功率/SNR/RSSI（6×1B）]。
+        返回 EB 字段风格 dict（{字段名: {值, 类型, 长度, 原始值, 说明}}）；非 octet-string 返回 None。
+        """
+        if not isinstance(data_dict, dict) or data_dict.get("类型") != "octet-string":
+            return None
+        hex_str = data_dict.get("解析值")
+        if not isinstance(hex_str, str):
+            hex_str = data_dict.get("原始值")
+        if not isinstance(hex_str, str):
+            return None
+        try:
+            raw = bytes.fromhex(hex_str.replace(" ", ""))
+        except (ValueError, TypeError):
+            return None
+        parsed = parse_neighbor_quality(raw, address_big_endian=True)
+        if not parsed:
+            return None
+        result: Dict[str, Any] = {}
+        count = parsed["count"]
+        count_desc = f"≤{NEIGHBOR_MAX_NODES}"
+        if parsed["over_limit"]:
+            count_desc += "；超过规范上限（仍按实际解析）"
+        result["节点数量"] = {
+            "值": count, "类型": "uint8", "长度": 1,
+            "原始值": f"{count:02X}", "说明": count_desc,
+        }
+        for node in parsed["nodes"]:
+            idx = node["index"]
+            result[f"节点{idx}地址"] = {
+                "值": node["address"], "类型": "bcd", "长度": 6,
+                "原始值": node["address"], "说明": "BCD编码，6字节，大端序",
+            }
+            for metric in node["metrics"]:
+                result[f"节点{idx}{metric['name']}"] = {
+                    "值": f"{metric['value']}%", "类型": "uint8", "长度": 1,
+                    "原始值": metric["raw"], "说明": metric["desc"],
+                }
+        if parsed["truncated"]:
+            raw_rem = raw[parsed["next_offset"]:]
+            result[f"节点{len(parsed['nodes']) + 1} (解析截断)"] = {
+                "值": f"数据不足（需要{NEIGHBOR_NODE_LEN}字节，剩余{parsed['remaining']}字节）",
+                "类型": "hex", "长度": len(raw_rem), "原始值": raw_rem.hex().upper(),
+            }
+        if parsed["trailing"]:
+            trail = parsed["trailing"]
+            result["剩余数据"] = {
+                "值": trail.hex().upper(), "类型": "hex", "长度": len(trail),
+                "原始值": trail.hex().upper(),
+            }
+        return result
+
     def _decode_eb_data_content(self, oad: dict, data_dict: Any) -> Optional[Dict[str, Any]]:
         """按 EB 数据标识字段定义解码数据内容（福建扩展协议 698 承载）
 
@@ -187,6 +243,11 @@ class DLT69845APDUParser:
             di = raw.upper()
             if not di.startswith("EB"):
                 return None
+            # EB030313 邻居节点通信质量信息（AI模组通信协议 V1.1 附录2：octet-string 承载）
+            if di == "EB030313":
+                neighbor_biz = self._decode_eb030313_neighbor_quality(data_dict)
+                if neighbor_biz is not None:
+                    return neighbor_biz
             # EBE0 通用数据冻结：按类别走专用解码（任务配置/数据读取/公共参数）
             if di.startswith("EBE0"):
                 ebe0_result = self._decode_ebe0_data(di, data_dict)
@@ -1448,8 +1509,10 @@ class DLT69845APDUParser:
                 result.update(gr)
                 d = gr.get("数据")
                 if d is not None:
-                    # 业务解码
+                    # 业务解码（含 EB 数据标识：AI模组 EB030313 / 福建扩展协议）
                     biz = self._decode_oad_business(result["OAD"], d)
+                    if not biz:
+                        biz = self._decode_eb_data_content(result["OAD"], d)
                     if biz:
                         result["数据业务"] = biz
 
@@ -1470,8 +1533,10 @@ class DLT69845APDUParser:
                     item.update(gr)
                     d = gr.get("数据")
                     if d is not None:
-                        # 业务解码
+                        # 业务解码（含 EB 数据标识：AI模组 EB030313 / 福建扩展协议）
                         biz = self._decode_oad_business(item["OAD"], d)
+                        if not biz:
+                            biz = self._decode_eb_data_content(item["OAD"], d)
                         if biz:
                             item["数据业务"] = biz
                 items.append(item)

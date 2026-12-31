@@ -5,6 +5,17 @@ from dlt645_data_codec import decode_value
 import custom_di_store
 import ctypes
 
+# 内层 645 解析器缓存（协议0「添加任务 / 上报任务数据 / 上报电能表数据」的报文内容）
+_INNER_645_PARSER = None
+
+
+def _inner_645_parser():
+    global _INNER_645_PARSER
+    if _INNER_645_PARSER is None:
+        from dlt645_parser import DLT645Parser
+        _INNER_645_PARSER = DLT645Parser()
+    return _INNER_645_PARSER
+
 
 class ProtocolFrameParser:
     """南网协议帧解析器"""
@@ -1268,6 +1279,69 @@ class ProtocolFrameParser:
 
     # ==================== AFN=02H 管理任务 ====================
 
+    @staticmethod
+    def _inner_645_rows(content: bytes) -> Optional[list]:
+        """报文内容为一条完整 DL/T645-2007 帧时，返回可渲染的逐字段行列表。
+
+        兼容转发标识=1 时的前 1 字节业务代码 00H（透传）与帧首 FE 前导；
+        不是 645 帧（如 698.45 / 负荷曲线 / 截断帧）返回 None，不臆造解析。
+        """
+        if not content:
+            return None
+        candidates = [bytes(content)]
+        if content[0] == 0x00 and len(content) > 1:
+            candidates.append(bytes(content[1:]))
+        frame = None
+        for cand in candidates:
+            pos = 0
+            while pos < len(cand) and cand[pos] == 0xFE:
+                pos += 1
+            body = cand[pos:]
+            if (len(body) >= 12 and body[0] == 0x68 and body[7] == 0x68):
+                total = body[9] + 12
+                if len(body) >= total and body[total - 1] == 0x16:
+                    frame = body[:total]
+                    break
+        if frame is None:
+            return None
+        try:
+            parsed = _inner_645_parser().parse(frame)
+        except Exception:
+            return None
+        raw_fields = parsed.get('fields') or []
+        if not raw_fields:
+            return None
+        di = str(parsed.get('di_code') or '')
+        desc = str(parsed.get('di_desc') or '')
+        ctrl = int(parsed.get('control') or 0)
+        summary = ' '.join(p for p in (di, desc) if p) or f"{len(frame)}字节"
+        rows = [{
+            "条目名称": "内层645报文",
+            "原始值": f"{len(frame)}字节",
+            "解析值": summary,
+            "说明": (f"DL/T645-2007 控制码 {ctrl:02X}H"
+                     f"：{parsed.get('control_desc') or ''}；"
+                     f"校验{'通过' if parsed.get('checksum_valid') else '不符'}"),
+        }]
+        for item in raw_fields:
+            if not item:
+                continue
+            name = str(item[0])
+            raw = str(item[1]) if len(item) > 1 else ""
+            if len(item) >= 4:
+                val, note = str(item[2]), str(item[3])
+            elif len(item) == 3:
+                val, note = "", str(item[2])
+            else:
+                val, note = "", ""
+            rows.append({
+                "条目名称": name.strip(),
+                "原始值": raw,
+                "解析值": val,
+                "说明": note,
+            })
+        return rows
+
     def _parse_add_task_data(self, data: bytes) -> Dict[str, Any]:
         """解析添加任务数据内容（E8 02 02 01）
 
@@ -1351,6 +1425,9 @@ class ProtocolFrameParser:
         else:
             result["报文内容"] = content_data.hex().upper()
 
+        inner_rows = self._inner_645_rows(content_data)
+        if inner_rows:
+            result["内层645解析"] = inner_rows
         return result
 
     def _parse_delete_task_data(self, data: bytes) -> Dict[str, Any]:
@@ -1558,7 +1635,11 @@ class ProtocolFrameParser:
                 pos += 1
             if pos < len(data):
                 end = min(pos + msg_len, len(data))
-                result["报文内容"] = data[pos:end].hex().upper()
+                content = data[pos:end]
+                result["报文内容"] = content.hex().upper()
+                inner_rows = self._inner_645_rows(content)
+                if inner_rows:
+                    result["内层645解析"] = inner_rows
 
         return result
 
@@ -2245,6 +2326,10 @@ class ProtocolFrameParser:
         if len(content) > 0 and content[0] == 0x02:
             curve_result = self._parse_load_curve_data(content)
             result["报文内容解析"] = curve_result
+        # 内层 DL/T645-2007 帧（含拓扑识别扩展 DI 09080018/090805xx/090807xx）
+        inner_rows = self._inner_645_rows(content)
+        if inner_rows:
+            result["内层645解析"] = inner_rows
 
         return result
 
@@ -2661,11 +2746,15 @@ class ProtocolFrameParser:
         result = {
             "报文长度": {"原始值": data[0:2].hex().upper(), "十进制": msg_len}
         }
+        content = data[2:2 + msg_len] if len(data) >= 2 + msg_len else data[2:]
         if len(data) >= 2 + msg_len:
             result["报文内容"] = data[2:2 + msg_len].hex().upper()
         elif len(data) > 2:
             result["报文内容"] = data[2:].hex().upper()
             result["说明"] = "报文内容不完整"
+        inner_rows = self._inner_645_rows(content)
+        if inner_rows:
+            result["内层645解析"] = inner_rows
         return result
 
     # ==================== AFN=06H 请求信息 ====================
@@ -4925,22 +5014,29 @@ class ProtocolFrameParser:
 
         # 深度解析组合多帧内容
         sub_frames = []
+        inner_all = []
         pos = 0
         index = 1
         while pos + 2 <= len(content):
             header = int.from_bytes(content[pos:pos+2], 'little')
             sub_len = header & 0x0FFF
             pos += 2
+            sub_content = content[pos:pos + sub_len]
             sub_frames.append({
                 "序号": index,
                 "报文长度": sub_len,
-                "报文内容": content[pos:pos + sub_len].hex().upper()
+                "报文内容": sub_content.hex().upper()
             })
+            inner_rows = self._inner_645_rows(sub_content)
+            if inner_rows:
+                inner_all.extend(inner_rows)
             pos += sub_len
             index += 1
             if sub_len == 0:
                 break
         result["组合多帧列表"] = sub_frames
+        if inner_all:
+            result["内层645解析"] = inner_all
         return result
 
     def _parse_report_slave_event_ext_data(self, data: bytes) -> Dict[str, Any]:

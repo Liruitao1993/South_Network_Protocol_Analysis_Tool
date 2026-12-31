@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QDialog, QTextEdit, QMessageBox, QSplitter, QMenu, QCheckBox, QGridLayout,
     QFileDialog, QTabWidget, QFormLayout, QDialogButtonBox
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QTimer
 from PySide6.QtGui import QFont
 
 from send_frame_lib import ProtocolFrameGenerator
@@ -508,6 +508,12 @@ class ArchiveWidget(QWidget):
         # 南网版本查询走任务机制（E8 02 02 01 添加任务）：addr -> 任务ID
         self._south_task_ids: Dict[str, int] = {}
         self._south_task_counter: int = 0x1000
+        # 南网抄读（添加任务承载内层 645/698 读帧）：任务ID -> 所属任务信息
+        self._south_copy_tasks: Dict[int, Dict[str, Any]] = {}
+        self._south_copy_current_id: Optional[int] = None
+        self._south_init_pending: bool = False   # 已发「初始化任务」，等待清空后开始下发
+        self._south_need_start: bool = False     # 本批首个添加任务后自动下发「启动任务」
+        self._south_init_timer = None            # 初始化任务后的等待定时器
 
         # 抄表测试
         self._copy_test_queue: List[Tuple[int, str, str, int]] = []
@@ -531,6 +537,9 @@ class ArchiveWidget(QWidget):
         # 必须按响应里的「从节点总数量 / 本次应答数量」推进起始序号才能取全）
         self._node_query: Dict[str, Any] = {}
         self._node_query_timer = None
+
+        # 默认按南网（协议0）展示：隐藏国网专属点抄/并发抄表按钮
+        self.set_protocol_mode(self.protocol_mode)
 
     # ------------------------------------------------------------------
     # UI 构建
@@ -598,6 +607,56 @@ class ArchiveWidget(QWidget):
         self.serial_log.setFont(QFont("Consolas", 9))
         log_layout.addWidget(self.serial_log)
         main_layout.addWidget(log_group)
+        self._assign_agent_object_names()
+
+    def _assign_agent_object_names(self):
+        """给关键控件固定 objectName，便于 Agent/GUI 自动化按名定位。"""
+        names = {
+            "table": "archive_table",
+            "serial_log": "archive_log",
+            "status_label": "archive_status_label",
+            "src_addr": "archive_src_addr",
+            "dst_addr": "archive_dst_addr",
+            "dir_combo": "archive_dir_combo",
+            "prm_combo": "archive_prm_combo",
+            "add_combo": "archive_add_combo",
+            "gdw_src_addr": "archive_gdw_src_addr",
+            "gdw_dst_addr": "archive_gdw_dst_addr",
+            "gdw_seq": "archive_gdw_seq",
+            "gdw_dir": "archive_gdw_dir",
+            "gdw_prm": "archive_gdw_prm",
+            "gdw_comm_module": "archive_gdw_comm_module",
+            "gdw_relay_level": "archive_gdw_relay_level",
+            "copy_count_input": "archive_copy_count",
+            "copy_timeout_input": "archive_copy_timeout",
+            "copy_summary_label": "archive_copy_summary",
+            "protocol_hint_label": "archive_protocol_hint",
+            "add_node_btn": "archive_add_node_btn",
+            "del_node_btn": "archive_del_node_btn",
+            "init_archive_btn": "archive_init_archive_btn",
+            "export_archive_btn": "archive_export_archive_btn",
+            "import_archive_btn": "archive_import_archive_btn",
+            "query_count_btn": "archive_query_count_btn",
+            "query_info_btn": "archive_query_info_btn",
+            "query_version_btn": "archive_query_version_btn",
+            "query_version_detail_btn": "archive_query_version_detail_btn",
+            "copy_items_btn": "archive_copy_items_btn",
+            "copy_test_btn": "archive_copy_test_btn",
+            "concurrent_copy_btn": "archive_concurrent_copy_btn",
+            "stop_copy_btn": "archive_stop_copy_btn",
+            "clear_records_btn": "archive_clear_records_btn",
+            "add_task_btn": "archive_add_task_btn",
+            "init_task_btn": "archive_init_task_btn",
+            "start_task_btn": "archive_start_task_btn",
+            "pause_task_btn": "archive_pause_task_btn",
+        }
+        for attr, obj_name in names.items():
+            widget = getattr(self, attr, None)
+            if widget is not None and not widget.objectName():
+                try:
+                    widget.setObjectName(obj_name)
+                except Exception:
+                    pass
 
     def _setup_config_bar(self, parent_layout):
         # ---- 南网帧配置 ----
@@ -728,10 +787,17 @@ class ArchiveWidget(QWidget):
         self.copy_summary_label.setToolTip("本次抄读：成功次数 / 计划总次数")
         copy_config_layout.addWidget(self.copy_summary_label)
         copy_config_layout.addStretch()
-        gdw_layout.addLayout(copy_config_layout)
 
         self.gdw_config_group.setVisible(False)
         parent_layout.addWidget(self.gdw_config_group)
+
+        # 抄读配置（南网「添加任务」与国网「点抄/并发」共用：轮次 / 超时 / 成功率）
+        self.copy_config_group = QGroupBox("抄读配置")
+        copy_config_layout_q = QHBoxLayout(self.copy_config_group)
+        copy_config_layout_q.setContentsMargins(6, 4, 6, 4)
+        copy_config_layout_q.setSpacing(6)
+        copy_config_layout_q.addLayout(copy_config_layout)
+        parent_layout.addWidget(self.copy_config_group)
 
     def _setup_buttons(self, parent_layout):
         btn_layout = QHBoxLayout()
@@ -830,11 +896,18 @@ class ArchiveWidget(QWidget):
         query_layout.addWidget(self.clear_records_btn)
         btn_layout.addWidget(query_group)
 
-        # 任务操作
+        # 任务操作（南网：添加任务 → 初始化任务 → 启动任务）
         task_group = QGroupBox("任务操作")
         task_layout = QHBoxLayout(task_group)
         task_layout.setSpacing(6)
         task_layout.setContentsMargins(6, 4, 6, 4)
+
+        self.add_task_btn = QPushButton("添加任务")
+        set_btn_icon(self.add_task_btn, "down")
+        self.add_task_btn.setToolTip(
+            "按勾选电表（未勾选则全部电表）与「抄读数据项…」配置，逐表下发添加任务（E8 02 02 01）承载内层 645/698 读帧")
+        self.add_task_btn.clicked.connect(self._on_add_task)
+        task_layout.addWidget(self.add_task_btn)
 
         self.init_task_btn = QPushButton("初始化任务")
         set_btn_icon(self.init_task_btn, "apply")
@@ -856,6 +929,13 @@ class ArchiveWidget(QWidget):
 
         btn_layout.addStretch()
         parent_layout.addLayout(btn_layout)
+
+        # 当前协议抄读方式提示（随协议切换）：单独一行并允许换行，
+        # 不能和按钮挤在同一行，否则会撑宽最小宽度把按钮文字压截断
+        self.protocol_hint_label = QLabel("")
+        self.protocol_hint_label.setStyleSheet("color:#666; font-size:12px;")
+        self.protocol_hint_label.setWordWrap(True)
+        parent_layout.addWidget(self.protocol_hint_label)
 
     # ------------------------------------------------------------------
     # Serial worker
@@ -880,6 +960,7 @@ class ArchiveWidget(QWidget):
             self.query_count_btn, self.query_info_btn,
             self.query_version_btn, self.query_version_detail_btn,
             self.copy_test_btn, self.concurrent_copy_btn,
+            self.add_task_btn,
             self.init_task_btn, self.start_task_btn, self.pause_task_btn
         ]:
             btn.setEnabled(connected)
@@ -892,11 +973,27 @@ class ArchiveWidget(QWidget):
             return
         if mode != self.protocol_mode:
             self._stop_node_info_query()          # 两套响应对不上，别把旧翻页续下去
+            # 运行中的抄读/查询按现有逻辑安全停止，避免旧协议任务在新模式下继续发帧
+            if self._is_copy_testing or self._is_querying_version:
+                self._on_stop_copy_test()
         self.protocol_mode = mode
-        self.south_config_group.setVisible(mode == "south")
-        self.gdw_config_group.setVisible(mode == "gdw")
-        self.task_group.setVisible(mode == "south")
-        self.init_archive_btn.setText("档案初始化" if mode == "south" else "参数初始化")
+        is_south = mode == "south"
+        self.south_config_group.setVisible(is_south)
+        self.gdw_config_group.setVisible(not is_south)
+        self.task_group.setVisible(is_south)
+        # 国网专属抄表方式：南网模式下隐藏（南网走 添加任务 → 初始化任务 → 启动任务）
+        self.copy_test_btn.setVisible(not is_south)
+        self.concurrent_copy_btn.setVisible(not is_south)
+        self.stop_copy_btn.setToolTip(
+            "中断正在进行的添加任务抄读/版本查询（已发出的帧不回收）" if is_south else
+            "中断正在进行的点抄/并发抄表（已发出的帧不回收）")
+        if hasattr(self, "protocol_hint_label"):
+            self.protocol_hint_label.setText(
+                "南网抄读方式：自动执行 初始化任务（清空旧任务）→ 添加任务 → 启动任务"
+                "（抄读内容在「抄读数据项…」配置）"
+                if is_south else
+                "国网抄读方式：点抄测试 / 并发抄表（抄读内容在「抄读数据项…」配置）")
+        self.init_archive_btn.setText("档案初始化" if is_south else "参数初始化")
         # 切换协议时不清空档案数据，档案可在南网/国网间共享
 
     def reset(self):
@@ -1693,6 +1790,16 @@ class ArchiveWidget(QWidget):
         """抄表测试超时处理"""
         if not self._is_copy_testing:
             return
+        if self._copy_test_mode == "south_task":
+            task_id = self._south_copy_current_id
+            if task_id is None or task_id not in self._south_copy_tasks:
+                return
+            info = self._south_copy_tasks.pop(task_id, {})
+            self._south_copy_current_id = None
+            self._log(f"[添加任务] 任务 {task_id} 超时（{info.get('name', '')}）[{info.get('addr', '')}]")
+            self._delete_south_task(task_id, "超时未上报")
+            self._south_copy_finish_frame(False, b"", int(info.get("proto_type") or 2))
+            return
         if self._copy_test_mode == "sequential":
             if not self._copy_test_queue:
                 return
@@ -1729,6 +1836,12 @@ class ArchiveWidget(QWidget):
         self._is_copy_testing = False
         if self._copy_test_timer:
             self._copy_test_timer.stop()
+        self._south_copy_tasks = {}
+        self._south_copy_current_id = None
+        self._south_init_pending = False
+        self._south_need_start = False
+        if self._south_init_timer:
+            self._south_init_timer.stop()
         self._sync_stop_button()
         self._refresh_copy_summary()
         if reason:
@@ -1833,15 +1946,19 @@ class ArchiveWidget(QWidget):
             if self._copy_test_timer:
                 self._copy_test_timer.stop()
             pending = list(self._copy_test_queue)
+            if self._copy_test_mode == "south_task" and self._south_copy_current_id is not None:
+                self._delete_south_task(self._south_copy_current_id, "用户停止")
             self._is_copy_testing = False
             self._copy_test_queue = []
+            self._south_copy_tasks = {}
+            self._south_copy_current_id = None
+            self._south_init_pending = False
+            self._south_need_start = False
+            if self._south_init_timer:
+                self._south_init_timer.stop()
             # 把未完成的电表补上「已抄到的部分统计」，别让结果列停在「抄读中...」
-            done_addrs = set()
             for task in pending:
                 addr, row = task["addr"], task["row"]
-                if addr in done_addrs:
-                    continue
-                done_addrs.add(addr)
                 stats = self._copy_test_stats.get(addr)
                 if stats and stats.get("sent", 0) > 0:
                     self._update_copy_test_result(row, addr)
@@ -1893,6 +2010,10 @@ class ArchiveWidget(QWidget):
                 self._copy_test_timer.stop()
             self._is_copy_testing = False
             self._copy_test_queue = []
+            self._south_copy_tasks = {}
+            self._south_copy_current_id = None
+            self._south_init_pending = False
+            self._south_need_start = False
             if self._version_query_timer:
                 self._version_query_timer.stop()
             self._is_querying_version = False
@@ -2211,21 +2332,18 @@ class ArchiveWidget(QWidget):
             return C.build_module_version_frame(addr)
         return south_lme_query.build_single_sta_query(addr)
 
-    def _send_south_version_task(self, addr: str) -> None:
-        """把内层 645 帧放进「添加任务」，地址域指向该从节点。"""
-        try:
-            inner = self._south_version_inner_frame(addr)
-        except Exception as exc:                # noqa: BLE001 - 组帧失败按本节点失败收尾
-            self._log(f"[版本查询] 组帧失败 [{addr}]: {exc}")
-            self._on_version_timeout()
-            return
+    def _send_south_add_task(self, addr: str, inner: bytes, timeout_s: int,
+                             cmd_name: str) -> Optional[int]:
+        """把内层 645/698 帧放进「添加任务」(E8 02 02 01)，地址域指向该从节点。
+
+        任务信息格式（与南网版本查询共用）：
+        `任务ID(2B 小端) + 任务模式字(1B, 0x80=D7 需数据返回) + 超时时间(2B 小端, 秒)
+         + 报文长度(1B) + 报文内容(内层整帧)`。返回分配的任务 ID；超长返回 None。
+        """
         if len(inner) > 0xFF:
-            self._log(f"[版本查询] 内层报文 {len(inner)} 字节超出任务报文长度上限(255)，跳过 [{addr}]")
-            self._on_version_timeout()
-            return
+            self._log(f"[添加任务] 内层报文 {len(inner)} 字节超出任务报文长度上限(255)，跳过 [{addr}]")
+            return None
         task_id = self._next_south_task_id()
-        self._south_task_ids[addr] = task_id
-        timeout_s = max(1, int(round(self._version_query_timeout_ms / 1000.0)))
         task_info = (
             bytes([task_id & 0xFF, (task_id >> 8) & 0xFF])   # 任务ID（低字节在前）
             + bytes([0x80])                                  # 任务模式字：D7=1 需数据返回，优先级 0
@@ -2236,26 +2354,275 @@ class ArchiveWidget(QWidget):
         src = bytes.fromhex(self.src_addr.text().strip().zfill(12))
         dst = bytes.fromhex(addr.zfill(12))
         frame = self.generator.create_afn02_di02(1, task_info=task_info, src_addr=src, dst_addr=dst)
-        mode_text = "详细版本" if self._version_query_mode == "detail" else "版本"
         self._send_hex(frame.hex().upper(),
-                       f"添加任务·查询从节点{mode_text}（任务 {task_id}，内层 {len(inner)}B）[{addr}]")
+                       f"{cmd_name}（任务 {task_id}，内层 {len(inner)}B）[{addr}]")
+        return task_id
+
+    def _send_south_version_task(self, addr: str) -> None:
+        """把内层 645 帧放进「添加任务」，地址域指向该从节点。"""
+        try:
+            inner = self._south_version_inner_frame(addr)
+        except Exception as exc:                # noqa: BLE001 - 组帧失败按本节点失败收尾
+            self._log(f"[版本查询] 组帧失败 [{addr}]: {exc}")
+            self._on_version_timeout()
+            return
+        mode_text = "详细版本" if self._version_query_mode == "detail" else "版本"
+        timeout_s = max(1, int(round(self._version_query_timeout_ms / 1000.0)))
+        task_id = self._send_south_add_task(
+            addr, inner, timeout_s, f"添加任务·查询从节点{mode_text}")
+        if task_id is None:
+            self._log(f"[版本查询] 跳过 [{addr}]")
+            self._on_version_timeout()
+            return
+        self._south_task_ids[addr] = task_id
+
+    # ------------------------------------------------------------------
+    # 南网抄读：添加任务（E8 02 02 01）承载内层 645/698 读帧
+    # ------------------------------------------------------------------
+    def _on_add_task(self):
+        """南网「添加任务」：按勾选电表（未勾选则全部电表）逐表下发抄读数据项。"""
+        if self.protocol_mode != "south":
+            return
+        if self._is_copy_testing or self._is_querying_version:
+            self._log("[添加任务] 已有抄读/查询任务在运行，请先停止")
+            return
+        rows = self._get_checked_rows()
+        if not rows:
+            rows = list(range(self.table.rowCount()))
+        if not rows:
+            QMessageBox.warning(self, "警告", "档案表中没有可抄读的电表！")
+            return
+        self._start_south_copy_tasks(rows)
+
+    def _start_south_copy_tasks(self, rows: List[int]):
+        """启动南网添加任务抄读队列（轮次 × 电表 × 勾选数据项）。"""
+        try:
+            self._copy_test_count = max(1, int(self.copy_count_input.text() or "3"))
+        except ValueError:
+            self._copy_test_count = 3
+        try:
+            self._copy_test_timeout_ms = max(500, int(self.copy_timeout_input.text() or "3000"))
+        except ValueError:
+            self._copy_test_timeout_ms = 3000
+        self._copy_test_queue = []
+        self._copy_test_stats = {}
+        self._copy_test_concurrent_responses = {}
+        self._copy_test_content = {}
+        self._copy_test_content_full = {}
+        self._copy_test_started_at = time.monotonic()
+        self._copy_test_current_send_ts = time.monotonic()
+        self._south_copy_tasks = {}
+        self._south_copy_current_id = None
+
+        meters = []
+        for row in rows:
+            addr = self.table.item(row, 2).text().strip().zfill(12)
+            proto = self.table.item(row, 3).text().strip()
+            self._copy_test_stats[addr] = {
+                "sent": 0, "success": 0, "total": self._copy_test_count,
+                "elapsed_last": 0, "elapsed_sum": 0, "elapsed_n": 0,
+            }
+            frames = self._frames_for(addr, proto)
+            meters.append({"row": row, "addr": addr, "proto": proto, "frames": frames})
+            self.table.setItem(row, 8, QTableWidgetItem("抄读中..."))
+            self.table.setItem(row, 10, QTableWidgetItem(""))
+            self.table.setItem(row, 11, QTableWidgetItem(""))
+
+        for round_no in range(1, self._copy_test_count + 1):
+            for m in meters:
+                self._copy_test_queue.append({
+                    "row": m["row"], "addr": m["addr"], "proto": m["proto"],
+                    "round": round_no,
+                    "frames": list(m["frames"]),
+                    "idx": 0, "ok": True, "started": 0.0,
+                })
+
+        self._copy_test_mode = "south_task"
+        self._is_copy_testing = True
+        self._sync_stop_button()
+        self._refresh_copy_summary()
+        items_desc = "、".join(it["name"] for it in C.enabled_items(self._copy_items))
+        self._log(f"[添加任务] 开始抄读 {self._copy_test_count} 轮 × "
+                  f"{len(meters)} 个电表；数据项：{items_desc}")
+        # 每批抄读前先「初始化任务」清空模块里残留的历史任务/未确认上报：
+        # 残留任务会占模块任务队列，导致新任务迟迟不执行、连续抄读全部超时。
+        self._south_init_pending = True
+        self._south_need_start = True
+        init_frame = self._south_ctrl_frame((0xE8, 0x02, 0x01, 0x03))
+        self._send_hex(init_frame.hex().upper(), "添加任务前初始化任务（清空模块旧任务）")
+        if self._south_init_timer is None:
+            self._south_init_timer = QTimer(self)
+            self._south_init_timer.setSingleShot(True)
+            self._south_init_timer.timeout.connect(self._begin_south_copy_after_init)
+        self._south_init_timer.start(400)
+
+    def _south_ctrl_frame(self, di_key: Tuple[int, int, int, int], data: bytes = b"") -> bytes:
+        """南网内部任务控制帧（初始化/启动/删除任务）：固定下行、启动站、不带地址域。"""
+        di3, di2, di1, di0 = di_key
+        return self.generator._build_frame(
+            di3, di2, di1, di0, data=data, dir_flag=0, prm=1, add_flag=0)
+
+    def _delete_south_task(self, task_id: int, reason: str = "") -> None:
+        """下发「删除任务」（E8 02 02 02），避免超时/停止的任务留在模块里占队列。"""
+        try:
+            data = bytes([task_id & 0xFF, (task_id >> 8) & 0xFF])
+            frame = self._south_ctrl_frame((0xE8, 0x02, 0x02, 0x02), data)
+            suffix = f"（{reason}）" if reason else ""
+            self._send_hex(frame.hex().upper(), f"删除任务 {task_id}{suffix}")
+        except Exception as exc:                # noqa: BLE001 - 清理失败不影响队列收尾
+            self._log(f"[警告] 删除任务 {task_id} 组帧失败：{exc}")
+
+    def _begin_south_copy_after_init(self) -> None:
+        """等模块清空旧任务后再下发首个添加任务（并自动启动任务）。"""
+        if not self._south_init_pending:
+            return
+        self._south_init_pending = False
+        if not (self._is_copy_testing and self._copy_test_mode == "south_task"):
+            return
+        self._send_next_south_copy_task()
+
+    def _send_next_south_copy_task(self):
+        """发送队首任务当前数据项的添加任务帧（任务帧内依次承载各数据项内层帧）。"""
+        if not self._is_copy_testing or self._copy_test_mode != "south_task":
+            return
+        if not self._copy_test_queue:
+            self._finish_copy_test("南网添加任务抄读完成")
+            return
+        task = self._copy_test_queue[0]
+        row, addr = task["row"], task["addr"]
+        if not task["frames"]:
+            # 该表没有可用数据项：跳过这个任务，别卡住队列
+            self._copy_test_queue.pop(0)
+            self.table.setItem(row, 8, QTableWidgetItem("无可用数据项"))
+            self._send_next_south_copy_task()
+            return
+        if task["idx"] >= len(task["frames"]):
+            task["idx"] = len(task["frames"]) - 1
+        if not task["started"]:
+            task["started"] = time.monotonic()
+            self._copy_test_stats[addr]["sent"] += 1      # 本轮开始即计入「已抄轮次」
+        name, inner_frame, proto_type = task["frames"][task["idx"]]
+        timeout_s = max(1, int(round(self._copy_test_timeout_ms / 1000.0)))
+        task_id = self._send_south_add_task(
+            addr, inner_frame, timeout_s,
+            f"添加任务·抄读 第{task['round']}/{self._copy_test_count}轮 · {name}")
+        if task_id is None:
+            # 内层超长等原因发不出去：按失败计并推进
+            self._south_copy_finish_frame(False, b"", proto_type)
+            return
+        self._south_copy_tasks[task_id] = {
+            "addr": addr, "row": row, "proto_type": proto_type, "name": name,
+        }
+        self._south_copy_current_id = task_id
+        self._copy_test_current_send_ts = time.monotonic()
+        from PySide6.QtCore import QTimer
+        if self._copy_test_timer is None:
+            self._copy_test_timer = QTimer(self)
+            self._copy_test_timer.setSingleShot(True)
+            self._copy_test_timer.timeout.connect(self._on_copy_test_timeout)
+        # 模块侧任务超时（秒）到点后会自身上报任务状态/任务数据；本地安全超时
+        # 必须晚于模块超时，否则上报卡在超时边界到达时会被本地先丢弃，
+        # 表现为「有上报帧但全被判失败/忽略」。
+        self._copy_test_timer.start(timeout_s * 1000 + 1500)
+        if self._south_need_start:
+            # 模块上电/初始化后默认处于任务暂停状态：本批首个任务下完立刻启动，
+            # 否则任务只被确认不执行，全部轮次只会超时。
+            self._south_need_start = False
+            start_frame = self._south_ctrl_frame((0xE8, 0x02, 0x02, 0x08))
+            self._send_hex(start_frame.hex().upper(), "启动任务（添加任务后自动启动）")
+
+    def _south_copy_finish_frame(self, success: bool, inner: bytes, proto_type: int):
+        """单个内层读帧有结果（上报/超时/否认/组帧失败）后结算并推进队列。"""
+        if not self._is_copy_testing or self._copy_test_mode != "south_task":
+            return
+        if self._copy_test_timer:
+            self._copy_test_timer.stop()
+        if not self._copy_test_queue:
+            return
+        task = self._copy_test_queue[0]
+        row, addr = task["row"], task["addr"]
+        if inner:
+            short, full = self._copy_content_from_inner(inner, proto_type)
+            if short:
+                self._copy_test_content[addr] = short
+                self._copy_test_content_full[addr] = full
+        task["ok"] = bool(task["ok"]) and bool(success)
+        if task["idx"] + 1 < len(task["frames"]):
+            # 本轮还有下一项：继续这一轮，不结算
+            task["idx"] += 1
+            self._update_copy_test_progress(row, addr)
+            self._send_next_south_copy_task()
+            return
+        # 本轮所有数据项完成：结算一次
+        if task["ok"]:
+            self._copy_test_stats[addr]["success"] += 1
+        if task["started"]:
+            self._record_copy_elapsed(addr, time.monotonic() - task["started"])
+        self._copy_test_queue.pop(0)
+        self._update_copy_test_progress(row, addr)
+        self._send_next_south_copy_task()
+
+    def _send_south_confirm(self, task_id: int, note: str = "上报任务数据") -> None:
+        """回确认帧：模块上报任务数据/状态后必须确认，否则会持续重发同一任务。"""
+        try:
+            ack = self.generator.create_afn00_di00(1, wait_time=0)
+            self._send_hex(ack.hex().upper(), f"确认{note}（任务 {task_id}）")
+        except Exception as exc:                # noqa: BLE001 - 确认失败不影响解析
+            self._log(f"[警告] 确认帧组帧失败：{exc}")
+
+    def _handle_south_copy_report(self, content: Dict[str, Any], task_id: int) -> None:
+        """上报任务数据命中南网抄读任务：回确认 → 判成功 → 解析内容 → 推进。"""
+        if self._copy_test_timer:
+            self._copy_test_timer.stop()
+        # 回确认，模块收到确认后才会删除已完成任务
+        self._send_south_confirm(task_id, "上报任务数据")
+        info = self._south_copy_tasks.pop(task_id, {})
+        if self._south_copy_current_id == task_id:
+            self._south_copy_current_id = None
+        raw = str(content.get("报文内容") or "")
+        try:
+            inner = bytes.fromhex(raw)
+        except ValueError:
+            inner = b""
+        proto_type = int(info.get("proto_type") or 2)
+        ok = self._south_inner_reply_ok(inner, proto_type) if inner else False
+        self._log(f"[添加任务] 任务 {task_id} {info.get('name', '')} "
+                  f"{'成功' if ok else '失败/异常应答'} [{info.get('addr', '')}]")
+        self._south_copy_finish_frame(ok, inner, proto_type)
+
+    @staticmethod
+    def _south_inner_reply_ok(inner: bytes, proto_type: int) -> bool:
+        """内层 645/698 应答是否成功（645: D7=1 且 D6=0；698: APDU 应答类型最高位=1）。"""
+        if not inner:
+            return False
+        if proto_type == 3:
+            frame = ArchiveWidget._skip_prefix(inner, (0xFE,))
+            if frame and frame[0] == 0x68 and len(frame) > 14:
+                return (frame[14] & 0x80) != 0
+            return False
+        ctrl = ArchiveWidget._dlt645_ctrl_of(inner)
+        if ctrl is None:
+            return False
+        return (ctrl & 0x80) != 0 and (ctrl & 0x40) == 0
 
     def _handle_south_task_data(self, result: Dict[str, Any]) -> None:
         """上报任务数据（E8 05 05 01）：取内层 645 应答 → 回确认 → 解析并落列。"""
         content = self._south_content(result)
         task_id = self._south_int(content.get("任务 ID"))
+        if task_id in self._south_copy_tasks:
+            self._handle_south_copy_report(content, task_id)
+            return
         addr = next((a for a, t in self._south_task_ids.items() if t == task_id), "")
         if not addr:
-            self._log(f"[应答] 上报任务数据（任务 {task_id}）不属于本次版本查询，忽略")
+            # 迟到/历史遗留任务也必须确认，否则模块会一直重发同一份上报数据
+            self._send_south_confirm(task_id, "上报任务数据")
+            self._log(f"[应答] 上报任务数据（任务 {task_id}）不属于本次抄读/版本查询"
+                      f"（可能已超时），已回确认")
             return
         if self._version_query_timer:
             self._version_query_timer.stop()
         # 回确认，模块收到确认后才会删除已完成任务
-        try:
-            ack = self.generator.create_afn00_di00(1, wait_time=0)
-            self._send_hex(ack.hex().upper(), f"确认上报任务数据（任务 {task_id}）")
-        except Exception as exc:                # noqa: BLE001 - 确认失败不影响解析
-            self._log(f"[警告] 确认帧组帧失败：{exc}")
+        self._send_south_confirm(task_id, "上报任务数据")
         self._south_task_ids.pop(addr, None)
         raw = str(content.get("报文内容") or "")
         try:
@@ -2306,7 +2673,21 @@ class ArchiveWidget(QWidget):
         content = self._south_content(result)
         task_id = self._south_int(content.get("任务 ID"))
         status = self._south_int(content.get("任务状态"))
+        self._send_south_confirm(task_id, "上报任务状态")
+        if task_id in self._south_copy_tasks:
+            if status == 0:
+                self._log(f"[应答] 任务 {task_id} 状态：成功（等待任务数据）")
+                return
+            self._log(f"[应答] 任务 {task_id} 状态失败（0x{status:02X}），按失败处理")
+            if self._copy_test_timer:
+                self._copy_test_timer.stop()
+            info = self._south_copy_tasks.pop(task_id, {})
+            if self._south_copy_current_id == task_id:
+                self._south_copy_current_id = None
+            self._south_copy_finish_frame(False, b"", int(info.get("proto_type") or 2))
+            return
         if task_id not in self._south_task_ids.values():
+            self._log(f"[应答] 上报任务状态（任务 {task_id}）不属于本次抄读/版本查询，已回确认")
             return
         if status == 0:
             self._log(f"[应答] 任务 {task_id} 状态：成功（等待任务数据）")
@@ -2342,6 +2723,13 @@ class ArchiveWidget(QWidget):
         }
         hint = hints.get(code, "未定义")
         self._log(f"[应答] 添加任务被否认：错误状态字={code}({hint})")
+        if (self._is_copy_testing and self._copy_test_mode == "south_task"
+                and self._south_copy_current_id is not None):
+            task_id = self._south_copy_current_id
+            info = self._south_copy_tasks.pop(task_id, {})
+            self._south_copy_current_id = None
+            self._log(f"[添加任务] 任务 {task_id} 被否认，按失败处理")
+            self._south_copy_finish_frame(False, b"", int(info.get("proto_type") or 2))
         if self._is_querying_version:
             self._on_version_timeout()
 
@@ -2370,14 +2758,25 @@ class ArchiveWidget(QWidget):
         self._send_next_version_query()
 
     def _on_init_task(self):
+        if self.protocol_mode != "south":
+            return
+        # 初始化任务会清空模块内全部任务：本地还在跑的抄读/版本查询随之无任务可等，
+        # 先停止，避免队列继续空等到超时。
+        if self._is_copy_testing or self._is_querying_version:
+            self._log("[任务操作] 初始化任务会清空模块任务，先停止当前抄读/查询")
+            self._on_stop_copy_test()
         frame = self._build_south_frame((0xE8, 0x02, 0x01, 0x03), {})
         self._send_hex(frame.hex().upper(), "初始化任务")
 
     def _on_start_task(self):
+        if self.protocol_mode != "south":
+            return
         frame = self._build_south_frame((0xE8, 0x02, 0x02, 0x08), {})
         self._send_hex(frame.hex().upper(), "启动任务")
 
     def _on_pause_task(self):
+        if self.protocol_mode != "south":
+            return
         frame = self._build_south_frame((0xE8, 0x02, 0x02, 0x09), {})
         self._send_hex(frame.hex().upper(), "暂停任务")
 
@@ -2559,7 +2958,7 @@ class ArchiveWidget(QWidget):
             if di_key == (0xE8, 0x01, 0x00, 0x02):
                 self._handle_south_denial(result)
                 return
-            if di_key == (0xE8, 0x01, 0x00, 0x01) and self._is_querying_version:
+            if di_key == (0xE8, 0x01, 0x00, 0x01) and (self._is_querying_version or self._is_copy_testing):
                 self._log("[应答] 添加任务已被模块确认，等待上报任务数据")
                 return
 

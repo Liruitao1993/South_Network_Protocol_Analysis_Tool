@@ -1,0 +1,385 @@
+{
+  "afn": "07",
+  "title": "AFN07 传输文件",
+  "suite": "csg-local-interface-baseline",
+  "cases": [
+    {
+      "id": "CSG-LI-0701",
+      "name": "启动文件传输",
+      "legacy": "wenjianchuanshuTest",
+      "order": 33,
+      "group": "AFN07 传输文件",
+      "ref": "协议表6-2 E8 02 07 01（启动文件传输）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "文件传输",
+        "写操作"
+      ],
+      "summary": "启动文件传输：文件类型1、文件ID1、目的地址999999999999、总段数1、文件大小64、文件校验和0x9999、超时3秒；模块应返回确认。",
+      "note": "文件样例改为单段 64 字节，和 CSG-LI-0702 的段 0 数据/段校验 0x9999、文件总校验 0x9999 配套（旧样例总段数 20/大小 3000/校验和 0x41D2 与后续段 1、64 字节零数据并不自洽，且设备实际否认了该段内容）。",
+      "params": [
+        "file_dest",
+        "file_total_segments",
+        "file_size",
+        "file_checksum",
+        "file_timeout_s"
+      ],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020701",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "文件类型": 1,
+              "文件ID": 1,
+              "目的地址": "{file_dest}",
+              "总段数": "{file_total_segments}",
+              "文件大小": "{file_size}",
+              "文件校验和": "{file_checksum}",
+              "超时时间": "{file_timeout_s}"
+            }
+          },
+          "save": "req",
+          "label": "发送：启动文件传输"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0702",
+      "name": "传输文件内容",
+      "legacy": "wenjianchuanshu2Test",
+      "order": 34,
+      "group": "AFN07 传输文件",
+      "ref": "协议表6-2 E8 02 07 02（传输文件内容）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "文件传输",
+        "写操作"
+      ],
+      "depends_on": [
+        "CSG-LI-0701"
+      ],
+      "summary": "传输段序号 0、段长度 64 的数据段（60 字节 00 + CA 5E 58 36，段校验 0x9999）；模块应返回确认帧（AFN=00、DI=E8 01 00 01）。",
+      "note": "旧用例有两个问题：① 协议要求文件段号范围 0..n-1，新启动的传输应从段 0 开始，旧样例却发段 1；② 旧段校验 D241 与 64 字节全零数据按 CRC16-CCITT 的常见初值/最终异或约定均不匹配，设备因此以错误状态字 01（无效数据标识内容）否认。迁移后改为合规的单段样例：段 0、长度 64、数据 60×00 + CA5E5836，段校验 0x9999（多项式 0x1021，在 CCITT-FALSE 初值 0xFFFF 无最终异或与 X-25 初值/最终异或 0xFFFF 两种约定下均为 0x9999，且高低字节相同不受大小端影响）；文件总段数 1、文件大小 64、总校验同为 0x9999。旧代码把否认当通过的判定仍改为严格确认。",
+      "steps": [
+        {
+          "op": "send",
+          "save": "req",
+          "label": "发送：传输文件内容（段0/64字节）",
+          "frame": {
+            "di": "E8020702",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "payload_hex": "00004000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000CA5E58369999"
+          }
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm",
+              "label": "文件内容传输确认（非否认）"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0703",
+      "name": "查询文件信息",
+      "legacy": "wenjianchuanshu3Test",
+      "order": 35,
+      "group": "AFN07 传输文件",
+      "ref": "协议表6-2 E8 00 07 03（查询文件信息）",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "文件传输",
+        "查询",
+        "只读"
+      ],
+      "summary": "查询模块当前文件信息；应答 AFN=07、DI=E8 00 07 03，含文件ID、文件大小等字段。",
+      "note": "",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0701"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8000703",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：查询文件信息"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 7
+            },
+            {
+              "check": "di_is",
+              "value": "E8000703"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "文件ID"
+            },
+            {
+              "check": "field_exists",
+              "path": "文件大小"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0704",
+      "name": "查询文件处理进度",
+      "legacy": "wenjianchuanshu4Test",
+      "order": 36,
+      "group": "AFN07 传输文件",
+      "ref": "协议表6-2 E8 00 07 04（查询文件处理进度）",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "文件传输",
+        "查询",
+        "只读"
+      ],
+      "summary": "查询文件处理进度；应答 AFN=07、DI=E8 00 07 04，含文件处理进度、处理未完成的文件ID等字段。",
+      "note": "",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0701"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8000704",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：查询文件处理进度"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 7
+            },
+            {
+              "check": "di_is",
+              "value": "E8000704"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "文件处理进度"
+            },
+            {
+              "check": "field_exists",
+              "path": "处理未完成的文件ID"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0705",
+      "name": "查询文件传输失败节点",
+      "legacy": "wenjianchuanshu5Test",
+      "order": 37,
+      "group": "AFN07 传输文件",
+      "ref": "协议表6-2 E8 03 07 05 / 返回 E8 04 07 05",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "文件传输",
+        "查询",
+        "只读"
+      ],
+      "summary": "查询起始序号 0、数量 100 的文件传输失败节点；应答 AFN=07、DI=E8 04 07 05，含总失败节点数、返回节点数、失败节点列表。",
+      "note": "",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0701"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8030705",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "起始序号": 0,
+              "查询数量": 100
+            }
+          },
+          "save": "req",
+          "label": "发送：查询文件传输失败节点"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 7
+            },
+            {
+              "check": "di_is",
+              "value": "E8040705"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "总失败节点数"
+            },
+            {
+              "check": "field_exists",
+              "path": "失败节点列表"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

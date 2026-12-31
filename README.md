@@ -94,6 +94,7 @@ python main_gui.py --minimized
 | 组帧 | 南网、645、国网、698.45、模组化、依瓦645、南网上行模板；协议9 五层折叠组帧；支持「仿照报文」反解回填 |
 | 预设命令 | 一键发送常用帧；**粘贴报文直接建按钮**；按当前协议**一键批量替换地址**并重算校验 |
 | 协议测试 | 698 按 OAD 分类的预置测试库；645 按 DI 大类分类的命令树 + 读/写通信地址 + 特殊命令；国网按 AFN/Fn 分类的命令树 + 文档流程用例（静默观察 / 并发抄表测上限 / STA 域观测）+ EB 扩展；三页均支持**串口 / 蓝牙**发送通道 |
+| 南网协议测试 | 协议0 本地通信模块接口一致性与互换性：37 条数据驱动用例（AFN 分组 / 搜索 / 勾选按序运行）、分层断言（帧合法 / 确认否认 / SEQ / AFN / DI / 字段）、主动上报与时间应答、参数档、HTML+JSON 报告；复用共享串口 |
 | 生产测试架 | 类串口助手：5 条发送配置（各自 HEX/ASCII + checksum8）+ 49 项参数的测试架参数帧，改动即生成整帧 |
 | 收发机控制 | 协议9 发射机（PLC2.0 ED..EE）/ 接收机（96..16）双串口 + JSON 用例流程 + 浮动收发日志窗 |
 | 串口通信 | 收发 + 实时解析；4 个断帧超时可调；按协议**批量替换通信地址**并重算校验 |
@@ -109,7 +110,7 @@ python main_gui.py --minimized
 | 查询与档案 | DI、AFN、645 DI、依瓦 DI、OBIS、PLC RF 命令字、Modbus 寄存器、南网上行 DI、新一代业务标识、HDC 报文 ID、拓扑组网统计；档案页按点抄 / 并发抄表 + 可选抄读数据项（645 DI / 698 OAD / STA 模块） |
 | 系统集成 | 托盘、全局热键、剪贴板自动识别、单实例、右键菜单、开机自启、自动更新 |
 | 多端 | PySide6 桌面端（功能全集）、Reflex Web（在线工具 + 产品首页，索引 0–11、13） |
-| MCP 接入 | 自带 MCP 服务器（`mcp_server.py`，stdio / SSE / Streamable HTTP），AI Agent 可直接调用报文解析、组帧、校验、帧提取、地址替换、字典查询、串口列端口/开关/发送等待/读取、长帧 `parse_ref` 分页、测试方案读写与离线判决等 33 个工具；编译版 exe 加 `--mcp` 即 MCP 服务器（用户无需 Python），`scripts/install_mcp.py` 可一键写入开发机客户端配置；内置技能 [SKILL.md](.agents/skills/nanwang-mcp/SKILL.md) 教 Agent 安装与使用，见 [docs/MCP接入说明.md](docs/MCP接入说明.md) |
+| MCP 接入 | 自带 MCP 服务器（`mcp_server.py`，stdio / SSE / Streamable HTTP），AI Agent 可直接调用报文解析、组帧、校验、帧提取、地址替换、字典查询、串口列端口/开关/发送等待/读取、长帧 `parse_ref` 分页、测试方案读写与离线判决等 54 个工具；编译版 exe 加 `--mcp` 即 MCP 服务器（用户无需 Python），`scripts/install_mcp.py` 可一键写入开发机客户端配置；内置技能 [SKILL.md](.agents/skills/nanwang-mcp/SKILL.md) 教 Agent 安装与使用，见 [docs/MCP接入说明.md](docs/MCP接入说明.md) |
 
 完整清单与逐模块用法见 **[docs/使用说明.md](docs/使用说明.md)**。
 
@@ -192,8 +193,8 @@ PyInstaller 单文件打包的程序常被启发式误报（不是本工具特�
 | [docs/使用说明.md](docs/使用说明.md) | 完整功能清单 + 逐模块使用说明（含截图） |
 | [CHANGELOG.md](CHANGELOG.md) | 版本更新记录 |
 | [docs/开发与测试.md](docs/开发与测试.md) | 项目结构、测试脚本、开发文档 |
-| [docs/MCP接入说明.md](docs/MCP接入说明.md) | MCP 服务器接入：客户端配置、33 个工具、串口控制、组帧参数速查、测试方案读写与离线判决（让 AI Agent 解析/组帧/操作串口/核对测试方案） |
-| [.agents/skills/nanwang-mcp/SKILL.md](.agents/skills/nanwang-mcp/SKILL.md) | Agent 技能：MCP 安装/客户端配置、33 个工具速查、解析/组帧/串口/测试方案工作流 |
+| [docs/MCP接入说明.md](docs/MCP接入说明.md) | MCP 服务器接入：客户端配置、54 个工具、桌面 GUI 自动化/档案管理页操作、串口控制、组帧参数速查、测试方案读写与离线判决（让 AI Agent 解析/组帧/操作串口/核对测试方案） |
+| [.agents/skills/nanwang-mcp/SKILL.md](.agents/skills/nanwang-mcp/SKILL.md) | Agent 技能：MCP 安装/客户端配置、54 个工具速查、解析/组帧/串口/测试方案工作流 |
 | [docs/Lua脚本使用说明.md](docs/Lua脚本使用说明.md) | Lua 脚本 API 参考 |
 | [docs/Web版局域网部署教程.md](docs/Web版局域网部署教程.md) | Web 版零安装部署 |
 | [docs/推广/00-推广总案与30天节奏.md](docs/推广/00-推广总案与30天节奏.md) | 传播渠道与内容节奏（含素材规范） |

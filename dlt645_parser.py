@@ -19,6 +19,9 @@ from dlt645_sd_switch_ext import (
     merge_switch_di_map, is_switch_di, parse_switch_di,
 )
 from dlt645_south_curve_ext import merge_south_curve_di_map
+from dlt645_topology_ext import (
+    merge_topology_di_map, is_topology_di, parse_topology_di,
+)
 from dlt645_csg21_di import merge_csg21_di_map, csg21_lookup
 from dlt645_csg21_decode import decode_body as decode_csg21_body
 from dlt645_pv_wireless import (
@@ -47,9 +50,9 @@ class DLT645Parser:
         try:
             with open(json_path, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-                merged = merge_south_curve_di_map(merge_switch_di_map(
+                merged = merge_topology_di_map(merge_south_curve_di_map(merge_switch_di_map(
                     merge_net_info_di_map(merge_wireless_di_map(
-                        merge_pv_di_map(data.get('di_map', {}))))))
+                        merge_pv_di_map(data.get('di_map', {})))))))
                 # 南网21 智能电能表通信协议数据项（dlt645_csg21_di，生成物）：
                 # 只补既有表没有的 DI，绝不覆盖标准条目（冲突数由 merge 返回，忽略但保留可查）
                 merged, _csg21_conflicts = merge_csg21_di_map(merged)
@@ -58,12 +61,12 @@ class DLT645Parser:
             print(f"加载 DLT645 DI 映射表失败: {e}")
             # 返回基本 DI 映射作为后备
             fallback, _csg21_conflicts = merge_csg21_di_map(
-                merge_south_curve_di_map(merge_switch_di_map(
+                merge_topology_di_map(merge_south_curve_di_map(merge_switch_di_map(
                     merge_net_info_di_map(merge_wireless_di_map(
                         merge_pv_di_map({
                             "00010000": {"name": "当前正向有功总电能", "unit": "kWh", "data_type": "XXXXXX.XX", "length": 4},
                             "00020000": {"name": "当前反向有功总电能", "unit": "kWh", "data_type": "XXXXXX.XX", "length": 4},
-                        }))))))
+                        })))))))
             return fallback
 
     @staticmethod
@@ -328,6 +331,17 @@ class DLT645Parser:
             except Exception as e:
                 switch_rows = [('  └ ⚠ 量测开关扩展解析异常', str(e), '已回退显示原始数据')]
 
+        # 台区拓扑关系识别扩展（通感一体物联版 §5.5.1）：拓扑信号发送/识别结果记录
+        topology_rows = None
+        if is_topology_di(result['di_code']):
+            try:
+                topology_rows, topology_name = parse_topology_di(
+                    result['di_code'], ctrl, result['data'])
+                if topology_name:
+                    result['di_desc'] = topology_name
+            except Exception as e:
+                topology_rows = [('  └ ⚠ 拓扑识别扩展解析异常', str(e), '已回退显示原始数据')]
+
         # 光伏协议转换单元 DL/T645-2007 扩展协议（附件1 §D.1 三张表）：按 DI 分派深度解析
         pv_rows = None
         if is_pv_di(result['di_code']) and not is_wireless_di(result['di_code']):
@@ -382,6 +396,17 @@ class DLT645Parser:
                 ('  └ ERR 位展开', f"0x{err_byte:02X}", err_bits_text(err_byte),
                  '南网光伏无线模组接口手册 V1.6 §4.1.3：Bit7=1（0x80）= 目标无线接口转换器'
                  '未入网（模组立即返回异常应答）'))
+            if func_code == 0x14:
+                if err_byte == 0x01:
+                    topo_txt = "异常/参数错误（如定时发送时间滞后系统时间等）"
+                elif 2 <= err_byte <= 180:
+                    topo_txt = f"需等待 {err_byte} 秒（180s 倒计时剩余值）"
+                else:
+                    topo_txt = f"保留/未知错误码 0x{err_byte:02X}"
+                result['fields'].append((
+                    '  └ 拓扑特征信号发送异常码', f"0x{err_byte:02X}", topo_txt,
+                    '若为「设置特征信号发送指令（DI 09080109）」的 D4H 异常应答：'
+                    '数据域 1 字节错误码；0x01=异常，2~180=180s 内倒计时秒数（如 0x08 需等 8s）'))
         elif addr_in_data:
             # 读/写通信地址：数据域即6字节表地址（BCD低位在前，与地址域同序）
             addr_raw = ' '.join(f"{b:02X}" for b in result['data'][0:6])
@@ -437,6 +462,12 @@ class DLT645Parser:
             elif lme_rows is not None:
                 # LME自定义接口：逐字段深度解析
                 result['fields'].extend(lme_rows)
+                if body:
+                    result['fields'].append(('数据内容(原始)', body.hex().upper(),
+                                             '减33H后原始数据（备查）'))
+            elif topology_rows is not None:
+                # 台区拓扑关系识别扩展（拓扑信号发送 / 识别结果记录）
+                result['fields'].extend(topology_rows)
                 if body:
                     result['fields'].append(('数据内容(原始)', body.hex().upper(),
                                              '减33H后原始数据（备查）'))

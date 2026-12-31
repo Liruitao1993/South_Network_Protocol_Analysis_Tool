@@ -1,0 +1,778 @@
+{
+  "afn": "02",
+  "title": "AFN02 管理任务",
+  "suite": "csg-local-interface-baseline",
+  "cases": [
+    {
+      "id": "CSG-LI-0201",
+      "name": "启动任务",
+      "legacy": "renwuqidongTest",
+      "order": 16,
+      "group": "AFN02 管理任务",
+      "ref": "协议表6-2 E8 02 02 08（启动任务）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "任务管理",
+        "写操作"
+      ],
+      "summary": "启动任务调度，模块应返回确认并回显 SEQ。",
+      "note": "",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0103",
+        "CSG-LI-0401",
+        "CSG-LI-0402"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020208",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：启动任务"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0202",
+      "name": "添加任务",
+      "legacy": "tianjiarenwuTest",
+      "order": 17,
+      "group": "AFN02 管理任务",
+      "ref": "协议表6-2 E8 02 02 01（添加任务）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "任务管理",
+        "写操作"
+      ],
+      "depends_on": [
+        "CSG-LI-0103",
+        "CSG-LI-0401",
+        "CSG-LI-0402"
+      ],
+      "summary": "以源地址（主节点/集中器）与目的地址携带任务报文，下发任务ID=7、模式字=0x80、超时30s、16字节 645 抄读报文；模块应返回确认。",
+      "note": "载荷含 16 字节内嵌 645 帧。按协议模式字 D4=0 时「报文长度」为 1 字节，现有 schema 固定 2 字节，因此本用例显式给出已实测载荷 payload_hex，避免组帧相差 1 字节。",
+      "params": [
+        "master_addr",
+        "slave_addr"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "save": "req",
+          "label": "发送：添加任务（带源/目的地址与 TLV 任务报文）",
+          "frame": {
+            "di": "E8020201",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "add_flag": 1,
+            "src_addr": "{master_addr}",
+            "dst_addr": "{slave_addr}",
+            "payload_hex": "0700801E001068011111111111681104353433370E16"
+          }
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0203",
+      "name": "查询未完成任务数",
+      "legacy": "weiwanchengrenwuTest",
+      "order": 18,
+      "group": "AFN02 管理任务",
+      "ref": "协议表6-2 E8 00 02 03",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "任务管理",
+        "查询",
+        "只读"
+      ],
+      "summary": "查询未完成任务数；应答 AFN=02、DI=E8 00 02 03，含未完成任务数字段。",
+      "note": "",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0202"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8000203",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：查询未完成任务数"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 2
+            },
+            {
+              "check": "di_is",
+              "value": "E8000203"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "未完成任务数"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0204",
+      "name": "查询未完成任务列表",
+      "legacy": "weiwanchengrenwulistTest",
+      "order": 19,
+      "group": "AFN02 管理任务",
+      "ref": "协议表6-2 E8 03 02 04 / 返回 E8 04 02 04",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "任务管理",
+        "查询",
+        "只读"
+      ],
+      "summary": "查询起始序号 0、数量 5 的未完成任务列表；应答 AFN=02、DI=E8 04 02 04，含本次上报任务数量与任务列表。",
+      "note": "",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0202"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8030204",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "起始序号": 0,
+              "查询数量": 5
+            }
+          },
+          "save": "req",
+          "label": "发送：查询未完成任务列表"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 2
+            },
+            {
+              "check": "di_is",
+              "value": "E8040204"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "本次上报的任务数量"
+            },
+            {
+              "check": "field_exists",
+              "path": "任务列表"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0205",
+      "name": "查询未完成任务详细信息",
+      "legacy": "weiwanchengrenwuxiangxiTest",
+      "order": 20,
+      "group": "AFN02 管理任务",
+      "ref": "协议表6-2 E8 03 02 05 / 返回 E8 04 02 05",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "任务管理",
+        "查询",
+        "只读"
+      ],
+      "summary": "查询任务ID=7的详细信息；应答 AFN=02、DI=E8 04 02 05，含任务ID、任务目的地址列表等字段（报文内可能嵌套 645 帧）。",
+      "note": "",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0202"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8030205",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "任务ID": 7
+            }
+          },
+          "save": "req",
+          "label": "发送：查询未完成任务详细信息"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 2
+            },
+            {
+              "check": "di_is",
+              "value": "E8040205"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "任务ID"
+            },
+            {
+              "check": "field_exists",
+              "path": "任务目的地址列表"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0206",
+      "name": "查询剩余可分配任务",
+      "legacy": "weiwanchengrenwushenyuTest",
+      "order": 21,
+      "group": "AFN02 管理任务",
+      "ref": "协议表6-2 E8 00 02 06",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "任务管理",
+        "查询",
+        "只读"
+      ],
+      "summary": "查询剩余可分配任务数；应答 AFN=02、DI=E8 00 02 06，含剩余可分配任务数字段。",
+      "note": "",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0202"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8000206",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：查询剩余可分配任务"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 2
+            },
+            {
+              "check": "di_is",
+              "value": "E8000206"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "剩余可分配任务数"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0207",
+      "name": "添加多播任务",
+      "legacy": "duoborenwuTest",
+      "order": 22,
+      "group": "AFN02 管理任务",
+      "ref": "协议表6-2 E8 02 02 07（添加多播任务，协议标注选配）",
+      "required": false,
+      "stateful": true,
+      "tags": [
+        "任务管理",
+        "写操作",
+        "选配"
+      ],
+      "depends_on": [
+        "CSG-LI-0202"
+      ],
+      "summary": "下发多播任务（任务ID=8、模式字=0x80、2 个从节点、超时3s、16字节 645 报文）。选配命令：设备明确否认时判为「跳过」而非失败；确认则通过。",
+      "note": "旧用例期望确认；按协议该命令为选配，迁移后允许设备以否认表示不支持（状态=跳过）。载荷含 1 字节报文长度与多播地址列表，沿用旧实测载荷。",
+      "params": [
+        "slave_addr",
+        "slave_addr_2"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "save": "req",
+          "label": "发送：添加多播任务",
+          "frame": {
+            "di": "E8020207",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "payload_hex": "080080020001111111111102111111111103001068011111111111681104353433370E16"
+          }
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm",
+              "on_deny": "skip"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0208",
+      "name": "删除任务",
+      "legacy": "sanchurenwuTest",
+      "order": 23,
+      "group": "AFN02 管理任务",
+      "ref": "协议表6-2 E8 02 02 02（删除任务）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "任务管理",
+        "写操作"
+      ],
+      "summary": "删除任务ID=7的任务，应返回确认。",
+      "note": "",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0202"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020202",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "任务ID": 7
+            }
+          },
+          "save": "req",
+          "label": "发送：删除任务"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0209",
+      "name": "暂停任务",
+      "legacy": "zantinrenwuTest",
+      "order": 24,
+      "group": "AFN02 管理任务",
+      "ref": "协议表6-2 E8 02 02 09（暂停任务）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "任务管理",
+        "写操作"
+      ],
+      "summary": "暂停任务调度，应返回确认并回显 SEQ。",
+      "note": "旧用例在 test_cases.py 中把帧写成 680C00000200090202E8F716（控制域 00、SEQ 00），与旧日志实测的 C=0x40、SEQ=0x16 不一致；迁移后由组帧器生成合法帧，不再使用该硬编码。",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0202"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020209",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：暂停任务"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0210",
+      "name": "添加任务3（主动上报任务状态）",
+      "legacy": "renwu3Test",
+      "order": 29,
+      "group": "AFN02 管理任务",
+      "ref": "协议表6-2 E8 02 02 01（添加任务）；上报任务状态 E8 05 05 05；确认/否认",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "任务管理",
+        "写操作",
+        "主动上报",
+        "多步"
+      ],
+      "depends_on": [
+        "CSG-LI-0202",
+        "CSG-LI-0209"
+      ],
+      "summary": "添加任务ID=7（超时10s）并收到确认；等待模块主动上报任务状态（AFN=05、DI=E8 05 05 05，任务ID 应为 7），随后以确认帧（E8 01 00 01）回答该上报。",
+      "note": "旧用例等待 34 秒并以子串 05 05 05 E8 07 00 ... 判定；迁移后按结构头、解析器字段与任务ID 比对，并验证确认应答序列号回显。",
+      "params": [
+        "master_addr",
+        "slave_addr",
+        "task_report_timeout_ms"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "save": "add_req",
+          "label": "发送：添加任务（10 秒超时）",
+          "frame": {
+            "di": "E8020201",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "add_flag": 1,
+            "src_addr": "{master_addr}",
+            "dst_addr": "{slave_addr}",
+            "payload_hex": "0700800A001068011111111111681104353433370E16"
+          }
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "add_req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "add_ack"
+        },
+        {
+          "op": "assert",
+          "on": "add_ack",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "add_req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        },
+        {
+          "op": "wait",
+          "label": "等待模块主动上报任务状态（AFN=05 DI=E8 05 05 05，任务ID=7）",
+          "match": {
+            "dir": 1,
+            "prm": 1,
+            "afn": 5,
+            "di": "E8050505"
+          },
+          "timeout_ms": "{task_report_timeout_ms}",
+          "save": "task_report"
+        },
+        {
+          "op": "assert",
+          "on": "task_report",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "control",
+              "dir": 1,
+              "prm": 1
+            },
+            {
+              "check": "afn_is",
+              "value": 5
+            },
+            {
+              "check": "di_is",
+              "value": "E8050505"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "field_exists",
+              "path": "任务 ID"
+            },
+            {
+              "check": "field_equals",
+              "path": "任务 ID",
+              "value": "7"
+            },
+            {
+              "check": "field_exists",
+              "path": "任务状态"
+            }
+          ]
+        },
+        {
+          "op": "reply",
+          "frame": {
+            "di": "E8010001",
+            "dir": 0,
+            "prm": 1,
+            "seq_from": "task_report",
+            "payload_hex": "0000"
+          },
+          "label": "应答：确认任务状态上报"
+        }
+      ]
+    }
+  ]
+}

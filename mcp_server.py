@@ -27,7 +27,7 @@ import asyncio
 import json
 import os
 import sys
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 # 保证从任意工作目录启动都能 import 项目模块
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -519,6 +519,258 @@ def serial_close() -> Dict[str, Any]:
 
 
 # ══════════════════════════════════════════════════════════════════════
+# 桌面 GUI 自动化 + 档案管理页语义工具（需桌面端主窗口在线）
+# ══════════════════════════════════════════════════════════════════════
+
+def gui_get_state() -> Dict[str, Any]:
+    """读取桌面主窗口当前状态：当前标签页、当前协议、串口连接、可见对话框。"""
+    return svc.gui_get_state()
+
+
+def gui_list_tabs() -> Dict[str, Any]:
+    """列出主窗口所有可见标签页（索引、标题、是否当前页）。"""
+    return svc.gui_list_tabs()
+
+
+def gui_select_tab(tab: Any) -> Dict[str, Any]:
+    """切换主窗口标签页。
+
+    Args:
+        tab: 标签页索引或标题（如 5 / "档案管理" / "archive"）。
+    """
+    return svc.gui_select_tab(tab)
+
+
+def gui_list_widgets(
+    tab: Any = None,
+    scope: str = "tab",
+    include_hidden: bool = False,
+    filter: str = "",
+    limit: int = 200,
+) -> Dict[str, Any]:
+    """列出桌面控件树（DevTools 风格），返回带 ref 的控件列表。
+
+    Args:
+        tab: 标签页索引/标题；scope=tab 时使用，留空=当前标签页。
+        scope: tab（默认）/ window / dialog（当前弹窗）/ dialogs（全部可见弹窗）。
+        include_hidden: 是否包含隐藏控件。
+        filter: 关键字过滤（文本/对象名/类名/提示）。
+        limit: 最多返回条数（默认 200）。
+    """
+    return svc.gui_list_widgets(
+        tab=tab, scope=scope, include_hidden=include_hidden,
+        filter=filter, limit=limit,
+    )
+
+
+def gui_inspect_widget(ref: str) -> Dict[str, Any]:
+    """查看控件详情（文本/值/提示/几何/可点击或可编辑）。
+
+    Args:
+        ref: gui_list_widgets 返回的 ref（w1…）或 objectName / "text:文字"。
+    """
+    return svc.gui_inspect_widget(ref)
+
+
+def gui_click(target: str, wait_ms: int = 0) -> Dict[str, Any]:
+    """点击按钮/复选框/单选框（异步排入事件循环，避免弹窗卡死桥接）。
+
+    Args:
+        target: ref、objectName 或 "text:按钮文字"。
+        wait_ms: 点击后等待毫秒数并附带最新窗口状态（0=不等待）。
+    """
+    return svc.gui_click(target, wait_ms=wait_ms)
+
+
+def gui_set_value(target: str, value: Any) -> Dict[str, Any]:
+    """修改输入框/文本框/下拉框/复选框/数字框的值。
+
+    Args:
+        target: ref、objectName 或 "text:控件文字"。
+        value: 新值（下拉框可传文本或索引；复选框传 true/false）。
+    """
+    return svc.gui_set_value(target, value)
+
+
+def gui_set_protocol(protocol: Any) -> Dict[str, Any]:
+    """切换主窗口当前协议（索引 / 协议名 / 别名，如 0、'南网'、'国网'、7）。"""
+    return svc.gui_set_protocol(protocol)
+
+
+def gui_screenshot(path: Optional[str] = None) -> Dict[str, Any]:
+    """截取主窗口为 PNG 图片（默认保存到工作区 agent_screenshots/）。
+
+    Args:
+        path: 可选保存路径；留空自动按时间戳命名。
+    """
+    return svc.gui_screenshot(path)
+
+
+def archive_get_state(
+    include_rows: bool = True,
+    log_tail: int = 0,
+    max_rows: int = 500,
+) -> Dict[str, Any]:
+    """读取档案管理页完整状态（配置/运行态/表格行/统计/可选日志尾部）。"""
+    return svc.archive_get_state(
+        include_rows=include_rows, log_tail=log_tail, max_rows=max_rows,
+    )
+
+
+def archive_get_log(limit: int = 100) -> Dict[str, Any]:
+    """读取档案管理页操作日志尾部（发送/接收/应答/超时）。"""
+    return svc.archive_get_log(limit)
+
+
+def archive_set_config(
+    protocol_mode: Optional[str] = None,
+    src_addr: Optional[str] = None,
+    dst_addr: Optional[str] = None,
+    dir: Any = None,
+    prm: Any = None,
+    add: Any = None,
+    gdw_src_addr: Optional[str] = None,
+    gdw_dst_addr: Optional[str] = None,
+    gdw_dir: Any = None,
+    gdw_prm: Any = None,
+    gdw_comm_module: Any = None,
+    gdw_relay_level: Any = None,
+    gdw_seq: Any = None,
+    copy_count: Optional[int] = None,
+    timeout_ms: Optional[int] = None,
+) -> Dict[str, Any]:
+    """修改档案管理页配置（协议模式/南网与国网帧参数/抄读次数与超时）。"""
+    return svc.archive_set_config(
+        protocol_mode=protocol_mode, src_addr=src_addr, dst_addr=dst_addr,
+        dir=dir, prm=prm, add=add, gdw_src_addr=gdw_src_addr,
+        gdw_dst_addr=gdw_dst_addr, gdw_dir=gdw_dir, gdw_prm=gdw_prm,
+        gdw_comm_module=gdw_comm_module, gdw_relay_level=gdw_relay_level,
+        gdw_seq=gdw_seq, copy_count=copy_count, timeout_ms=timeout_ms,
+    )
+
+
+def archive_add_meter(
+    meter_id: str,
+    protocol: str = "DL/T645-2007",
+    phase: str = "-",
+    status: str = "在线",
+    comm_type: str = "电力载波",
+    module_id: str = "",
+    meter_type: str = "电能表",
+    remark: str = "",
+    extra: str = "",
+) -> Dict[str, Any]:
+    """向档案表格添加一块电表（不弹对话框）。
+
+    Args:
+        meter_id: 电表号/从节点地址（1~12 位十六进制，自动补前导 0）。
+        protocol: 电表协议（DL/T645-2007 / DL/T698.45 / DL/T645-1997 / Wrapper / HDLC / 透明传输）。
+        phase: 相位/相序文本（如 A相 / -）。
+        status: 状态文本（默认 在线）。
+        comm_type: 抄收方式。
+        module_id: 采集模块地址。
+        meter_type: 电表类型。
+        remark: 备注。
+        extra: 其他信息列文本。
+    """
+    return svc.archive_add_meter(
+        meter_id=meter_id, protocol=protocol, phase=phase, status=status,
+        comm_type=comm_type, module_id=module_id, meter_type=meter_type,
+        remark=remark, extra=extra,
+    )
+
+
+def archive_delete_meters(
+    indices: Any = None,
+    addresses: Any = None,
+    all_rows: bool = False,
+) -> Dict[str, Any]:
+    """删除档案表格行（不弹确认框）。
+
+    Args:
+        indices: 0 基行号或行号数组。
+        addresses: 电表地址或地址数组。
+        all_rows: True 删除全部行。
+    """
+    return svc.archive_delete_meters(
+        indices=indices, addresses=addresses, all_rows=all_rows,
+    )
+
+
+def archive_select_rows(
+    indices: Any = None,
+    addresses: Any = None,
+    checked: bool = True,
+    all_rows: bool = False,
+    clear_first: bool = False,
+) -> Dict[str, Any]:
+    """勾选/取消勾选档案表格行（供查询、抄读、批量动作使用）。
+
+    Args:
+        indices: 0 基行号或行号数组。
+        addresses: 电表地址或地址数组。
+        checked: True 勾选 / False 取消。
+        all_rows: True 操作全部行。
+        clear_first: 操作前先全部取消勾选。
+    """
+    return svc.archive_select_rows(
+        indices=indices, addresses=addresses, checked=checked,
+        all_rows=all_rows, clear_first=clear_first,
+    )
+
+
+def archive_get_copy_items() -> Dict[str, Any]:
+    """读取「抄读数据项」配置（645 DI / 698 OAD / STA 模块项及勾选状态）。"""
+    return svc.archive_get_copy_items()
+
+
+def archive_set_copy_items(
+    enabled: Optional[List[str]] = None,
+    items: Optional[List[Dict[str, Any]]] = None,
+    replace: bool = False,
+) -> Dict[str, Any]:
+    """修改「抄读数据项」配置（勾选集合 / 新增项 / 整体替换）。
+
+    Args:
+        enabled: 勾选集合（key/name/di/oad 任一匹配）；空数组=全不勾；不传=保持原值。
+        items: 新增/覆盖的数据项对象数组（name/di/oad/proto/kind/enabled…）。
+        replace: True 时用 items 整体替换现有列表。
+    """
+    return svc.archive_set_copy_items(
+        enabled=enabled, items=items, replace=replace,
+    )
+
+
+def archive_export(path: str) -> Dict[str, Any]:
+    """导出档案到指定 JSON 文件（不弹文件选择框）。"""
+    return svc.archive_export(path)
+
+
+def archive_import(path: str) -> Dict[str, Any]:
+    """从指定 JSON 文件导入档案（覆盖当前表格，不弹确认框）。"""
+    return svc.archive_import(path)
+
+
+def archive_action(action: str) -> Dict[str, Any]:
+    """执行档案管理页按钮动作（不弹模态框）：add_nodes/delete_nodes/init_archive/query_node_count/query_node_info/query_version/query_version_detail/copy_test/concurrent_copy/add_task/init_task/start_task/pause_task/stop_copy/clear_records/clear_table。
+
+    Args:
+        action: 动作名，见首行列表。
+    """
+    return svc.archive_action(action)
+
+
+def archive_wait_idle(timeout_ms: int = 30000, poll_ms: int = 200) -> Dict[str, Any]:
+    """等待档案页抄读/版本查询/节点信息查询全部结束。
+
+    Args:
+        timeout_ms: 最长等待毫秒数（默认 30000）。
+        poll_ms: 轮询间隔毫秒数（默认 200）。
+    """
+    return svc.archive_wait_idle(timeout_ms=timeout_ms, poll_ms=poll_ms)
+
+
+# ══════════════════════════════════════════════════════════════════════
 # 协议自进化：诊断 / 文档检索 / overlay / 本地解析脚本插件
 # ══════════════════════════════════════════════════════════════════════
 
@@ -714,6 +966,12 @@ _TOOLS = (
     replace_frame_address, lookup_dictionary,
     get_test_plan, save_test_case, delete_test_case, evaluate_verdict, check_test_step,
     serial_list_ports, serial_status, serial_open, serial_send, serial_read, serial_close,
+    gui_get_state, gui_list_tabs, gui_select_tab, gui_list_widgets,
+    gui_inspect_widget, gui_click, gui_set_value, gui_set_protocol, gui_screenshot,
+    archive_get_state, archive_get_log, archive_set_config,
+    archive_add_meter, archive_delete_meters, archive_select_rows,
+    archive_get_copy_items, archive_set_copy_items,
+    archive_export, archive_import, archive_action, archive_wait_idle,
     diagnose_frame, search_protocol_docs, get_doc_section, list_evolution_assets,
     propose_overlay, validate_overlay, promote_overlay,
     propose_parser_plugin, validate_parser_plugin, promote_parser_plugin,
@@ -751,6 +1009,27 @@ _DIRECT_CALLS = {
     "serial_send": serial_send,
     "serial_read": serial_read,
     "serial_close": serial_close,
+    "gui_get_state": gui_get_state,
+    "gui_list_tabs": gui_list_tabs,
+    "gui_select_tab": gui_select_tab,
+    "gui_list_widgets": gui_list_widgets,
+    "gui_inspect_widget": gui_inspect_widget,
+    "gui_click": gui_click,
+    "gui_set_value": gui_set_value,
+    "gui_set_protocol": gui_set_protocol,
+    "gui_screenshot": gui_screenshot,
+    "archive_get_state": archive_get_state,
+    "archive_get_log": archive_get_log,
+    "archive_set_config": archive_set_config,
+    "archive_add_meter": archive_add_meter,
+    "archive_delete_meters": archive_delete_meters,
+    "archive_select_rows": archive_select_rows,
+    "archive_get_copy_items": archive_get_copy_items,
+    "archive_set_copy_items": archive_set_copy_items,
+    "archive_export": archive_export,
+    "archive_import": archive_import,
+    "archive_action": archive_action,
+    "archive_wait_idle": archive_wait_idle,
     "diagnose_frame": diagnose_frame,
     "search_protocol_docs": search_protocol_docs,
     "get_doc_section": get_doc_section,

@@ -125,8 +125,8 @@ from theme_settings import ThemeManager, ThemeSettingsDialog
 #: 目前只有 698.45（协议8）实现了 parse_to_table(..., verify=False)。
 TOLERANT_PARSE_PROTOCOLS = {8}
 
-APP_VERSION = "1.26.51"
-BUILD_DATE = "2026-12-28"  # 编译日期，每次打包前更新
+APP_VERSION = "1.26.58"
+BUILD_DATE = "2026-12-31"  # 编译日期，每次打包前更新
 
 # 作者 GitHub 仓库地址 —— 「关于」对话框 Star 按钮的**唯一来源**。
 # 改地址只改这一处（按钮文案/提示/跳转都读它，不要在别处再写死一份）。
@@ -167,6 +167,84 @@ _WINDOW_STATE_TABLES = (
 )
 
 CHANGELOG = [
+    (
+        "1.26.58",
+        "2026-12-31",
+        [
+            "**协议8（698.45）电能量换算与总及分相数组标注修正（GitHub issue #3）**：电能量类 OI 默认换算由 -3 改为 -2（kWh，标准附录A 换算 -2）；无功电能 0030~0043 单位改为 kvarh；扩展精度（class1 属性4）固定 -4；",
+            "**功率类（class4）总及分相数值数组按表146 以 总/A相/B相/C相 标注**（单相 2 元素 = 总 + 单相数值），class3 分相数组仍为 A/B/C 相；",
+            "**回归**：`test/test_dl_t698_45_data_decode.py` 补充 GitHub issue #3 两条真实报文的回归测试（电能量换算、总及分相数组标注），随本次发布一起打包；",
+        ],
+    ),
+    (
+        "1.26.57",
+        "2026-12-30",
+        [
+            "**南网协议测试页修复串口分片丢帧（现场报告 7 条随机超时的根因）**：页面自己的 68 帧缓冲在原始字节块只到达 1~2 字节（仅 0x68 或 0x68+长度首字节）时，frame_length_for 返回 0 被当成噪声而删掉帧头，导致后面的整条确认/查询应答在业务层消失、用例等满 5 秒判超时。现在长度域未收齐时保留缓冲等待下一批字节，不再丢 0x68；",
+            "现场依据：9600 波特约 1.04ms/字节，共享串口线程每 10ms 轮询读取一次，帧头落在轮询边界后仅读到前 1~2 字节的概率约 20%，37 条用例中约 7 条受影响，与报告 CSG-LI-0101/0303/0307/0404/0406/0210/0703 的无应答超时数量吻合；驱动层 raw_data_received 已收到字节，问题在业务层分帧；",
+            "**修正文件传输样例（CSG-LI-0701/0702）**：旧样例从段 1 开始（协议要求新传输从段 0 开始）且段校验 D241 与 64 字节数据不匹配，设备按错误状态字 01（无效数据标识内容）否认；新样例为单段文件：总段数 1、文件大小 64、段号 0、段长 64、数据 60×00 + CA5E5836、段校验/总校验 0x9999（CRC16-CCITT 多项式 0x1021，在 CCITT-FALSE 与 X-25 两种常见约定下均为 0x9999，且高低字节相同不受大小端影响）；",
+            "**回归**：test_nw_local_test_core.py 105 项（新增文件段 70 字节结构/默认参数自洽）、test_nw_local_test_widget.py 95 项（新增帧头切在 1/2 字节、逐字节、噪声前缀+粘包、真实上报帧按 1/1/… 字节分包）、test_nw_local_test_tab_wiring.py 26 项通过；",
+        ],
+    ),
+    (
+        "1.26.56",
+        "2026-12-30",
+        [
+            "**南网本地接口测试：通用命令默认等待 2 秒 → 5 秒（现场联机反馈）**：默认参数档 request_timeout_ms=5000，所有内置用例的普通请求/应答等待随之放宽；复位硬件后运行模式上报 20 秒、请求集中器时间 30 秒、任务状态上报 34 秒等专用窗口保持不变；",
+            "**现场依据**：任务初始化确认在 2.54 秒后才到、查询运行模式响应急 2.56 秒后才到（均超过旧 2 秒默认），曾导致误超时并把迟到帧落入下一条用例；5 秒默认下两条均可直接匹配，晚到帧仍由用例内收帧缓存回溯匹配承接；",
+            "**同步范围**：参数档对话框默认值、参数校验兜底、引擎无显式超时时的回落值、计划文档示例；内置用例的等待超时全部来自参数档/专用窗口（无写死 2000ms）；",
+            "**回归**：test_nw_local_test_core.py（103 项）、test_nw_local_test_widget.py（91 项）、test_nw_local_test_tab_wiring.py（26 项）通过；",
+        ],
+    ),
+    (
+        "1.26.55",
+        "2026-12-30",
+        [
+            "**修「启动时协议选项空白，手动选一次协议才恢复」（1.26.54 用户反馈 + 截图）**：根因是顶栏折叠状态下的首次排版丢失 —— 上次退出时顶栏折叠（或窗口首次 show 时顶栏隐藏），`showEvent` 里的协议组重排调用 `FlowLayout` 时全部子项仍不可见被跳过，`protocol_combo` 停在默认几何 `(0,0,270×480)` 盖住「当前协议」标签，表现为整个协议选择区一片空白；之后展开顶栏没有触发重排，直到手动重选协议走 `_on_protocol_changed` 才恢复。",
+            "修复：① `_toggle_top_bar` 展开顶栏时同步调用 `_reflow_proto_group()` 并挂 0ms 兜底重排；② `showEvent` 改为**每次显示都重排**（从托盘恢复 / 隐藏后再显示 / 最大化后重现均覆盖），保留首帧字体重拟合并新增 320ms 延时兜底；",
+            "回归：`test/test_flow_layout_proto_group.py` 扩到 29 项，新增 [9] 折叠启动后展开 / 隐藏再显示两条路径断言协议下拉跳出默认几何、位于标签右侧且不被顶栏裁剪。",
+        ],
+    ),
+    (
+        "1.26.54",
+        "2026-12-30",
+        [
+            "**南网本地接口协议一致性/互换性测试页（协议0）**：新增纯逻辑包 nw_local_test（无 Qt）与 nw_local_test_widget.py；注册表能力位 has_nw_local_test 仅协议0，页签「南网协议测试」懒加载、复用主窗口共享串口、纳入主题与退出收口；",
+            "**37 条旧互换性用例数据化迁移**（AFN 分组、旧流程执行顺序 order 1..37）：JSON 用例库 + 参数档（地址/超时/文件样本/固定测试时间）；修正旧硬编码问题（允许上报标志 1、暂停任务帧按字段重建、文件内容请求载荷），旧「把否认当通过」改为严格确认断言；",
+            "**事件驱动执行引擎**：send/wait/assert/reply/delay 状态机（纯逻辑、无阻塞 sleep），超时/停止/切协议/断线即时收口；按帧结构头匹配（AFN/SEQ/DI/DIR/PRM）、旁路帧记录、可选自动应答模块请求时间与自动确认上报；",
+            "**现场时序适配（实测复位后确认缺失/上报迟到）**：引擎增加用例内收帧缓存，等待步骤开始前先回溯匹配已到达的未匹配帧；硬件初始化/时间应答的复位确认改为可选断言，运行模式上报按 mode_report_timeout_ms（默认 20 秒）、请求时间按 30 秒窗口完整等待；设备不回确认、先上报或 3 秒后才上报均不会让后续用例错位；",
+            "**分层断言**：NWValidator 帧合法 → 控制域/SEQ 回显/AFN/DI/确认非否认 → ProtocolFrameParser 业务字段存在/取值；结果含 通过/失败/未判定/跳过/错误/已停止，每条断言保留期望/实际与收发证据帧；",
+            "**页面**：AFN 分组树 + 可排序筛选的用例表（勾选/状态/耗时/摘要）+ 用例说明/断言/证据详情（双击帧送单帧解析）+ 毫秒日志 + 参数档对话框 + 请求帧预览 + 本轮自动生成 HTML/JSON 报告；配置落 nw_local_test.json（原子写）；",
+            "**组帧器**：send_frame_lib._build_frame / generate_frame 增加向后兼容可选 seq 参数（默认 0 保持旧行为）；",
+            "**回归**：新增 test/test_nw_local_test_core.py（97 项：假设备回放 37 条全通过、旁路帧、超时、停止、自动应答、选配跳过、报告、复位确认缺失/上报早到晚到回溯匹配）、test_nw_local_test_widget.py（91 项）、test_nw_local_test_tab_wiring.py（26 项）；test_nw_lcmi.py（71 项）与 test_web_frame_gen_utils.py（74 项）现有组帧回归通过；pyinstaller_meta 补 hiddenimports 与用例 JSON datas，release_check CORE_TESTS 登记；",
+        ],
+    ),
+    (
+        "1.26.53",
+        "2026-12-30",
+        [
+            "**拓扑识别扩展（通感一体物联版 §5.5.1 DL/T645）解析 + 组帧（协议6 + 协议0）**：新增 `dlt645_topology_ext.py`（纯逻辑），覆盖 4 类数据标识：",
+            "`09080109` 设置特征信号发送指令（写 14H，数据域 DI + 设备类型/开始时间6B BIN/位宽2B/频率3B/特征码/高低脉宽/扩展12B，**无密码与操作者代码**；正常应答 94H、异常 D4H 错误码按 0x01=异常 / 2~180=180s 倒计时解析；桌面组帧页发送时间提供「立即发送（全 FF）」勾选框 + 日期时间控件，自动转换 6 字节 BIN）；",
+            "`09080018` 读取识别结果记录（读 11H 请求带 9B 参数：数量≤4 + 起始序号2B + 起始时间6B BIN；应答总数量/NUM/起始序号/时间/CODE_LEN + NUM×(31+CODE_LEN) 记录，记录含相位与 S1/S2/SN 小端 float、特征码、扩展信息）；",
+            "`09080500` 事件次数（BCD 3B）与 `09080501~FA` 拓扑识别结果（上1~250次）；`09080700` 发送记录次数（BCD 1B）与 `09080701~0A` 发送记录（开始/完成时间 6B BCD×2）；",
+            "接入：`dlt645_parser.py` 分派解析与 DI 表合并、`dlt645_di_lookup.py` 查询页、`dlt645_frame_schema.py` 字段模板/读请求带参/写无密码组帧/长度提示、桌面与 Web 组帧页、`dlt645_test_core.py` 645 协议测试页（新增「拓扑识别（扩展）」分类 264 条）；",
+            "协议0：`protocol_parser.py` 对添加任务 E8 02 02 01 / 上报任务数据 E8 05 05 01 / 上报电能表数据 E8 05 05 06 / 添加多播任务 / 组合多帧任务的内层 645 帧展开为「内层645解析」行（兼容转发标识业务代码 00H 与 FE 前导）；`archive_copy_items.build_645_read` 支持 09080018 带 9 字节读参数；",
+            "回归：新增 `test/test_dlt645_topology_ext.py`（108 项：DI/查询页/测试页、4 类数据标识解析与组帧往返、94H/D4H、边界告警、协议0 内层展开与抄读组帧）；同步更新 `test_dlt645_testbench.py` / `test_dlt645_test_tab_wiring.py` 分类计数。",
+        ],
+    ),
+    (
+        "1.26.52",
+        "2026-12-29",
+        [
+            "**AI模组通信协议 V1.1 解析支持（国网 AFN=F0H F315 + 698.45 OAD=EB030313）**：新增纯逻辑模块 `ai_module_neighbor.py`，解析邻居节点通信质量信息载荷（节点数量 1B ≤100 + n×[地址 6B BCD + 载波成功率/SNR/RSSI 3B + 无线成功率/SNR/RSSI 3B]，指标 0~100%）。",
+            "协议7（国网）：`gdw10376_parser.py` 登记 AFN=F0H F315「查询CCO邻居节点通信质量信息」并解析上下行（下行无数据单元；上行按节点展开 6 项指标，节点地址 6B BCD 小端还原）；`gdw_frame_generator_schema.py` 新增 `(0xF0, 315)` 组帧命令，`gdw_send_frame_lib._fn_to_dt` 放开扩展 Fn 范围（F315→DT1=0x04/DT2=0x27），生成帧与文档参考帧逐字节一致。",
+            "协议8（698.45）：`dl_t698_45_apdu_parser.py` 新增 OAD=EB030313 业务解码（GET-Response Normal/NormalList、REPORT-Notification），octet-string 内节点地址按大端 BCD 显示；GET-Response 补 EB 数据标识业务解码回退；支持截断、超上限、剩余数据提示。",
+            "回归：新增 `test/test_ai_module_neighbor.py`（97 项：共享解析/协议7参考帧与组帧 golden/协议8参考帧与边界/表格展示）；同步更新国网命令计数相关测试（`test_gdw_test_network.py`/`test_gdw_test_store.py`/`test_gdw_testbench.py`）。",
+            "档案管理页按协议切换抄读方式：协议0（南网）隐藏国网「点抄测试/并发抄表」，任务操作组新增「添加任务」（E8 02 02 01 承载内层 645/698 读帧，按勾选或全部电表 × 抄读数据项 × 轮次下发，E8 05 05 01 上报解析落列，超时/否认/停止/切协议收尾）；协议7（国网）保持点抄测试/并发抄表并隐藏任务操作组；「抄读配置」（轮次/超时/成功率）两协议共用。"
+            "南网抄读修复：每批添加任务前自动初始化任务（清空模块残留任务）、首个任务后自动启动任务、超时/停止时下发删除任务，本地安全超时晚于模块超时 1.5s，所有上报（含迟到/历史任务）回确认帧；提示文案单独一行不再挤截断按钮。新增/更新 `test/test_south_archive_task_copy.py`（70 项）。",
+            "**Agent GUI 自动化 + 档案管理语义工具（新增 21 个 MCP 工具，共 54 个）**：新增 `gui_agent_bridge.DesktopGuiBackend`、`archive_agent.py`；通用 GUI 工具 `gui_get_state`/`gui_list_tabs`/`gui_select_tab`/`gui_list_widgets`/`gui_inspect_widget`/`gui_click`/`gui_set_value`/`gui_set_protocol`/`gui_screenshot`（带 ref 的控件树、按 objectName/文本定位、弹窗 scope、截图）；档案页语义工具 `archive_get_state`/`archive_get_log`/`archive_set_config`/`archive_add_meter`/`archive_delete_meters`/`archive_select_rows`/`archive_get_copy_items`/`archive_set_copy_items`/`archive_export`/`archive_import`/`archive_action`/`archive_wait_idle`，全部不弹模态框；`mcp_service` 注入 GUI 后端（独立 MCP 进程返回 GUI 未连接）；`_WRITE_TOOLS` 补齐写操作确认；系统提示词与 `nanwang-mcp` 技能副本同步为 54 个工具；登记 `release_check.py:GUI_TESTS` 的 `test/test_agent_gui_tools.py`（60 项）。",
+        ],
+    ),
     (
         "1.26.51",
         "2026-12-28",
@@ -4791,6 +4869,16 @@ class MainWindow(QMainWindow):
             mcp_service.set_serial_backend(self._agent_serial_bridge)
         except Exception as exc:  # noqa: BLE001 - 串口桥异常不影响主界面启动
             print(f"[串口桥] 初始化失败：{exc}")
+        # 桌面端 Agent/MCP GUI / 档案桥：让 Agent 操作标签页、控件与档案管理页
+        self._agent_gui_bridge = None
+        try:
+            from gui_agent_bridge import DesktopGuiBackend
+            import mcp_service
+
+            self._agent_gui_bridge = DesktopGuiBackend(self)
+            mcp_service.set_gui_backend(self._agent_gui_bridge)
+        except Exception as exc:  # noqa: BLE001 - GUI 桥异常不影响主界面启动
+            print(f"[GUI桥] 初始化失败：{exc}")
 
         # 选项卡（图标为 Lucide 线性图标，颜色随亮/暗主题自适应，见 app_icons.py）
         self.tab_widget = QTabWidget()
@@ -4951,6 +5039,14 @@ class MainWindow(QMainWindow):
             self._gdw_test_placeholder, app_icons.load_icon("flask-conical"), "国网协议测试"
         )
         self.tab_widget.setTabVisible(self._gdw_test_tab_index, False)
+
+        # 协议0「南网协议测试」页（本地通信模块接口一致性/互换性用例库；注册表
+        # has_nw_local_test，仅协议0 可见；同样懒加载、创建即隐藏）
+        self._nw_local_test_placeholder = QWidget()
+        self._nw_local_test_tab_index = self.tab_widget.addTab(
+            self._nw_local_test_placeholder, app_icons.load_icon("flask-conical"), "南网协议测试"
+        )
+        self.tab_widget.setTabVisible(self._nw_local_test_tab_index, False)
 
         # 实时监控器页面（南网新一代(9)/国网新一代(10) 专用，默认隐藏）
         self.monitor_tab = RealtimeMonitorWidget()
@@ -6342,6 +6438,8 @@ class MainWindow(QMainWindow):
             self._ensure_dlt645_test_tab()
         elif index == getattr(self, "_gdw_test_tab_index", -1):
             self._ensure_gdw_test_tab()
+        elif index == getattr(self, "_nw_local_test_tab_index", -1):
+            self._ensure_nw_local_test_tab()
 
     def _ensure_frame_gen_tab(self):
         if hasattr(self, "frame_gen_tab"):
@@ -6627,6 +6725,26 @@ class MainWindow(QMainWindow):
         apply_chinese_context_menus(tab)
         return tab
 
+    def _ensure_nw_local_test_tab(self):
+        """懒加载创建「南网协议测试」页（仅协议0可见；复用共享串口）。"""
+        if hasattr(self, "nw_local_test_tab"):
+            return self.nw_local_test_tab
+        from nw_local_test_widget import NwLocalTestWidget
+
+        tab = NwLocalTestWidget(app_version=APP_VERSION)
+        self.nw_local_test_tab = tab
+        # 与其它协议测试页同一约定：端口/波特率只在顶部「串口配置」设置，
+        # 本页只订阅 raw_data_received、经 write_raw 发送，不自建句柄、不关端口。
+        tab.set_serial_worker(self.serial_worker)
+        tab.frame_to_single_parse.connect(self._send_frame_to_single_parse)
+        # 创建即按当前主题初始化（否则先选深色主题、后首次打开本页会留浅色面板）
+        tab.restyle_for_theme(self._is_dark_theme())
+        self._replace_lazy_tab(
+            self._nw_local_test_placeholder, self._nw_local_test_tab_index, tab
+        )
+        apply_chinese_context_menus(tab)
+        return tab
+
     def _gdw_sta_reset_provider(self, frame: bytes) -> bool:
         """流程测试的 STA 复位下发通道：优先走协议8「虚拟表」页的从站串口。
 
@@ -6890,6 +7008,12 @@ class MainWindow(QMainWindow):
         """菜单栏图标点击：协议选择 + 串口配置整行一起显示/隐藏。"""
         shown = self.topbar_toggle_btn.isChecked()
         self.top_bar_widget.setVisible(shown)
+        if shown:
+            # 顶栏折叠时首次 showEvent 里的协议组重排会跳过不可见子项：
+            # 展开后必须重新排版，否则协议下拉停在默认几何 (0,0,...,480)
+            # 盖住「当前协议」标签，界面表现为空白，手动重选协议才恢复。
+            self._reflow_proto_group()
+            QTimer.singleShot(0, self._reflow_proto_group)
         self._sync_topbar_toggle_btn()
         self._update_window_title()
         self._update_serial_statusbar()
@@ -7249,6 +7373,16 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_gdw_test_tab_index"):
             self.tab_widget.setTabVisible(
                 self._gdw_test_tab_index, spec.has_gdw_test)
+        # 协议0 南网本地接口一致性/互换性测试（注册表 has_nw_local_test）
+        if hasattr(self, "_nw_local_test_tab_index"):
+            self.tab_widget.setTabVisible(
+                self._nw_local_test_tab_index, spec.has_nw_local_test)
+            if not spec.has_nw_local_test and getattr(self, "nw_local_test_tab", None) is not None:
+                # 切走协议时立即停运行（停止在下一个 tick/当前回调内收口，不关共享串口）
+                try:
+                    self.nw_local_test_tab.on_protocol_hidden()
+                except Exception:  # noqa: BLE001
+                    pass
         # 档案管理 / 拓扑信息
         if hasattr(self, "_archive_tab_index"):
             self.tab_widget.setTabVisible(self._archive_tab_index, spec.has_archive)
@@ -11458,18 +11592,21 @@ class MainWindow(QMainWindow):
         # 再排，**第一帧绘制已经画好了**（下拉框停在默认几何 270x480、压在分组标题上），
         # 之后若没有布局/交互事件就不会再刷新 ⇒ 一直空白。同步排一次让首帧就是对的；
         # 后两轮兜底覆盖「show 后才改尺寸」（如最大化由窗口管理器在 showEvent 之后完成）。
-        if not getattr(self, "_proto_first_reflowed", False):
-            self._proto_first_reflowed = True
-            # 主题/字体在构造期可能还没生效：首帧前按**最终字体**重新拟合一次下拉宽度。
-            # 否则宽度停在构造期口径，重选协议时才被 _on_protocol_changed 重新拟合 ——
-            # 现场「启动协议选项白框，重选一次立刻正常」（用户 2026-12-15）。
-            try:
-                self._fit_combo_to_current(self.protocol_combo, min_w=120)
-            except Exception:
-                pass
-            self._reflow_proto_group()
-            QTimer.singleShot(0, self._reflow_proto_group)
-            QTimer.singleShot(120, self._reflow_proto_group)
+        # 每次 show 都重排（含从托盘恢复 / 顶栏由折叠转展开 / 最大化后重现）：
+        # 只在首次 show 做的话，若首次 show 时顶栏处于折叠态，隐藏子项会被
+        # FlowLayout 跳过，之后展开顶栏仍停在默认几何 → 协议选项空白。
+        self._proto_first_reflowed = True
+        # 主题/字体在构造期可能还没生效：首帧前按**最终字体**重新拟合一次下拉宽度。
+        # 否则宽度停在构造期口径，重选协议时才被 _on_protocol_changed 重新拟合 ——
+        # 现场「启动协议选项白框，重选一次立刻正常」（用户 2026-12-15）。
+        try:
+            self._fit_combo_to_current(self.protocol_combo, min_w=120)
+        except Exception:
+            pass
+        self._reflow_proto_group()
+        QTimer.singleShot(0, self._reflow_proto_group)
+        QTimer.singleShot(120, self._reflow_proto_group)
+        QTimer.singleShot(320, self._reflow_proto_group)
         # 显示后按最终标题栏宽度重算协议名居中（构造期 width 可能还不是最终值；
         # Windows 可能在 show 时微调边框/按钮区，resizeEvent 未必触发）
         QTimer.singleShot(0, self._update_window_title)
@@ -11611,6 +11748,19 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
             self._agent_serial_bridge = None
+        gui_bridge = getattr(self, "_agent_gui_bridge", None)
+        if gui_bridge is not None:
+            try:
+                gui_bridge.shutdown()
+            except Exception:
+                pass
+            try:
+                import mcp_service
+
+                mcp_service.reset_gui_backend(gui_bridge)
+            except Exception:
+                pass
+            self._agent_gui_bridge = None
         sw = getattr(self, "serial_worker", None)
         if sw is not None:
             try:
@@ -11696,6 +11846,14 @@ class MainWindow(QMainWindow):
         if gdw_test_tab is not None:
             try:
                 gdw_test_tab.cleanup()
+            except Exception:
+                pass
+
+        # 6i) 南网协议测试页：停运行/定时器 + 断串口信号 + 落盘（不关共享串口）
+        nw_local_test_tab = getattr(self, "nw_local_test_tab", None)
+        if nw_local_test_tab is not None:
+            try:
+                nw_local_test_tab.cleanup()
             except Exception:
                 pass
 
@@ -16820,6 +16978,11 @@ class MainWindow(QMainWindow):
         if getattr(self, "gdw_test_tab", None) is not None:
             try:
                 self.gdw_test_tab.restyle_for_theme(self._is_dark_theme())
+            except RuntimeError:
+                pass
+        if getattr(self, "nw_local_test_tab", None) is not None:
+            try:
+                self.nw_local_test_tab.restyle_for_theme(self._is_dark_theme())
             except RuntimeError:
                 pass
         if getattr(self, "topology_tab", None) is not None:

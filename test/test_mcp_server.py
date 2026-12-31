@@ -13,7 +13,7 @@
   [8] generate_frame 闭环：九协议组帧 → 自动回读自检 status=成功 → parse_frame 再解析成功
   [9] replace_frame_address：645 改表地址并重算校验（校验器通过）、不支持协议可读报错
   [10] lookup_dictionary：645 DI / 698 OI / 南网上行 DI
-  [11] MCP 接线：mcp_server 注册 33 个工具、--list-tools 子进程输出可解析
+  [11] MCP 接线：mcp_server 注册 54 个工具、--list-tools 子进程输出可解析
 
 运行: python test/test_mcp_server.py
 """
@@ -269,7 +269,7 @@ def test_validate():
 # ── [7] 命令清单 / 字段 schema ────────────────────────────────────────
 def test_commands_and_schema():
     print("== [7] list_frame_commands / get_frame_command_schema ==")
-    expect_counts = {0: 97, 6: 33, 7: 103, 8: 9, 9: 26, 12: 13, 13: 6, 14: 13, 15: 8}
+    expect_counts = {0: 97, 6: 33, 7: 104, 8: 9, 9: 26, 12: 13, 13: 6, 14: 13, 15: 8}
     for idx, cnt in expect_counts.items():
         r = S.list_frame_commands(idx)
         check(f"[{idx}] 命令清单 {cnt} 条", r["ok"] and r["command_count"] == cnt,
@@ -469,6 +469,13 @@ def test_mcp_wiring():
         "evaluate_verdict", "check_test_step",
         "serial_list_ports", "serial_status", "serial_open", "serial_send",
         "serial_read", "serial_close",
+        "gui_get_state", "gui_list_tabs", "gui_select_tab", "gui_list_widgets",
+        "gui_inspect_widget", "gui_click", "gui_set_value", "gui_set_protocol",
+        "gui_screenshot",
+        "archive_get_state", "archive_get_log", "archive_set_config",
+        "archive_add_meter", "archive_delete_meters", "archive_select_rows",
+        "archive_get_copy_items", "archive_set_copy_items",
+        "archive_export", "archive_import", "archive_action", "archive_wait_idle",
         "diagnose_frame", "search_protocol_docs", "get_doc_section",
         "list_evolution_assets", "propose_overlay", "validate_overlay",
         "promote_overlay", "propose_parser_plugin", "validate_parser_plugin",
@@ -478,7 +485,7 @@ def test_mcp_wiring():
     if mcp_obj is None:
         # fastmcp 未安装：mcp_server 仍可导入（供 agent_core 内省工具），只验证函数清单
         names = sorted(mcp_server._DIRECT_CALLS.keys())
-        check("注册 33 个 MCP 工具（无 fastmcp 回退）", names == expected, str(names))
+        check("注册 54 个 MCP 工具（无 fastmcp 回退）", names == expected, str(names))
         parse_tool = mcp_server._DIRECT_CALLS.get("parse_frame")
         params = inspect.signature(parse_tool).parameters if parse_tool else {}
         check("parse_frame 有 inputSchema 且含 frame_hex", "frame_hex" in params, str(list(params)))
@@ -487,7 +494,7 @@ def test_mcp_wiring():
     else:
         tools = asyncio.run(mcp_obj.get_tools())
         names = sorted(tools.keys()) if isinstance(tools, dict) else sorted(getattr(t, "name", str(t)) for t in tools)
-        check("注册 33 个 MCP 工具", names == expected, str(names))
+        check("注册 54 个 MCP 工具", names == expected, str(names))
 
         # 工具 schema 带参数说明（客户端据此生成入参）
         parse_tool = tools["parse_frame"] if isinstance(tools, dict) else next(t for t in tools if t.name == "parse_frame")
@@ -512,7 +519,7 @@ def test_mcp_wiring():
             ok = False
     check("--list-tools 输出可解析 JSON", ok and isinstance(data, dict), proc.stdout[:100] + proc.stderr[:200])
     if ok and data:
-        check("--list-tools 列出 33 个工具", data.get("tools") == expected, str(data.get("tools")))
+        check("--list-tools 列出 54 个工具", data.get("tools") == expected, str(data.get("tools")))
 
     # 命令行 --call
     proc = subprocess.run(
@@ -884,7 +891,7 @@ def test_skill_markdown_rule():
     check("要求不要把原始 JSON 整段贴给用户", "不要整段贴 JSON" in text)
     check("校验/判决/组帧都有展示约定",
           "| 校验项 | 结果 | 期望 | 实际 | 说明 |" in text and "`text` 代码块" in text and "passed=null" in text)
-    check("工具数已同步为 33 个", "33 个 MCP 工具" in text or "33 个工具" in text)
+    check("工具数已同步为 54 个", "54 个 MCP 工具" in text or "54 个工具" in text)
     for plat in (".claude", ".codex", ".kilocode", ".lingma", ".omp", ".opencode",
                  ".qoder", ".reasonix", ".trae", ".zcode"):
         copy = os.path.join(root, plat, "skills", "nanwang-mcp", "SKILL.md")
@@ -910,7 +917,7 @@ def test_compiled_entry():
     check("main_gui.py --mcp --list-tools 输出可解析 JSON", ok and isinstance(data, dict),
           proc.stdout[:120] + proc.stderr[:200])
     if ok and isinstance(data, dict):
-        check("main_gui.py --mcp 列出 33 个工具", len(data.get("tools", [])) == 33, str(data.get("tools")))
+        check("main_gui.py --mcp 列出 54 个工具", len(data.get("tools", [])) == 54, str(data.get("tools")))
 
     import pyinstaller_meta as pm
 

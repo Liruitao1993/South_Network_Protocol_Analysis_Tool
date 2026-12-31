@@ -1,0 +1,119 @@
+{
+  "afn": "06",
+  "title": "AFN06 请求信息",
+  "suite": "csg-local-interface-baseline",
+  "cases": [
+    {
+      "id": "CSG-LI-0601",
+      "name": "时间应答",
+      "legacy": "timeTest",
+      "order": 1,
+      "group": "AFN06 请求信息",
+      "ref": "协议表6-2 E8 06 06 01（请求集中器时间）；握手用复位硬件 E8 02 01 01",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "请求应答",
+        "多步"
+      ],
+      "depends_on": [],
+      "summary": "复位硬件后等待模块主动请求集中器时间（E8 06 06 01，窗口 time_request_timeout_ms，默认 30 秒），用本机当前时间（或参数档固定时间）组帧应答；验证请求帧结构与应答序列号回显。复位确认帧若到达则校验，未到达不阻断等待时间请求。",
+      "note": "现场设备复位后可能先上报运行模式/请求时间、确认帧迟到或缺失；复位确认改为可选等待，时间请求等待期间用完整 30 秒窗口，对等待开始前已到达的请求做回溯匹配。旧用例硬编码 2025-03-18 的时间应答，迁移后默认用当前时间，也可在测试参数中固定 test_time 复现。",
+      "params": [
+        "time_request_timeout_ms",
+        "test_time"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020101",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "init_req",
+          "label": "发送：复位硬件（触发模块时间请求）"
+        },
+        {
+          "op": "wait",
+          "label": "等待复位确认（可选：设备可能不回确认而直接上报/请求）",
+          "match": {
+            "reply_to": "init_req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "optional": true,
+          "save": "init_ack"
+        },
+        {
+          "op": "assert",
+          "on": "init_ack",
+          "optional": true,
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "init_req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        },
+        {
+          "op": "wait",
+          "label": "等待模块请求集中器时间（E8 06 06 01）",
+          "match": {
+            "dir": 1,
+            "prm": 1,
+            "afn": 6,
+            "di": "E8060601"
+          },
+          "timeout_ms": "{time_request_timeout_ms}",
+          "save": "time_req"
+        },
+        {
+          "op": "assert",
+          "on": "time_req",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "control",
+              "dir": 1,
+              "prm": 1
+            },
+            {
+              "check": "afn_is",
+              "value": 6
+            },
+            {
+              "check": "di_is",
+              "value": "E8060601"
+            },
+            {
+              "check": "decodes"
+            }
+          ]
+        },
+        {
+          "op": "reply",
+          "frame": {
+            "di": "E8060601",
+            "dir": 0,
+            "prm": 0,
+            "seq_from": "time_req",
+            "time_payload": true
+          },
+          "label": "应答：集中器时间"
+        }
+      ]
+    }
+  ]
+}

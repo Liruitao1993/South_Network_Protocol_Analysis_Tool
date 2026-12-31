@@ -176,6 +176,12 @@ DATAS = [
     ('CSG_UPLINK_command.json', '.'),  # 协议14 预设命令种子数据
     ('gdw_custom_afn.json', '.'),
     ('meter_sim_data.json', '.'),  # 虚拟表（698.45 从站模拟器）档案种子数据
+    ('nw_local_test/cases/afn01.json', 'nw_local_test/cases'),  # 南网本地接口测试用例库
+    ('nw_local_test/cases/afn02.json', 'nw_local_test/cases'),
+    ('nw_local_test/cases/afn03.json', 'nw_local_test/cases'),
+    ('nw_local_test/cases/afn04.json', 'nw_local_test/cases'),
+    ('nw_local_test/cases/afn06.json', 'nw_local_test/cases'),
+    ('nw_local_test/cases/afn07.json', 'nw_local_test/cases'),
     ('icons', 'icons'),
     ('agent_skills', 'agent_skills'),  # 内置 Agent 技能（SKILL.md）
     ('app_icon.ico', '.'),  # 运行时窗口/托盘图标（frozen 下 _MEIPASS 必备，否则静默无图标）
@@ -317,6 +323,8 @@ HIDDENIMPORTS = [
     'serial_worker',
     'serial_service',  # 串口控制纯逻辑（main_gui/mcp_service 函数级 import）
     'serial_agent_bridge',  # 桌面串口桥（main_gui 函数级 import）
+    'gui_agent_bridge',     # 桌面 GUI / 档案 Agent 桥（main_gui 函数级 import）
+    'archive_agent',        # 档案管理页 Agent 语义操作层（gui_agent_bridge 导入）
     'meter_sim_widget',  # 虚拟表 tab（698.45 从站模拟器）
     'meter_sim',
     'meter_sim.archive',
@@ -344,6 +352,15 @@ HIDDENIMPORTS = [
     'dlt645_test_widget',  # 645 协议测试页（main_gui 函数级 import）
     'dlt645_test_core',  # 645 协议测试纯逻辑（widget 函数级 import）
     'production_testbench_widget',
+    # 南网本地接口一致性/互换性测试（main_gui 函数级惰性 import，静态分析扫不到）
+    'nw_local_test_widget',
+    'nw_local_test',
+    'nw_local_test.models',
+    'nw_local_test.catalog',
+    'nw_local_test.frames',
+    'nw_local_test.assertions',
+    'nw_local_test.engine',
+    'nw_local_test.report',
     # 可选依赖
     'crcmod',
     'serial',

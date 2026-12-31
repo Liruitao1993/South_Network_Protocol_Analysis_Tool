@@ -292,6 +292,42 @@ def main():
     )
     win7.close()
 
+    section("[9] 顶栏折叠启动后展开：协议下拉必须重新排版（不能停在默认几何）")
+    # 现场（1.26.54 用户反馈，v1.26.54 截图）：上次退出时顶栏折叠 → 启动时
+    # showEvent 里顶栏隐藏，FlowLayout 跳过全部不可见子项，协议下拉停在默认
+    # 几何 (0,0,270x480) 盖住「当前协议」标签；展开顶栏后不重排 → 一片空白，
+    # 手动重选协议才恢复。修复：_toggle_top_bar 展开时同步重排 + showEvent 每次重排。
+    win8 = main_gui.MainWindow()
+    win8.topbar_toggle_btn.setChecked(False)
+    win8.top_bar_widget.setVisible(False)
+    win8.resize(1400, 900)
+    win8.show()
+    app.processEvents()
+    win8.topbar_toggle_btn.setChecked(True)
+    win8._toggle_top_bar()
+    geo8 = win8.protocol_combo.geometry()
+    check(
+        "展开顶栏后协议下拉跳出默认几何",
+        (geo8.x(), geo8.y(), geo8.width(), geo8.height()) != (0, 0, 270, 480)
+        and geo8.height() < 60,
+        f"combo={geo8.getRect()}",
+    )
+    check(
+        "展开顶栏后协议下拉在标签右侧（不盖住「当前协议」）",
+        geo8.x() >= 65,
+        f"x={geo8.x()}",
+    )
+    clipped8, detail8 = combo_clipped(win8)
+    check("展开顶栏后协议下拉不被裁剪", not clipped8, detail8)
+    # 从隐藏再显示（托盘恢复 / 最小化恢复）也走每次 showEvent 重排
+    win8.hide()
+    win8.resize(1200, 800)
+    win8.show()
+    app.processEvents()
+    clipped8b, detail8b = combo_clipped(win8)
+    check("隐藏后重新显示协议下拉仍不被裁剪", not clipped8b, detail8b)
+    win8.close()
+
     print()
     print("=" * 64)
     if FAIL:

@@ -37,6 +37,10 @@ from dlt645_data_codec import FUNC_NAMES, decode_err, decode_value
 from dlt645_frame_schema import REQ, build_di_fields, get_command
 from dlt645_pv_wireless import WIRELESS_DI_MAP, parse_wireless_di as _parse_wireless_di
 from dlt645_pv_wireless_frame import REQ_WITH_PAYLOAD_DI, wireless_di_info
+from dlt645_topology_ext import (
+    TOPOLOGY_DI_MAP, build_topology_fields, is_topology_di,
+    parse_topology_di,
+)
 from testpage_render import format_table_rows
 
 #: 结果枚举（信息表「结果」列）
@@ -112,6 +116,7 @@ _DI3_NAMES: Tuple[Tuple[str, str], ...] = (
     ("05", "结算日电能"),
     ("06", "记录"),
     ("07", "冻结次数"),
+    ("09", "拓扑识别（扩展）"),
     ("FF", "LME 自定义"),
 )
 
@@ -196,7 +201,9 @@ def _load_merged() -> Dict[str, dict]:
         if isinstance(di_map, dict) and di_map:
             base = di_map
             break
-    return pv.merge_pv_di_map(base)
+    from dlt645_topology_ext import merge_topology_di_map
+
+    return merge_topology_di_map(pv.merge_pv_di_map(base))
 
 
 def di_info(di: str) -> Dict[str, object]:
@@ -252,6 +259,8 @@ def _sub_name(di3: str, di2: str) -> str:
             return f"上{month}月电能"
     if di3 == "05":
         return _settle_bucket_label(di2)
+    if di3 == "09" and di2 == "08":
+        return "拓扑信号发送 / 识别结果记录"
     if di2 == "E6":
         return _PV_SUB_NAMES.get(di3, "光伏扩展")
     return f"{di2} 类"
@@ -497,12 +506,13 @@ def read_request_fields(di: str) -> List[dict]:
     """读请求需要携带数据域时返回字段定义（否则空列表）。
 
     - `02EB0000` 光伏逆变器数据转发：DI + 波特率Z + 校验C + 超时T(BCD) + 转发数据；
-    - `FF00DD01` LME 查询：DI + 条目列表。
+    - `FF00DD01` LME 查询：DI + 条目列表；
+    - 拓扑识别 `09080018` 读取识别结果记录：DI + 数量1 + 起始序号2 + 起始时间6。
     字段名/编码全部来自 `dlt645_frame_schema.build_di_fields`（与组帧页同源）。
     """
     key = _di(di)
-    if key in READ_PAYLOAD_DI:
-        return list(build_di_fields(key))
+    if key in READ_PAYLOAD_DI or is_topology_di(key):
+        return list(build_di_fields(key, "req", 0x11))
     return []
 
 
@@ -570,7 +580,7 @@ def _di(di: str) -> str:
 
 def write_fields(di: str) -> List[dict]:
     """写数据页的动态字段（按 DI 的 data_type 掩码生成；与协议组帧页同源）。"""
-    return list(build_di_fields(_di(di)))
+    return list(build_di_fields(_di(di), "req", 0x14))
 
 
 def length_warning(di: str, field_values: Dict[str, object]) -> str:
@@ -664,9 +674,34 @@ def _wireless_value_text(parsed: dict) -> str:
     return "；".join(pairs[:3])
 
 
-def _read_value_text(parsed: dict) -> str:
-    """读应答的取值文本：无线手册 DI 走无线解码，其余按 DI 的 data_type 解码。"""
+def _topology_value_text(parsed: dict) -> str:
+    """拓扑识别扩展 DI 的应答摘要：取解析器前几个非标题字段的解析值。"""
     di = str(parsed.get("di_code") or "")
+    data = parsed.get("data") or b""
+    if not di or not data:
+        return ""
+    try:
+        rows, _name = parse_topology_di(di, int(parsed.get("control") or 0), data)
+    except Exception:
+        return ""
+    pairs: List[str] = []
+    for row in rows or ():
+        label = str(row[0]).strip(" └")
+        if not label or "数据块" in label:
+            continue
+        value = str(row[2] or "").strip()
+        if value and value not in ("无（读请求）", "（无）"):
+            pairs.append(f"{label}={value}")
+    return "；".join(pairs[:4])
+
+
+def _read_value_text(parsed: dict) -> str:
+    """读应答的取值文本：扩展 DI 走专用解码，其余按 DI 的 data_type 解码。"""
+    di = str(parsed.get("di_code") or "")
+    if di and is_topology_di(di):
+        text = _topology_value_text(parsed)
+        if text:
+            return text
     if di and wireless_di_info(di):
         text = _wireless_value_text(parsed)
         if text:

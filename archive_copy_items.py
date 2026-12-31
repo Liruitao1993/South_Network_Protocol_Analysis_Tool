@@ -307,7 +307,23 @@ def enabled_items(items: Optional[List[Dict[str, str]]] = None) -> List[Dict[str
     return [it for it in src if str(it.get("enabled", "1")) == "1"]
 # ── 内层报文构造 ─────────────────────────────────────────────────────────
 def build_645_read(addr: str, di: str) -> bytes:
-    """645-2007 读数据帧（DI 低字节在前 +0x33 加扰）"""
+    """645-2007 读数据帧（DI 低字节在前 +0x33 加扰）。
+
+    拓扑识别扩展 DI 09080018「读取识别结果记录」的读请求需要带 9 字节参数
+    （数量 1 + 起始序号 2 + 起始时间 6），统一交给 645 组帧 schema 生成；
+    其余 DI 保持原逐字节口径不变。
+    """
+    key = str(di or "").strip().upper()
+    from dlt645_topology_ext import is_topology_di, topology_req_has_payload
+
+    if is_topology_di(key) and topology_req_has_payload(key):
+        from dlt645_frame_gen import DLT645FrameGenerator
+        from dlt645_frame_schema import build_di_fields
+
+        fv = {"数据标识 DI": key}
+        for spec in build_di_fields(key, "req", 0x11):
+            fv[str(spec["name"])] = str(spec.get("default", ""))
+        return DLT645FrameGenerator().generate_frame(("req", 0x11), fv, addr)
     di_bytes = bytes.fromhex(di)[::-1]
     scrambled = bytes((b + 0x33) & 0xFF for b in di_bytes)
     head = b"\x68" + _addr_bytes(addr) + b"\x68\x11\x04" + scrambled

@@ -41,6 +41,15 @@ from dlt645_pv_wireless_frame import (
     wireless_di_info,
     wireless_request_extra,
 )
+from dlt645_topology_ext import (
+    build_topology_fields,
+    build_topology_payload,
+    is_topology_di,
+    topology_di_info,
+    topology_req_has_payload,
+    topology_request_extra,
+    topology_write_no_auth,
+)
 
 REQ, RSP, ERR = "req", "rsp", "err"
 
@@ -343,6 +352,9 @@ def get_di_info(di_code: str) -> Dict:
     :func:`dlt645_pv_wireless_frame.wireless_di_info` 给出 —— 否则 ``04E60001``
     会命中附件1 的旧口径（长度列 16），与本手册的 ``1+6×M`` 冲突并误报长度。
     """
+    tp = topology_di_info(di_code)
+    if tp is not None:
+        return tp
     wl = wireless_di_info(di_code)
     if wl is not None:
         return wl
@@ -377,7 +389,8 @@ def _is_multivalue_dt(dt: str) -> bool:
     return "|" in dt
 
 
-def build_di_fields(di_code: str) -> List[Dict]:
+def build_di_fields(di_code: str, direction: Optional[str] = None,
+                    func: Optional[int] = None) -> List[Dict]:
     """按 DI 的 data_type 掩码推导数据值字段模板（混合式的核心）。
 
     - 数值掩码（XXXXXX.XX 等）→ 十进制输入框，提示带位数/小数点/单位
@@ -386,6 +399,9 @@ def build_di_fields(di_code: str) -> List[Dict]:
     - 空掩码（length=0）→ 无数据域，返回空列表
     - 未识别掩码 → 回退裸 hex 并标注
     """
+    tp = build_topology_fields(di_code, direction, func)
+    if tp is not None:
+        return tp       # 拓扑识别扩展 DI：字段模板由 dlt645_topology_ext 提供
     wl = build_wireless_fields(di_code)
     if wl is not None:
         return wl       # 本手册扩展 DI：字段模板由 dlt645_pv_wireless_frame 提供
@@ -534,12 +550,16 @@ def _value_or_raw(fv: Dict, di_code: str, raw_key: str) -> bytes:
     return b""
 
 
-def _value_bytes(fv: Dict, di_code: str, raw_key: str) -> bytes:
-    """DI 之后的数据字节：本手册扩展 DI 走专用编码，其余走掩码/裸 hex。
+def _value_bytes(fv: Dict, di_code: str, raw_key: str,
+                 direction: Optional[str] = None,
+                 func: Optional[int] = None) -> bytes:
+    """DI 之后的数据字节：扩展 DI 走专用编码，其余走掩码/裸 hex。
 
-    无线 DI 的 ``data_type``（如 ``Z|C|T|DATA``）含 ``|``，会被
-    :func:`_is_multivalue_dt` 判成多值块而落到裸 hex 分支；所以必须先分派。
+    无线/拓扑 DI 的 ``data_type`` 非数值掩码，会被通用分支误判，所以必须先分派。
     """
+    tp = build_topology_payload(di_code, fv, direction, func)
+    if tp is not None:
+        return tp
     wl = build_wireless_payload(di_code, fv)
     if wl is not None:
         return wl
@@ -556,11 +576,11 @@ def build_data(cmd_key, fv: Dict) -> bytes:
     if direction == RSP:
         if func in (0x11, 0x12):
             di_b, di_code = _di_payload(fv)
-            return di_b + _value_bytes(fv, di_code, "数据值(裸hex)")
+            return di_b + _value_bytes(fv, di_code, "数据值(裸hex)", direction, func)
         if func == 0x06:
             # 主动上报（C=86H）：数据域 = DI + DATA，L=04H+m（手册 §4.1.2）
             di_b, di_code = _di_payload(fv)
-            return di_b + _value_bytes(fv, di_code, "数据值(裸hex)")
+            return di_b + _value_bytes(fv, di_code, "数据值(裸hex)", direction, func)
         if func == 0x1E:
             # 在网状态确认应答（C=9EH）：L=00H（手册 §4.3.1）
             return b""
@@ -576,6 +596,10 @@ def build_data(cmd_key, fv: Dict) -> bytes:
         di_b, di_code = _di_payload(fv)
         if di_code == "FF00DD01":
             return di_b + _build_lme_query_payload(fv)
+        tp_extra = topology_request_extra(di_code, fv)
+        if tp_extra is not None:
+            # 拓扑识别：09080018 读请求带 9 字节参数，其余只带 DI
+            return di_b + tp_extra
         extra = wireless_request_extra(di_code, fv)
         if extra:
             # 02EB0000 数据转发请求：数据域 = DI + Z + C + T + DATA（手册 §4.1.3）
@@ -595,9 +619,15 @@ def build_data(cmd_key, fv: Dict) -> bytes:
         return b""
     if func == 0x14:
         di_b, di_code = _di_payload(fv)
+        if is_topology_di(di_code) and topology_write_no_auth(di_code):
+            # 09080109 设置特征信号发送指令：数据域 = DI + 参数，**无密码/操作者代码**
+            payload = build_topology_payload(di_code, fv, direction, func)
+            if not payload:
+                raise ValueError("写数据命令必须填写设置特征信号发送参数")
+            return di_b + payload
         # 本手册扩展 DI（无线模组接口 V1.6）走专用编码器；其余仍是「写入数据/裸 hex」
         # —— 与应答侧 `_value_bytes` 同一分派，否则 04900105 这类写数据组不出来。
-        payload = _value_bytes(fv, di_code, "写入数据(裸hex)")
+        payload = _value_bytes(fv, di_code, "写入数据(裸hex)", direction, func)
         if not payload:
             raise ValueError("写数据命令必须填写「写入数据」或「写入数据(裸hex)」")
         return pack_write_request(
@@ -689,6 +719,19 @@ def length_warning(cmd_key, fv: Dict) -> str:
     info = get_di_info(di_code)
     declared = info["length"]
     if not declared:
+        return ""
+    if is_topology_di(di_code):
+        try:
+            direction, func = _norm_key(cmd_key)
+            if direction == REQ and func in (0x11, 0x12) and not topology_req_has_payload(di_code):
+                return ""
+            tp_payload = build_topology_payload(di_code, fv, direction, func)
+            actual = len(tp_payload if tp_payload is not None else b"")
+        except Exception:
+            return ""
+        if actual != declared:
+            return (f"提示：{info['name'] or di_code} 声明数据长度 {declared} 字节，"
+                    f"当前填写 {actual} 字节（仍可生成，请自行确认）")
         return ""
     is_wl = build_wireless_fields(di_code) is not None
     try:

@@ -1,46 +1,7 @@
 [
   {
-    "meter_id": "001020108633",
-    "module_id": "001020108633",
-    "comm_type": "电力载波",
-    "protocol": "-",
-    "phase": "-",
-    "meter_type": "电能表",
-    "remark": "",
-    "status": "在线",
-    "relay": null,
-    "signal": null,
-    "extra": ""
-  },
-  {
-    "meter_id": "000000000021",
-    "module_id": "000000000021",
-    "comm_type": "电力载波",
-    "protocol": "-",
-    "phase": "-",
-    "meter_type": "电能表",
-    "remark": "",
-    "status": "在线",
-    "relay": null,
-    "signal": null,
-    "extra": ""
-  },
-  {
-    "meter_id": "042111990943",
-    "module_id": "042111990943",
-    "comm_type": "电力载波",
-    "protocol": "-",
-    "phase": "-",
-    "meter_type": "电能表",
-    "remark": "",
-    "status": "在线",
-    "relay": null,
-    "signal": null,
-    "extra": ""
-  },
-  {
-    "meter_id": "211101894647",
-    "module_id": "211101894647",
+    "meter_id": "010203040506",
+    "module_id": "010203040506",
     "comm_type": "电力载波",
     "protocol": "-",
     "phase": "-",

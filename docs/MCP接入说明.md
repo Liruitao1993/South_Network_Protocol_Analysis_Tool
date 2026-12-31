@@ -15,7 +15,7 @@ Dify / 自研 Agent 等任何 MCP 客户端都能直接接入，由 AI 完成报
 | `scripts/install_mcp.py` | 一键把 MCP 写进 Claude Desktop / Cursor / Claude Code / Codex 配置（或任意 JSON） |
 | `test/test_mcp_server.py` | 回归测试（278 项，独立脚本） |
 | `mcp_config.example.json` | MCP 客户端配置示例（stdio） |
-| `.agents/skills/nanwang-mcp/SKILL.md`（同步于 `.claude/skills/`、`.codex/skills/`、Alma `~/.config/alma/skills/`） | 给 AI Agent 的技能说明：安装、配置、33 个工具用法与工作流 |
+| `.agents/skills/nanwang-mcp/SKILL.md`（同步于 `.claude/skills/`、`.codex/skills/`、Alma `~/.config/alma/skills/`） | 给 AI Agent 的技能说明：安装、配置、54 个工具用法与工作流 |
 
 ---
 
@@ -186,7 +186,7 @@ start "" "C:\Program Files\南网协议解析工具\协议解析工具.exe" --mc
 
 ---
 
-## 4. MCP 工具一览（共 33 个）
+## 4. MCP 工具一览（共 54 个）
 
 失败一律返回 `{"ok": false, "error": "..."}`，不抛异常。
 
@@ -214,6 +214,27 @@ start "" "C:\Program Files\南网协议解析工具\协议解析工具.exe" --mc
 | `serial_send` | 向已打开串口发送 hex 报文并等待完整应答帧（默认 3000ms，收全即返回），按协议分帧并直接解析响应 | `frame_hex`、`protocol`、`wait_ms`(默认 3000)、`quiet_ms`(默认 300)、`parse_response`、`include_rows`、`max_rows`(默认 40) |
 | `serial_read` | 读取串口已到达 / 等待到达的数据，按协议分帧并可直接解析 | `timeout_ms`、`protocol`、`parse_response`、`include_rows`、`max_rows` |
 | `serial_close` | 关闭串口（未打开时幂等成功） | — |
+| `gui_get_state` | 桌面主窗口状态（当前标签页/协议/串口/弹窗） | — |
+| `gui_list_tabs` | 列出可见标签页 | — |
+| `gui_select_tab` | 切换标签页（索引/标题，如 `档案管理`） | `tab` |
+| `gui_list_widgets` | 控件树快照，返回带 `ref` 的控件（DevTools 风格） | `tab`、`scope`(tab/window/dialog/dialogs)、`include_hidden`、`filter`、`limit` |
+| `gui_inspect_widget` | 查看单个控件详情 | `ref` |
+| `gui_click` | 点击按钮/复选框/单选框（异步排期，不卡弹窗） | `target`(ref / objectName / `text:文字`)、`wait_ms` |
+| `gui_set_value` | 改输入框/文本框/下拉框/复选框/数字框 | `target`、`value` |
+| `gui_set_protocol` | 切换主窗口协议 | `protocol` |
+| `gui_screenshot` | 截取主窗口 PNG（默认工作区 agent_screenshots/） | `path` |
+| `archive_get_state` | 读档案管理页状态（配置/表格行/运行态/统计） | `include_rows`、`log_tail`、`max_rows` |
+| `archive_get_log` | 读档案页操作日志尾部 | `limit` |
+| `archive_set_config` | 改协议模式/南网与国网帧参数/抄读次数/超时 | `protocol_mode`、`src_addr`、`dst_addr`、`dir`、`prm`、`add`、`gdw_*`、`copy_count`、`timeout_ms` |
+| `archive_add_meter` | 向档案表格加电表（不弹窗） | `meter_id`、`protocol`、`phase`、`status`、`comm_type`、`meter_type` 等 |
+| `archive_delete_meters` | 删除表格行（不弹确认） | `indices`、`addresses`、`all_rows` |
+| `archive_select_rows` | 勾选/取消勾选表格行 | `indices`、`addresses`、`checked`、`all_rows`、`clear_first` |
+| `archive_get_copy_items` | 读抄读数据项（645/698/模块项及勾选） | — |
+| `archive_set_copy_items` | 改抄读数据项/勾选集合 | `enabled`、`items`、`replace` |
+| `archive_export` | 导出档案 JSON（不弹文件框） | `path` |
+| `archive_import` | 导入档案 JSON（覆盖当前表格） | `path` |
+| `archive_action` | 执行档案页按钮动作 | `action`: add_nodes/delete_nodes/init_archive/query_node_count/query_node_info/query_version/query_version_detail/copy_test/concurrent_copy/add_task/init_task/start_task/pause_task/stop_copy/clear_records/clear_table |
+| `archive_wait_idle` | 等抄读/版本查询/节点查询结束 | `timeout_ms`、`poll_ms` |
 | `diagnose_frame` | 解析失败/未知字段诊断：状态、校验失败项、未解析字节区间、文档与现有资产 | `frame_hex`、`protocol`、`parse_level`、`include_rows`、`max_rows` |
 | `search_protocol_docs` | 检索本地协议文档（Markdown/txt） | `query`、`protocol`、`limit`、`rebuild`、`strict_protocol` |
 | `get_doc_section` | 读取协议文档指定章节 | `doc_path`、`heading`、`max_chars` |
@@ -352,6 +373,27 @@ def parse(frame_hex, protocol=0, parse_level=None, context=None):
 - 国网与南网链路层同形，`serial_send` / `serial_read` 处理国网设备时务必显式传 `protocol=7`，避免自动识别按南网 0 解析。
 - `serial_open` / `serial_send` / `serial_close` 属于写操作：桌面 Agent 在「询问」模式下会请求确认，「只读」模式拒绝；`serial_list_ports` / `serial_status` / `serial_read` 为只读。
 - 没有 `pyserial`、端口不存在/被占用、发送失败都会返回 `{ok:false,error:"可读中文原因"}`，不抛异常。
+
+### 4.1 桌面 GUI 自动化与档案管理页（Desktop GUI DevTools）
+
+> 仅在桌面端可用：内置 AI 助手标签页，或桌面 exe `--mcp` 启动的桌面进程。独立 `python mcp_server.py` 没有 Qt 界面，调用这些工具会返回 `{ok:false,error:"GUI 未连接…"}`。
+
+**通用 GUI（任意标签页）**
+
+1. `gui_get_state()` 看当前标签页/协议/串口/可见弹窗；`gui_list_tabs()` / `gui_select_tab("档案管理")` 切页；
+2. `gui_list_widgets(filter="关键词")` 取控件列表（每项带 `ref`、objectName、文本、值、是否可用/可见），
+   弹窗用 `gui_list_widgets(scope="dialogs")`；`gui_inspect_widget(ref)` 看详情；
+3. `gui_click(ref)`（或 objectName / `"text:按钮文字"`）点击按钮，`gui_set_value(ref, value)` 改输入/下拉/勾选；
+4. `gui_set_protocol(0/7/"南网"/"国网")` 切主协议，`gui_screenshot(path)` 截图。
+
+**档案管理页语义工具（推荐，不弹模态框）**
+
+1. `archive_action("clear_table")` → `archive_add_meter("010203040506")` 建表，或 `archive_import(path)`；`archive_select_rows(all_rows=True)` 勾选；
+2. `archive_set_config(copy_count=3, timeout_ms=5000)` 改配置；`archive_set_copy_items(enabled=["645_total_active"])` 选抄读项；
+3. `archive_action("add_task")`（南网：自动清旧任务→添加读帧→自动启动）或 `init_task/start_task/pause_task`、`query_node_count/query_node_info/query_version(_detail)`、`copy_test`/`concurrent_copy`（国网）；
+4. `archive_wait_idle(timeout_ms=60000)` 等结束，再 `archive_get_state()` 看 `rows[].result/content` 与 `copy_stats`，`archive_get_log()` 看收发日志；
+5. 随时 `archive_action("stop_copy")` 停止，`archive_export(path)` 导出。
+
 
 ---
 
@@ -525,7 +567,7 @@ MCP 暴露了方案的**读写**与**离线判定**；单次设备收发可用 �
   各协议组帧器，没有第二份协议实现。
 - **stdout 有横幅会不会影响协议？**
   不会：FastMCP 的横幅与日志写的是 stderr，stdout 只走 MCP 协议帧；想更干净可加 `--no-banner`。
-- **客户端里看不到这 33 个工具？**
+- **客户端里看不到这 54 个工具？**
   用 `python scripts/install_mcp.py --client <你的客户端> --print` 核对 `command`/`args` 是否为真实存在的
   python 与 `mcp_server.py` 绝对路径；确认已 `pip install "fastmcp>=2.0"`，再重启客户端。
 - **发给用户的编译版 exe 怎么接 MCP？**

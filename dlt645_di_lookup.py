@@ -17,6 +17,7 @@ from dlt645_pv_ext import merge_pv_di_map
 from dlt645_net_info_ext import merge_net_info_di_map
 from dlt645_sd_switch_ext import merge_switch_di_map
 from dlt645_south_curve_ext import merge_south_curve_di_map
+from dlt645_topology_ext import merge_topology_di_map
 
 
 
@@ -49,8 +50,8 @@ class DLT645DILookup:
         # （dlt645_net_info_ext.NET_INFO_DI_MAP）、量测开关扩展
         # （dlt645_sd_switch_ext.SWITCH_DI_MAP）与南网负荷曲线功率因数
         # （dlt645_south_curve_ext.SOUTH_CURVE_PF_DI_MAP）—— 与解析器同一份来源
-        standard_dis = merge_south_curve_di_map(merge_switch_di_map(
-            merge_net_info_di_map(merge_pv_di_map(standard_dis))))
+        standard_dis = merge_topology_di_map(merge_south_curve_di_map(merge_switch_di_map(
+            merge_net_info_di_map(merge_pv_di_map(standard_dis)))))
 
         # 加载自定义DI
         custom_dis = self._load_custom_di()

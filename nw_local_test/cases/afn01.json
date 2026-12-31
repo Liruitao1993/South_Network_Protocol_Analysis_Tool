@@ -1,0 +1,292 @@
+{
+  "afn": "01",
+  "title": "AFN01 初始化模块",
+  "suite": "csg-local-interface-baseline",
+  "cases": [
+    {
+      "id": "CSG-LI-0104",
+      "name": "硬件初始化",
+      "legacy": "yingjianchushihuaTest",
+      "order": 3,
+      "group": "AFN01 初始化模块",
+      "ref": "协议表6-2 E8 02 01 01（复位硬件）；复位后主动上报运行模式 E8 00 03 02",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "初始化",
+        "写操作",
+        "主动上报",
+        "多步"
+      ],
+      "depends_on": [],
+      "summary": "下发复位硬件命令后，在 mode_report_timeout_ms（默认 20 秒）窗口内等待模块主动上报的运行模式信息（AFN=03、DI=E8 00 03 02）并验证其帧合法性、控制域与关键业务字段；复位确认帧若到达则一并校验，设备只上报而不回确认时按可选断言处理（不误判失败）。",
+      "note": "现场设备复位后可能先上报运行模式、确认帧迟到或缺失（旧日志/联机实测均见 2 秒内等不到确认而 3 秒后才收到上报）。迁移后把复位确认改为可选等待，运行模式上报用完整的 mode_report_timeout_ms 窗口等待，并对等待开始前已到达的上报做用例内回溯匹配；旧用例的 20 秒等待与子串判定不再沿用。",
+      "params": [
+        "mode_report_timeout_ms"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020101",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：复位硬件"
+        },
+        {
+          "op": "wait",
+          "label": "等待复位确认（可选：设备可能直接上报运行模式而不回确认）",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "optional": true,
+          "save": "ack"
+        },
+        {
+          "op": "assert",
+          "on": "ack",
+          "optional": true,
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        },
+        {
+          "op": "wait",
+          "label": "等待模块主动上报运行模式信息（AFN=03 DI=E8 00 03 02）",
+          "match": {
+            "dir": 1,
+            "prm": 1,
+            "afn": 3,
+            "di": "E8000302"
+          },
+          "timeout_ms": "{mode_report_timeout_ms}",
+          "save": "mode_report"
+        },
+        {
+          "op": "assert",
+          "on": "mode_report",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "control",
+              "dir": 1,
+              "prm": 1
+            },
+            {
+              "check": "afn_is",
+              "value": 3
+            },
+            {
+              "check": "di_is",
+              "value": "E8000302"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "field_exists",
+              "path": "本地通信模式字"
+            },
+            {
+              "check": "field_exists",
+              "path": "最大支持的协议报文长度"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0101",
+      "name": "档案初始化",
+      "legacy": "danganchushihuaTest",
+      "order": 4,
+      "group": "AFN01 初始化模块",
+      "ref": "协议表6-2 E8 02 01 02（初始化档案）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "初始化",
+        "写操作"
+      ],
+      "summary": "下发初始化档案命令，模块应返回确认帧（AFN=00、DI=E8 01 00 01，含等待时间）；SEQ 应回显请求。",
+      "note": "",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020102",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：档案初始化"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0103",
+      "name": "任务初始化",
+      "legacy": "renwuchushihuaTest",
+      "order": 5,
+      "group": "AFN01 初始化模块",
+      "ref": "协议表6-2 E8 02 01 03（初始化任务）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "初始化",
+        "写操作"
+      ],
+      "summary": "下发初始化任务命令，模块应返回确认帧并回显 SEQ。",
+      "note": "",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020103",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：任务初始化"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0102",
+      "name": "初始化档案",
+      "legacy": "chushihuadanganTest",
+      "order": 10,
+      "group": "AFN01 初始化模块",
+      "ref": "协议表6-2 E8 02 01 02（初始化档案）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "初始化",
+        "写操作",
+        "重复项"
+      ],
+      "summary": "旧工程的重复档案初始化用例（与 CSG-LI-0101 同一 DI，SEQ 不同）；保留以确认重复下发时设备仍稳定确认。",
+      "note": "旧用例 danganchushihuaTest 与 chushihuadanganTest 请求同一 DI E8 02 01 02，属重复覆盖；保留为独立编号，后续评审可合并。",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020102",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：初始化档案"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

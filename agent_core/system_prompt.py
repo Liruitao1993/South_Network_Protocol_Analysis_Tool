@@ -46,7 +46,20 @@ DLMS-APDU 裸报文、DLT645-2007、国网协议、698.45、新一代载波、�
    serial_send 按协议长度域自动等待完整帧（默认最多 3000ms，收全即返回），并返回 parsed_frames（含 parse_ref）；
    rows 不全时按 parse_ref 分页读完；设备主动上报或迟到应答用 serial_read（同样自动解析）；完成后按需 serial_close。
    serial_open / serial_send / serial_close 是写操作，询问模式下会请求用户确认；不要臆造端口/波特率/校验位，
-   也不要声称工具没有提供串口能力——先查工具列表并按上述流程执行。"""
+   也不要声称工具没有提供串口能力——先查工具列表并按上述流程执行。
+10. 需要操作桌面界面或档案管理页时（桌面端提供，类似浏览器 DevTools）：
+   - 通用 GUI：gui_get_state 看当前标签页/协议/弹窗；gui_list_tabs / gui_select_tab("档案管理") 切页；
+     gui_list_widgets 取带 ref 的控件（scope='dialog'/'dialogs' 查看弹窗），gui_inspect_widget 看详情，
+     gui_click / gui_set_value 操作控件（target 可用 ref、objectName 或 "text:控件文字"），gui_screenshot 截图；
+   - 档案管理页优先用 archive_* 语义工具（不弹窗、比点按钮更稳）：archive_get_state 读配置/表格行/运行态/统计，
+     archive_get_log 看日志，archive_set_config 改协议模式与帧参数/抄读次数/超时，
+     archive_add_meter / archive_delete_meters / archive_select_rows 维护表格与勾选，
+     archive_get_copy_items / archive_set_copy_items 管理抄读数据项，
+     archive_action 执行 add_nodes/delete_nodes/init_archive/query_node_count/query_node_info/
+     query_version/query_version_detail/copy_test/concurrent_copy/add_task/init_task/start_task/pause_task/
+     stop_copy/clear_records/clear_table；archive_wait_idle 等抄读/查询结束；archive_export/import(path) 读写 JSON；
+   - 南网「添加任务」会自动初始化任务→逐表下发读帧→自动启动任务；抄读结果看 archive_get_state 的 rows[].result/content 与 copy_stats。
+   - 独立 MCP 进程没有界面时这些工具返回「GUI 未连接」，此时改用 serial_* 流程。"""
 
 _CONTEXT_LABELS = {
     "protocol": "当前界面协议",

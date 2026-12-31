@@ -140,6 +140,7 @@ class GDW10376Parser:
         },
         0xF0: {
             62: "查询CCO详细版本信息 (LME扩展)",
+            315: "查询CCO邻居节点通信质量信息",
         },
         0xF1: {
             1: "集中器主动并发抄表",
@@ -1979,6 +1980,63 @@ class GDW10376Parser:
                             table_data.append((f"    {sub_key}", "-", str(sub_val), "", base_offset + pos, base_offset + pos + entry_len - 1))
 
                         pos += entry_len
+
+            elif fn == 315:  # 查询CCO邻居节点通信质量信息（AI模组通信协议 V1.1 附录1）
+                from ai_module_neighbor import (
+                    NEIGHBOR_MAX_NODES, NEIGHBOR_NODE_LEN, parse_neighbor_quality,
+                )
+                if not is_upstream:
+                    table_data.append((
+                        "  说明", "-", "无数据单元",
+                        "查询CCO邻居节点通信质量信息（下行无数据单元）",
+                        base_offset, base_offset,
+                    ))
+                else:
+                    parsed = parse_neighbor_quality(data_bytes, address_big_endian=False)
+                    if not parsed:
+                        table_data.append((
+                            "  说明", "-", "数据单元为空",
+                            "上行应返回节点数量(1B)+n×邻居节点信息(12B/节点)",
+                            base_offset, base_offset + max(data_len - 1, 0),
+                        ))
+                    else:
+                        count = parsed["count"]
+                        count_desc = f"≤{NEIGHBOR_MAX_NODES}"
+                        if parsed["over_limit"]:
+                            count_desc += "；超过规范上限（仍按实际解析）"
+                        table_data.append((
+                            "  节点数量", f"0x{count:02X}", str(count), count_desc,
+                            base_offset, base_offset,
+                        ))
+                        for node in parsed["nodes"]:
+                            idx = node["index"]
+                            node_off = base_offset + node["offset"]
+                            table_data.append((
+                                f"  节点{idx}地址", node["address"], node["address"],
+                                "BCD编码，6字节，小端序", node_off, node_off + 5,
+                            ))
+                            for mi, metric in enumerate(node["metrics"]):
+                                metric_off = node_off + 6 + mi
+                                table_data.append((
+                                    f"  节点{idx}{metric['name']}", f"0x{metric['raw']}",
+                                    f"{metric['value']}%", metric["desc"],
+                                    metric_off, metric_off,
+                                ))
+                        if parsed["truncated"]:
+                            gap_off = base_offset + parsed["next_offset"]
+                            table_data.append((
+                                f"  节点{len(parsed['nodes']) + 1}", "-", "数据不足",
+                                f"需要{NEIGHBOR_NODE_LEN}字节，剩余{parsed['remaining']}字节（节点数量={count}）",
+                                gap_off, base_offset + data_len - 1,
+                            ))
+                        if parsed["trailing"]:
+                            trail = parsed["trailing"]
+                            trail_off = base_offset + parsed["next_offset"]
+                            table_data.append((
+                                "  剩余数据", ' '.join(f'{b:02X}' for b in trail),
+                                f"{len(trail)}字节", "节点数据之后的未使用字节",
+                                trail_off, trail_off + len(trail) - 1,
+                            ))
 
         # AFN=F1H 并发抄表
         elif afn == 0xF1:

@@ -14,9 +14,9 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QComboBox, QGroupBox, QScrollArea, QCheckBox, QMessageBox, QTextEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QSplitter, QDialog,
-    QStackedWidget
+    QStackedWidget, QDateTimeEdit
 )
-from PySide6.QtCore import Qt, QTimer, Signal, QRegularExpression
+from PySide6.QtCore import Qt, QTimer, Signal, QRegularExpression, QDateTime
 from PySide6.QtGui import QFont, QKeyEvent, QIntValidator, QRegularExpressionValidator
 
 from send_frame_lib import ProtocolFrameGenerator
@@ -43,6 +43,9 @@ from dlt645_frame_schema import (
 from dlt645_parser import DLT645Parser
 from dlt645_pv_wireless import WIRELESS_DI_MAP
 from dlt645_pv_wireless_frame import REQ_WITH_PAYLOAD_DI
+from dlt645_topology_ext import (
+    topology_req_has_payload, topology_write_no_auth, DI_SEND_SIGNAL,
+)
 from modular_iface_frame_gen import (
     CTRL_INFO,
     build_frame as modular_build_frame,
@@ -67,6 +70,10 @@ from yw645_parser import YW645Parser
 # =============================================================================
 # 通用字段模板类型定义
 # =============================================================================
+
+
+def is_topology_send_signal(di: str) -> bool:
+    return str(di or "").strip().upper() == DI_SEND_SIGNAL
 
 
 class CustomFieldTemplate:
@@ -2072,16 +2079,24 @@ class FrameGenWidget(QWidget):
             # 读请求（11H/12H）数据域仅 DI：丢弃通用值字段（避免展示被忽略的输入框），
             # 但保留 LME 查询请求的结构化条目字段（lme_entries）；
             # 写数据 14H / 读应答 91H·92H 的数据域才含值，按掩码推导字段
-            derived = build_di_fields(di) if di else []
+            derived = build_di_fields(di, key[0], key[1]) if di else []
             if key[0] == "req" and key[1] in (0x11, 0x12):
-                # 读请求数据域通常只含 DI；两个例外必须保留数据字段：
-                # LME 查询条目（FF00DD01）、本手册数据转发 02EB0000（带 Z+C+T+DATA）
-                keep_all = di in REQ_WITH_PAYLOAD_DI
+                # 读请求数据域通常只含 DI；例外必须保留数据字段：
+                # LME 查询条目（FF00DD01）、无线数据转发 02EB0000、
+                # 拓扑读取识别结果记录 09080018（9 字节请求参数）
+                keep_all = di in REQ_WITH_PAYLOAD_DI or topology_req_has_payload(di)
                 derived = [f for f in derived
                            if keep_all or f.get("type") == "lme_entries"]
+            extra_fields = [f for f in fields if f.get("type") not in
+                            ("di_value", "demand", "demand_time")]
+            if key[0] == "req" and key[1] == 0x14 and topology_write_no_auth(di):
+                # 09080109 设置特征信号发送指令无需密码/操作者代码
+                extra_fields = [
+                    f for f in extra_fields
+                    if not str(f.get("name", "")).startswith(("密码权限", "密码 P0P1P2", "操作者代码"))
+                ]
             # schema 里的通用值字段被掩码推导出的专用字段取代（裸 hex 兜底保留）
-            fields = derived + [f for f in fields if f.get("type") not in
-                                ("di_value", "demand", "demand_time")]
+            fields = derived + extra_fields
         else:
             self.dlt645_di_info.setText("")
         for f in fields:
@@ -2090,8 +2105,48 @@ class FrameGenWidget(QWidget):
             lab = QLabel(f"{f['name']}:")
             lab.setMinimumWidth(130)
             row.addWidget(lab)
-            edit = QLineEdit(str(f.get("default", "")))
             hint = f.get("hint") or ""
+            # 拓扑特征信号发送指令：发送时间用「立即发送 + 时间控件」填写（§5.5.1.1）
+            if (f["name"] == "特征信号开始发送时间"
+                    and key[0] == "req" and key[1] == 0x14
+                    and is_topology_send_signal(di)):
+                default_text = str(f.get("default", "")).strip()
+                clean = default_text.replace(" ", "").upper()
+                is_immediate = (not default_text or "立即" in default_text
+                                or clean == "FF" * 6)
+                dt_value = QDateTime.currentDateTime()
+                if not is_immediate and default_text:
+                    parsed = QDateTime.fromString(
+                        default_text, "yyyy-MM-dd HH:mm:ss")
+                    if parsed.isValid():
+                        dt_value = parsed
+                chk_imm = QCheckBox("立即发送（全 FF）")
+                chk_imm.setToolTip(
+                    "勾选 = FF FF FF FF FF FF（立即发送信号，不判断时间）；\n"
+                    "取消勾选后由右侧时间控件选择 YYYY-MM-DD hh:mm:ss 开始发送时间")
+                chk_imm.setChecked(is_immediate)
+                chk_imm.toggled.connect(self._schedule_realtime_update)
+                row.addWidget(chk_imm)
+                dt_edit = QDateTimeEdit(dt_value)
+                dt_edit.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+                dt_edit.setCalendarPopup(True)
+                dt_edit.setEnabled(not is_immediate)
+                if hint:
+                    chk_imm.setToolTip(hint)
+                    dt_edit.setToolTip(hint)
+                chk_imm.toggled.connect(dt_edit.setDisabled)
+                dt_edit.dateTimeChanged.connect(self._schedule_realtime_update)
+                row.addWidget(dt_edit, 1)
+                # 保存取值器而非裸 QLineEdit：收集字段时统一转成文本/全 FF
+                chk_imm._dlt645_get_value = (
+                    lambda c=chk_imm, e=dt_edit:
+                    "FF FF FF FF FF FF" if c.isChecked()
+                    else e.dateTime().toString("yyyy-MM-dd HH:mm:ss")
+                )
+                self.dlt645_field_layout.addLayout(row)
+                self._dlt645_field_widgets[f["name"]] = chk_imm
+                continue
+            edit = QLineEdit(str(f.get("default", "")))
             if hint:
                 edit.setToolTip(hint)
                 edit.setPlaceholderText(hint[:60])
@@ -2115,7 +2170,11 @@ class FrameGenWidget(QWidget):
                 if di:
                     fv["数据标识 DI"] = di
         for name, w in self._dlt645_field_widgets.items():
-            fv[name] = w.text().strip()
+            getter = getattr(w, "_dlt645_get_value", None)
+            if callable(getter):
+                fv[name] = str(getter()).strip()
+            else:
+                fv[name] = w.text().strip()
         return fv
 
     def _refresh_dlt645_warning(self, fv=None):

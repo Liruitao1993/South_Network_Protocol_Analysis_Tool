@@ -21,6 +21,10 @@ _WRITE_TOOLS = {
     "propose_parser_plugin", "promote_parser_plugin",
     "rollback_evolution_asset",
     "serial_open", "serial_send", "serial_close",
+    "gui_click", "gui_set_value", "gui_set_protocol", "gui_screenshot",
+    "archive_set_config", "archive_add_meter", "archive_delete_meters",
+    "archive_select_rows", "archive_set_copy_items", "archive_export",
+    "archive_import", "archive_action",
 }
 
 

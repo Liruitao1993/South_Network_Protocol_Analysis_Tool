@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT))
 
 from . import (
+    agent_page,
     app_data,
     landing_web,
     spectrum_web,
@@ -2084,6 +2085,8 @@ class State(rx.State):
         """按当前命令 + DI 掩码重建动态字段（与 GUI _rebuild_dlt645_fields 同规则）"""
         from dlt645_frame_gen import DLT645FrameGenerator, describe_control
         from dlt645_frame_schema import build_di_fields, get_command, get_di_info
+        from dlt645_pv_wireless_frame import REQ_WITH_PAYLOAD_DI
+        from dlt645_topology_ext import topology_req_has_payload, topology_write_no_auth
 
         try:
             spec = get_command((self.gen_dlt645_dir, self.gen_dlt645_func))
@@ -2094,14 +2097,27 @@ class State(rx.State):
         fields = [f for f in (spec.get("fields") or []) if f.get("type") != "di"]
         di = self.gen_dlt645_di.upper()
         if spec.get("has_di") and di:
-            derived = build_di_fields(di)
+            derived = build_di_fields(di, self.gen_dlt645_dir, self.gen_dlt645_func)
             if self.gen_dlt645_dir == "req" and self.gen_dlt645_func in (0x11, 0x12):
-                derived = [f for f in derived if f.get("type") == "lme_entries"]
-            fields = derived + [
+                keep_all = (di in REQ_WITH_PAYLOAD_DI
+                            or topology_req_has_payload(di))
+                if keep_all:
+                    pass
+                else:
+                    derived = [f for f in derived if f.get("type") == "lme_entries"]
+            extra_fields = [
                 f
                 for f in fields
                 if f.get("type") not in ("di_value", "demand", "demand_time")
             ]
+            if (self.gen_dlt645_dir == "req" and self.gen_dlt645_func == 0x14
+                    and topology_write_no_auth(di)):
+                extra_fields = [
+                    f for f in extra_fields
+                    if not str(f.get("name", "")).startswith(
+                        ("密码权限", "密码 P0P1P2", "操作者代码"))
+                ]
+            fields = derived + extra_fields
             info = get_di_info(di)
             self.gen_dlt645_di_label = (
                 f"{info['name']}｜{info['data_type'] or '未声明'}｜{info['length']}B"
@@ -4845,6 +4861,8 @@ def header(show_parse_controls: bool = True) -> rx.Component:
                     data_testid="nav-share",
                     style={"text_decoration": "none", "color": "white"},
                 ),
+                # AI 助手页入口
+                agent_page.nav_link(),
                 # 版本徽章（读 downloads/version.json，与首页/客户端下载同源）
                 version_badge(),
                 # ── 主题控件（仅工具页；独立页面不渲染，避免挤掉导航按钮）──
@@ -12403,6 +12421,14 @@ def landing_page() -> rx.Component:
     )
 
 
+def agent_assistant_page() -> rx.Component:
+    """AI 助手页（/agent）：复用 agent_core，页面布局复用站点主题与顶栏。"""
+    return agent_page.agent_page(
+        header_component=header(show_parse_controls=False),
+        theme_component=theme_style(),
+    )
+
+
 app = rx.App(
     theme=rx.theme(
         appearance="light",
@@ -12449,6 +12475,12 @@ app.add_page(
     title="报文分享 - 多协议解析平台",
     # 页面首次加载：读回本地主题 + 拉取分享列表（缺了 sh_load 列表永远为空）
     on_load=[ThemeState.theme_boot, ShareState.sh_load],
+)
+app.add_page(
+    agent_assistant_page,
+    route="/agent",
+    title="AI 助手 - 多协议解析平台",
+    on_load=[ThemeState.theme_boot, agent_page.AgentState.agent_load],
 )
 
 

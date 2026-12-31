@@ -1,0 +1,563 @@
+{
+  "afn": "04",
+  "title": "AFN04 写参数",
+  "suite": "csg-local-interface-baseline",
+  "cases": [
+    {
+      "id": "CSG-LI-0401",
+      "name": "设置主节点地址",
+      "legacy": "shezhidizhiTest",
+      "order": 9,
+      "group": "AFN04 写参数",
+      "ref": "协议表6-2 E8 02 04 01（设置主节点地址）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "写操作"
+      ],
+      "summary": "按参数档主节点地址（默认 123456789012，低字节在前打包）下发设置主节点地址，应返回确认。",
+      "note": "",
+      "params": [
+        "master_addr"
+      ],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020401",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "主节点地址": "{master_addr}"
+            }
+          },
+          "save": "req",
+          "label": "发送：设置主节点地址"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0402",
+      "name": "添加从节点",
+      "legacy": "tianjiaTest",
+      "order": 11,
+      "group": "AFN04 写参数",
+      "ref": "协议表6-2 E8 02 04 02（添加从节点）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "写操作"
+      ],
+      "summary": "按参数档从节点地址（默认 111111111101）下发添加从节点（数量 1），应返回确认。",
+      "note": "",
+      "params": [
+        "slave_addr"
+      ],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020402",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "从节点数量": 1,
+              "从节点地址列表": [
+                {
+                  "从节点地址": "{slave_addr}"
+                }
+              ]
+            }
+          },
+          "save": "req",
+          "label": "发送：添加从节点"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0403",
+      "name": "删除从节点",
+      "legacy": "sanchujiedianTest",
+      "order": 25,
+      "group": "AFN04 写参数",
+      "ref": "协议表6-2 E8 02 04 03（删除从节点）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "写操作"
+      ],
+      "summary": "删除默认测试从节点；应在确认帧中回显 SEQ。",
+      "note": "旧用例的硬编码帧控制域为 0x40、SEQ 0x17，迁移后由组帧器按协议生成，不再使用转录值。",
+      "params": [
+        "slave_addr"
+      ],
+      "depends_on": [
+        "CSG-LI-0402"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020403",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "从节点数量": 1,
+              "从节点地址列表": [
+                {
+                  "从节点地址": "{slave_addr}"
+                }
+              ]
+            }
+          },
+          "save": "req",
+          "label": "发送：删除从节点"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0404",
+      "name": "允许上报从节点事件",
+      "legacy": "yunxushangbaoTest",
+      "order": 26,
+      "group": "AFN04 写参数",
+      "ref": "协议表6-2 E8 02 04 04；事件上报状态标志 1=允许",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "写参数",
+        "写操作"
+      ],
+      "summary": "下发事件上报状态标志=1（允许上报），模块应返回确认。",
+      "note": "旧用例 yunxushangbaoTest 名为「允许上报」，但硬编码载荷实为 00（禁止）；按协议 6.4.4 节 0=禁止/1=允许，本用例改为 1。",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020404",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "事件上报状态标志": 1
+            }
+          },
+          "save": "req",
+          "label": "发送：允许上报从节点事件"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0406",
+      "name": "激活从节点主动注册（第1次）",
+      "legacy": "jihuozuce1Test",
+      "order": 27,
+      "group": "AFN04 写参数",
+      "ref": "协议表6-2 E8 02 04 05（激活从节点主动注册）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "写参数",
+        "写操作",
+        "阶段变体"
+      ],
+      "summary": "激活从节点主动注册（阶段1），应返回确认。",
+      "note": "",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020405",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：激活从节点主动注册（第1次）"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0407",
+      "name": "终止主动注册（第1次）",
+      "legacy": "zhongzhizuce1Test",
+      "order": 28,
+      "group": "AFN04 写参数",
+      "ref": "协议表6-2 E8 02 04 06（终止从节点主动注册）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "写参数",
+        "写操作",
+        "阶段变体"
+      ],
+      "summary": "终止从节点主动注册（阶段1），应返回确认。",
+      "note": "",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020406",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：终止主动注册（第1次）"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0405",
+      "name": "禁止上报从节点事件",
+      "legacy": "jingzhishangbaoTest",
+      "order": 30,
+      "group": "AFN04 写参数",
+      "ref": "协议表6-2 E8 02 04 04；事件上报状态标志 0=禁止",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "写参数",
+        "写操作"
+      ],
+      "summary": "下发事件上报状态标志=0（禁止上报），模块应返回确认。",
+      "note": "",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020404",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "事件上报状态标志": 0
+            }
+          },
+          "save": "req",
+          "label": "发送：禁止上报从节点事件"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0408",
+      "name": "激活从节点主动注册（第2次）",
+      "legacy": "jihuozuce2Test",
+      "order": 31,
+      "group": "AFN04 写参数",
+      "ref": "协议表6-2 E8 02 04 05（激活从节点主动注册）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "写参数",
+        "写操作",
+        "阶段变体"
+      ],
+      "summary": "再次激活从节点主动注册（阶段2），应返回确认；用于覆盖重复下发场景。",
+      "note": "旧工程 jihuozuce1/2 两条请求帧完全相同，可能是设备不同阶段；保留为独立编号并在标签中标明阶段变体。",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020405",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：激活从节点主动注册（第2次）"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0409",
+      "name": "终止主动注册（第2次）",
+      "legacy": "zhongzhizuce2Test",
+      "order": 32,
+      "group": "AFN04 写参数",
+      "ref": "协议表6-2 E8 02 04 06（终止从节点主动注册）",
+      "required": true,
+      "stateful": true,
+      "tags": [
+        "写参数",
+        "写操作",
+        "阶段变体"
+      ],
+      "summary": "再次终止从节点主动注册（阶段2），应返回确认；用于覆盖重复下发场景。",
+      "note": "旧工程 zhongzhizuce1/2 两条请求帧完全相同，可能是设备不同阶段；保留为独立编号并在标签中标明阶段变体。",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8020406",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：终止主动注册（第2次）"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "confirm"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

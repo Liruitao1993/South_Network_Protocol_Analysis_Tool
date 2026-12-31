@@ -343,11 +343,11 @@ def test_cascade():
     # 跨页全选后再全清
     w._set_all_pages(True)
     app.processEvents()
-    # 上行命令（主动上报页 19 条）不参与全选，可下发 = 122 - 19 + 75(EB) = 178
+    # 上行命令（主动上报页 19 条）不参与全选，可下发 = 123 - 19 + 75(EB) = 179
     # 流程页（9 条用例）不进命令队列，不计入合计
     total = sum(w._sendable_count(k) for k, _l in C.PAGES)
     checked_total = sum(len(v) for k, v in w._checked.items() if k != C.PAGE_FLOW)
-    check("多页全选后合计正确", (checked_total, total), (178, 178))
+    check("多页全选后合计正确", (checked_total, total), (179, 179))
     w._set_all_pages(False)
     app.processEvents()
     check("多页全清后为 0", sum(len(v) for v in w._checked.values()), 0)

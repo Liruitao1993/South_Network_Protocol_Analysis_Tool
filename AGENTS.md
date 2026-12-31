@@ -442,6 +442,13 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
 │   │                               #   + 勾选顺序下发（等应答再发下一条）+ 收发日志 + 信息表/报文表
 │   ├── dlt645_test_core.py         #   ↑ 纯逻辑（无 Qt）：catalog() DI 大类树 / command_groups() / 组帧
 │   │                               #   （全走 DLT645FrameGenerator）/ evaluate_response() 判定
+│   ├── nw_local_test/              # 南网本地接口一致性与互换性测试纯逻辑包（无 Qt，1.26.54）：
+│   │   ├── catalog.py / cases/*.json # 37 条迁移用例（按 AFN 分文件、order=旧流程执行顺序 1..37）、参数档与校验
+│   │   ├── frames.py               # 组帧适配（复用 ProtocolFrameGenerator + 显式 SEQ）、集中器时间应答载荷、帧结构头
+│   │   ├── assertions.py           # L1 NWValidator → L2 控制域/SEQ 回显/AFN/DI/确认非否认 → L3 ProtocolFrameParser 字段
+│   │   ├── engine.py               # CaseRunner 事件驱动：send/wait/assert/reply/delay；用例内收帧缓存回溯匹配、可选断言、自动应答
+│   │   ├── models.py / report.py   # 结果/断言/证据模型与自包含 HTML + JSON 报告
+│   ├── nw_local_test_widget.py     # 南网协议测试 tab（仅协议0，has_nw_local_test）：分组树/用例表/详情/日志，复用共享串口
 │   ├── dlt645_sim/                 # 645虚拟表核心逻辑包（纯逻辑无 Qt）
 │   │   ├── archive.py              #   档案 DI→可读值（dlt645_sim_data.json 持久化）
 │   │   ├── dynamic_data.py         #   动态数据：RandomEventWord 事件状态字随机源（04001501，1.23.8 起）
@@ -714,6 +721,27 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
     长度不足、残缺记录、数量超限、非 BCD 地址与多余字节均输出 `⚠` 行；
   - DI 表并入走 `merge_switch_di_map()`，解析器 `_load_di_map()` 与 `dlt645_di_lookup` 查询页共用同一函数；
   - 回归：`test/test_dlt645_sd_switch_ext.py`（75 项：截图读请求、文档 14 台应答原帧、GUI 转表、查询页与边界告警）。
+- **台区拓扑关系识别扩展（1.26.53，`dlt645_topology_ext.py`）**：
+  依据 `协议文档/6.645协议/中国南方电网有限责任公司宽带双模通信模块（通感一体物联版）技术规范书.docx`
+  §5.5.1「DL/T 645 扩展协议」（同目录已转换 `.md`）：
+  - `09080109` 设置特征信号发送指令（写 `14H`，**无密码/操作者代码**：DI + 设备类型1 + 开始时间6
+    BIN 秒分时日月年（全 FF=立即发送）+ 位宽2 小端 ms（>1200 按 600ms）+ 频率3 小端 0.01Hz
+    + CODE_LEN1 + 特征码（≤16，默认 AAE9）+ 高脉宽2 + 低脉宽2 + 扩展12；应答 `94H` 数据域仅 DI，
+    异常 `D4H` 数据域 1B 错误码：`0x01`=异常，`0x02~0xB4`=180s 倒计时秒数）；
+  - `09080018` 读取识别结果记录（读 `11H` 请求数据域 DI + 9B：数量≤4 + 起始序号2 小端 + 起始时间6 BIN；
+    应答头 12B：总数量2 + NUM1 + 起始序号2 + 起始时间6 + CODE_LEN1，随后 `NUM×(31+CODE_LEN)`
+    记录：时间6 BIN + 相位1 + S1/S2/SN 各 4B 小端 float + 特征码 + 扩展12）；
+  - `09080500` 事件次数 BCD 3B、`09080501~FA` 识别结果（上1~250次，n≤4 每条 31+CODE_LEN）；
+    `09080700` 发送记录次数 BCD 1B、`09080701~0A` 发送记录（开始/完成时间各 6B BCD，共 12B）；
+  - 接入：`dlt645_parser._load_di_map()` + 分派（`merge_topology_di_map`/`parse_topology_di`）、
+    `dlt645_di_lookup` 查询页、`dlt645_frame_schema`（`build_di_fields` 按 direction/func 给字段、
+    `topology_request_extra`/`topology_write_no_auth`/`build_topology_payload`/`length_warning`）、
+    桌面 `frame_gen_widget` 与 Web `reflex_web` 组帧页、`dlt645_test_core`（新分类「拓扑识别（扩展）」264 条）；
+  - 协议0：`protocol_parser._inner_645_rows()` 对 `E8 02 02 01` 添加任务 / `E8 05 05 01` 上报任务数据 /
+    `E8 05 05 06` 上报电能表数据 / `E8 02 02 07` 多播任务 / `E8 05 05 11` 组合多帧的内层 645 帧展开
+    `内层645解析` 列表（兼容转发标识业务代码 `00H` 前缀与 FE 前导，非 645 不误报）；
+    `archive_copy_items.build_645_read` 对 `09080018` 走 schema 生成 9B 参数读请求；
+  - 回归：`test/test_dlt645_topology_ext.py`（108 项）。
 - **南网645负荷曲线功率因数 DI `061205xx`（1.26.48，`dlt645_south_curve_ext.py`）**：
   依据 `1-1.md` 表62 与 `低压电力线宽带载波深化应用技术手册v1.1.md` 表62：
   - `06120500` 总功率因数 / `06120501` A功率因数 / `06120502` B功率因数 / `06120503` C功率因数 /
@@ -824,6 +852,7 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
   - `协议文档/7.国网本地接口协议/附件3：1376.2集中器本地通信模块接口协议【福建增补】V1.4-20240729`（**福建增补规约，AFN=50H~56H，1.14.0 起支持**）
   - `协议文档/7.国网本地接口协议/附件1：本地通信模块扩展协议 V3.42-20260514`（**EB 数据标识扩展，1.14.0 起支持**，V3.31 前置版本）
   - `协议文档/7.国网本地接口协议/附件4：集中器和CCO通信接口补充要求-20220416`（以太网/UDP 通信链路要求）
+  - `协议文档/7.国网本地接口协议/AI模组通信协议 V1.1 261215.pdf`（**AI模组通信协议 V1.1，1.26.52 起支持**：附录1 扩展 AFN=F0H F315 查询 CCO 邻居节点通信质量信息，下行无数据单元、上行逐节点解析；同一文档附录2 的 698.45 OAD=EB030313 见 §5.6）
 
 ### 5.6 DL/T 698.45-2017（索引 8，**1.7.0 新增**）
 
@@ -837,6 +866,11 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
 - **校验器**：`validator/dl_t698_45_validator.py`
 - **依赖**：`crcmod`（`Crc('x-25')`）
 - **前导 FEH 前导码（1.23.76 起，规范 §6.3.1 b)）**：链路帧允许（本协议标准为「要求」）在帧前带 `FEH` 前导码 ⇒ `DLT69845Parser.parse` / `parse_to_table` 与 `DLT69845Validator` 统一**先剥离帧首连续 `0xFE`**（单一来源 `wakeup_prefix.py`），`原始数据` 保留用户原始输入（含 FE），表格首行给「唤醒前导字节」且其余行偏移整体 `+skip`；详见 §8 陷阱 75
+- **AI 模组邻居节点通信质量（OAD EB030313，1.26.52 新增，AI模组通信协议 V1.1 附录2）**：
+  - GET-Request `05` / GET-Response `85`（Normal 或 NormalList）：OAD=`EB030313`，数据为 octet-string(09)，
+    内容 = 节点数量(1B，≤100) + n×[节点地址(6B BCD **大端**) + 载波成功率/SNR/RSSI(3B) + 无线成功率/SNR/RSSI(3B)]（0~100%，0=无相关信息）。
+  - 业务解码在 `dl_t698_45_apdu_parser._decode_eb030313_neighbor_quality`（经 `_decode_eb_data_content` 接入 GET-Response/REPORT），
+    纯逻辑共用 `ai_module_neighbor.py`；协议7 F315 同布局但节点地址为**小端**（`gdw10376_parser` `afn==0xF0, fn==315`）。
 - **参考文档**：`面向对象的用电信息数据交换协议(20210910).md`
   - **帧长公式（1.23.61 修正；三处实现曾错，改前必读）**：`L` 是「传输帧中**不包含**起始字符和结束字符的数据长度」（6.2.2 a)，L 本身含两个长度域字节）⇒ **整帧 = `L + 2`**；真实链路帧**没有第二个 68H**（`68 | L(2B 小端) | 控制域 | SA | CA | HCS | APDU | FCS | 16`）。自证：附录 H.1.1「登录」示例 32 字节、L=0x001E=30。批量提取（`main_gui._extract_69845_frames` / `batch_core._extract_69845_frames` / `reflex_web.web_utils.extract_69845_frames`）与串口分帧（`serial_tool_widget` 的 `dlt698_45` 策略）都必须按 `L + 2`；因南网/国网与 698.45 前 3 字节同形（`68 L L`），三者互斥只能靠**末字节自证**（南网/国网 L = 整帧、末字节恒 16H）。回归：`test/test_dl_t698_45_extract.py`
   - **CRC 范围**：文档明确定义 HCS/FCS 各自覆盖的字段，**哪些字段参与 CRC 必须查文档**
@@ -890,7 +924,7 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
 - **校验值的算法/字节序未经现场证实** ⇒ 默认 `zlib.crc32` 大端且允许手工覆盖；**不要把「与设备一致」当成已验证事实**
 - **「国网协议测试」页（1.24.3 新增，`has_gdw_test`，仅协议7 可见）**：按 **功能域 → AFN → Fn** 三层的预置命令树
   （`gdw_test_core.catalog(page)`），五页签 = 读取数据 / 设置控制 / 主动上报 / EB 扩展 / 自定义。
-  - **单一来源**：命令与字段 schema 取 `GDW_AFNFN_SCHEMA`（122 条，**已含**福建增补 50H~56H 与 F0/F1 扩展），
+  - **单一来源**：命令与字段 schema 取 `GDW_AFNFN_SCHEMA`（123 条，**已含**福建增补 50H~56H 与 F0/F1 扩展），
     AFN/Fn 名称取解析器 `AFN_MAP`/`FN_MAP`，EB 取 `gdw_eb_di_lookup`（75 条）+ `gdw_eb_di_fields.EB_DI_FIELDS`（56 条有表单），
     自定义取 `GDW10376Parser.get_custom_entries()`（`gdw_custom_afn.json`）。**禁止另建 AFN/EB 表**。
   - **`AFN_PAGE` 必须恰好覆盖 `AFN_MAP` 且互斥**（测试有断言）：读取={03,04,10,14,53,F0}、设置={01,02,05,11,12,13,15,51,52,55,F1}、
@@ -1649,6 +1683,8 @@ main_gui.py                     # GUI主程序 (PySide6)，应用入口，11000+
   tab 文案 = 「645协议测试」（紧随「协议测试」之后）；**与 `has_test` 分开**（698 语义与既有断言不变）
 - 国网协议测试（协议7 按 AFN/Fn 分类的预置命令树 + EB 扩展 + 文档流程用例）：`has_gdw_test`，仅国网(7)；
   tab 文案 = 「国网协议测试」，紧随「645协议测试」之后
+- 南网协议测试（协议0 本地通信模块接口一致性与互换性，37 条数据驱动用例 + 分层断言 + 报告）：has_nw_local_test，仅协议0；
+  tab 文案 = 「南网协议测试」，紧随「国网协议测试」之后；切走协议时 on_protocol_hidden 立即停止本轮
 - TCP 监控 / 报文对比 / 报文工具 / 测试方案 / 生产测试架：始终可见
 - 查询页：按 `lookup_kind` 分派 —— 0=di_nw / 1=command_plc / 2~5=obis / 6=di_dlt645 / 7=afn / 8=oad / 9=csg / 10=gw / 11=hdc10 / 12=modular / 13=di_yw645 / 14=di_csg_uplink / 15=modbus（寄存器列表）
 
@@ -1701,6 +1737,7 @@ python test/test_hex_clean_script.py   # scripts/hex_clean 回退清洗 + 脚本
 python test/test_pp_cli.py             # 预处理命令链拆分（半角基准 / 全角空格·全角引号·NBSP·零宽归一化 / 参数内容保护 / 错误提示码位 / 端到端 / offscreen GUI 回调，1.23.13 起）
 python test/test_gw_new_gen.py      # 国网新一代双模协议
 python test/test_gdw_fujian.py      # 国网福建增补规约 + EB 数据标识（1.14.0 起）
+python test/test_ai_module_neighbor.py # AI模组通信协议 V1.1 邻居节点通信质量（协议7 F315 / 协议8 EB030313，1.26.52 起）
 python test/test_hdc10.py           # HDC 1.0 双模互联互通协议（时隙分配条目/信标 BPCS/PBCS）
 python test/test_modular_iface.py   # 模组化终端功能模块接口（组帧→解析闭环/FCS/DT/模板/摘要接线，430 项，1.23.57 起）
 python test/test_modular_iface_axdr.py # 模组化 A-XDR 编解码（表4 逐条/698 附录 H.1.1 独立 oracle/fcstab 对拍/verify_frame，185 项，1.23.58 起）

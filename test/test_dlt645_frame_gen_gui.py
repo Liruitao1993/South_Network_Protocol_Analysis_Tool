@@ -315,6 +315,38 @@ def main():
     check("手动地址类型标签", "单地址" in w.dlt645_addr_type_label.text(),
           w.dlt645_addr_type_label.text())
 
+    print("== 7b. 拓扑 09080109 发送时间：立即发送 / 时间控件 ==")
+    from PySide6.QtWidgets import QCheckBox, QDateTimeEdit
+    from PySide6.QtCore import QDateTime
+    idx = _find_cmd(w, ("req", 0x14))
+    w.dlt645_combo.setCurrentIndex(idx)
+    check("切到写数据命令", idx >= 0)
+    check("选中 DI 09080109", _set_di(w, "09080109"))
+    chk = w._dlt645_field_widgets.get("特征信号开始发送时间")
+    dt_edit = w.findChild(QDateTimeEdit)
+    check("发送时间为立即发送勾选框", isinstance(chk, QCheckBox))
+    check("时间控件存在且默认禁用", dt_edit is not None and not dt_edit.isEnabled())
+    check("勾选立即发送取值全 FF",
+          w._collect_dlt645_values().get("特征信号开始发送时间")
+          == "FF FF FF FF FF FF",
+          str(w._collect_dlt645_values().get("特征信号开始发送时间")))
+    chk.setChecked(False)
+    check("取消立即发送后时间控件启用", dt_edit.isEnabled())
+    dt_edit.setDateTime(QDateTime.fromString(
+        "2026-12-30 13:45:00", "yyyy-MM-dd HH:mm:ss"))
+    check("时间控件取值转为日期时间字符串",
+          w._collect_dlt645_values().get("特征信号开始发送时间")
+          == "2026-12-30 13:45:00",
+          str(w._collect_dlt645_values().get("特征信号开始发送时间")))
+    w._generate_dlt645_frame()
+    frame_bytes = bytes.fromhex(w.result_hex.toPlainText().replace(" ", ""))
+    parsed_time = DLT645Parser.parse(frame_bytes)
+    check("选择时间生成帧解析回读时间正确",
+          parsed_time["valid"] and "2026-12-30 13:45:00" in " ".join(
+              str(x) for x in parsed_time.get("fields", [])),
+          str(parsed_time.get("fields", [])[-6:]))
+    check("拓扑写帧数据域长度 35", frame_bytes[9] == 35, str(frame_bytes[9]))
+
     print("== 8. MainWindow：协议 6 下组帧 tab 可见（用户场景）==")
     import main_gui
     mw = main_gui.MainWindow()

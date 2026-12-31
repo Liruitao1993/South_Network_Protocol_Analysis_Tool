@@ -444,6 +444,13 @@ MCP_NAMES = [
     "delete_test_case", "evaluate_verdict", "check_test_step",
     "serial_list_ports", "serial_status", "serial_open", "serial_send",
     "serial_read", "serial_close",
+    "gui_get_state", "gui_list_tabs", "gui_select_tab", "gui_list_widgets",
+    "gui_inspect_widget", "gui_click", "gui_set_value", "gui_set_protocol",
+    "gui_screenshot",
+    "archive_get_state", "archive_get_log", "archive_set_config",
+    "archive_add_meter", "archive_delete_meters", "archive_select_rows",
+    "archive_get_copy_items", "archive_set_copy_items",
+    "archive_export", "archive_import", "archive_action", "archive_wait_idle",
     "diagnose_frame", "search_protocol_docs", "get_doc_section",
     "list_evolution_assets", "propose_overlay", "validate_overlay", "promote_overlay",
     "propose_parser_plugin", "validate_parser_plugin", "promote_parser_plugin",
@@ -458,8 +465,8 @@ def test_tools():
         reg = AC.SkillRegistry([str(Path(__file__).resolve().parent.parent / "agent_skills")])
         tools = AC.build_builtin_tools(memory=mem, skills=reg)
         by_name = {t.name: t for t in tools}
-        check("33 MCP + 6 Agent = 39 个工具", len(tools) == 39, str(len(tools)))
-        check("33 个 MCP 工具名与 mcp_server 一致",
+        check("54 MCP + 6 Agent = 60 个工具", len(tools) == 60, str(len(tools)))
+        check("54 个 MCP 工具名与 mcp_server 一致",
               all(n in by_name for n in MCP_NAMES) and
               sorted(t.name for t in tools if t.source == "mcp") == sorted(MCP_NAMES),
               str([t.name for t in tools if t.source == "mcp"]))
@@ -471,6 +478,10 @@ def test_tools():
                   "propose_parser_plugin", "promote_parser_plugin",
                   "rollback_evolution_asset",
                   "serial_open", "serial_send", "serial_close",
+                  "gui_click", "gui_set_value", "gui_set_protocol", "gui_screenshot",
+                  "archive_set_config", "archive_add_meter", "archive_delete_meters",
+                  "archive_select_rows", "archive_set_copy_items",
+                  "archive_export", "archive_import", "archive_action",
               ]), str(writes))
         check("串口只读工具未标记 writes",
               all(by_name[n].writes is False for n in
@@ -479,7 +490,7 @@ def test_tools():
               sorted(t.name for t in tools if t.source == "agent") ==
               sorted(["memory_add", "memory_search", "memory_list", "memory_delete", "list_skills", "load_skill"]))
         only_mcp = AC.build_builtin_tools(include_agent_tools=False)
-        check("include_agent_tools=False → 33 个", len(only_mcp) == 33)
+        check("include_agent_tools=False → 54 个", len(only_mcp) == 54)
         no_mem = AC.build_builtin_tools(skills=reg)
         check("无 memory 不附记忆工具", not any(t.name.startswith("memory_") for t in no_mem))
 
@@ -572,7 +583,7 @@ def test_tools():
         md_store = AC.AgentMdStore(str(db / "agent" / "agent.md"), detail_inline_chars=100)
         tools_md = AC.build_builtin_tools(memory=mem, skills=reg, agent_md=md_store)
         by_name_md = {t.name: t for t in tools_md}
-        check("传入 agent_md 后工具数 43（+4 经验工具）", len(tools_md) == 43, str(len(tools_md)))
+        check("传入 agent_md 后工具数 64（+4 经验工具）", len(tools_md) == 64, str(len(tools_md)))
         check("经验工具名与 source=agent",
               all(n in by_name_md and by_name_md[n].source == "agent"
                   and by_name_md[n].writes is False
@@ -1048,7 +1059,7 @@ def test_agent_session():
         sess = AC.AgentSession(profile=None, config=cfg, llm=llm, tools=None, memory=mem, skills=reg,
                                on_event=events.append, history=[])
         tool_names = sorted(t.name for t in sess.tools)
-        check("默认工具 43 个（33 MCP + 6 Agent + 4 agent.md 经验）", len(sess.tools) == 43, str(len(sess.tools)))
+        check("默认工具 64 个（54 MCP + 6 Agent + 4 agent.md 经验）", len(sess.tools) == 64, str(len(sess.tools)))
         check("默认工具含经验检索/记录工具",
               all(n in tool_names for n in ("experience_search", "experience_get", "experience_list", "experience_add")),
               str(tool_names[-6:]))
@@ -1060,7 +1071,7 @@ def test_agent_session():
         check("run 成功", res["ok"] is True and res["content"] == "解析完成：南网协议，链路层帧。" and res["error"] is None)
         check("llm 调用 2 次", len(llm.calls) == 2)
         check("chat 以 stream=True 调用", all(c["stream"] is True for c in llm.calls))
-        check("请求携带全部工具 schema", llm.calls[0]["tools"] and len(llm.calls[0]["tools"]) == 43)
+        check("请求携带全部工具 schema", llm.calls[0]["tools"] and len(llm.calls[0]["tools"]) == 64)
         first_msgs = llm.calls[0]["messages"]
         check("首条 system 含技能/附加指令/agent.md/上下文段无 context",
               first_msgs[0]["role"] == "system" and "nanwang-protocol" in first_msgs[0]["content"]

@@ -331,9 +331,13 @@ class GDWFrameGenerator:
 
     @staticmethod
     def _fn_to_dt(fn: int) -> bytes:
-        """将Fn转换为DT (DT1 + DT2)"""
-        if fn < 1 or fn > 248:
-            raise ValueError(f"Fn必须在1~248之间: {fn}")
+        """将Fn转换为DT (DT1 + DT2)
+
+        标准信息类为 1~248；F0H F315 等扩展命令的 DT2 超出该范围
+        （F315 → DT1=0x04, DT2=0x27），按同一公式扩展支持到 DT2 单字节上限。
+        """
+        if fn < 1 or fn > 2048:
+            raise ValueError(f"Fn必须在1~2048之间: {fn}")
         dt2 = (fn - 1) // 8
         dt1 = 1 << ((fn - 1) % 8)
         return bytes([dt1, dt2])

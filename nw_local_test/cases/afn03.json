@@ -1,0 +1,629 @@
+{
+  "afn": "03",
+  "title": "AFN03 读参数",
+  "suite": "csg-local-interface-baseline",
+  "cases": [
+    {
+      "id": "CSG-LI-0301",
+      "name": "查询厂商代码和版本信息",
+      "legacy": "chaxunbanbenTest",
+      "order": 2,
+      "group": "AFN03 读参数",
+      "ref": "协议表6-2 E8 00 03 01（查询厂商代码和版本信息）",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "查询",
+        "只读"
+      ],
+      "summary": "发送查询版本命令，返回帧应回显 SEQ、AFN=03、DI=E8 00 03 01，并能解析出厂商代码和版本号。",
+      "note": "",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8000301",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：查询厂商代码和版本信息"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 3
+            },
+            {
+              "check": "di_is",
+              "value": "E8000301"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "厂商代码"
+            },
+            {
+              "check": "field_exists",
+              "path": "版本号"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0302",
+      "name": "查询本地通信模块运行模式信息",
+      "legacy": "yunxingmoshiTest",
+      "order": 6,
+      "group": "AFN03 读参数",
+      "ref": "协议表6-2 E8 00 03 02",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "查询",
+        "只读"
+      ],
+      "summary": "查询运行模式，断言 SEQ 回显、AFN/DI 与业务字段（本地通信模式字、最大报文长度）。",
+      "note": "",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8000302",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：查询本地通信模块运行模式信息"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 3
+            },
+            {
+              "check": "di_is",
+              "value": "E8000302"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "本地通信模式字"
+            },
+            {
+              "check": "field_exists",
+              "path": "最大支持的协议报文长度"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0303",
+      "name": "查询主节点地址",
+      "legacy": "zhujiediandizhiTest",
+      "order": 7,
+      "group": "AFN03 读参数",
+      "ref": "协议表6-2 E8 00 03 03",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "查询",
+        "只读"
+      ],
+      "summary": "查询主节点地址；返回帧 AFN=03、DI=E8 00 03 03，含主节点地址字段。",
+      "note": "",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8000303",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：查询主节点地址"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 3
+            },
+            {
+              "check": "di_is",
+              "value": "E8000303"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "主节点地址"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0304",
+      "name": "查询通信延时时长",
+      "legacy": "tongxinshichangTest",
+      "order": 8,
+      "group": "AFN03 读参数",
+      "ref": "协议表6-2 E8 03 03 04 / 返回 E8 04 03 04",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "查询",
+        "只读"
+      ],
+      "summary": "携带通信目的地址与报文长度 L 查询延时；应答 AFN=03、DI=E8 04 03 04，应返回目的地址与通信延时时长。",
+      "note": "协议规定查询载荷为 6 字节通信目的地址 + 1 字节报文长度 L（旧实测载荷 01 11 11 11 11 11 64）；现有组帧 schema 把 L 定义成 2 字节，本用例显式给出旧协议载荷，避免生成 8 字节请求。",
+      "params": [
+        "slave_addr"
+      ],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8030304",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "payload_hex": "01111111111164"
+          },
+          "save": "req",
+          "label": "发送：查询通信延时时长"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 3
+            },
+            {
+              "check": "di_is",
+              "value": "E8040304"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "目的地址"
+            },
+            {
+              "check": "field_exists",
+              "path": "通信延时时长"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0305",
+      "name": "查询从节点数量",
+      "legacy": "chaxunshuliangTest",
+      "order": 12,
+      "group": "AFN03 读参数",
+      "ref": "协议表6-2 E8 00 03 05",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "查询",
+        "只读"
+      ],
+      "summary": "查询模块记录的从节点数量；应答 AFN=03、DI=E8 00 03 05，含从节点总数量字段。",
+      "note": "",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0402"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8000305",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：查询从节点数量"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 3
+            },
+            {
+              "check": "di_is",
+              "value": "E8000305"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "从节点总数量"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0306",
+      "name": "查询从节点信息",
+      "legacy": "chaxuncongxinxiTest",
+      "order": 13,
+      "group": "AFN03 读参数",
+      "ref": "协议表6-2 E8 03 03 06 / 返回 E8 04 03 06",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "查询",
+        "只读"
+      ],
+      "summary": "查询从起始序号 0 开始的 5 个从节点信息；应答 AFN=03、DI=E8 04 03 06，含从节点总数量、本次数量与从节点列表。",
+      "note": "",
+      "params": [],
+      "depends_on": [
+        "CSG-LI-0402"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8030306",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "从节点起始序号": 0,
+              "从节点数量": 5
+            }
+          },
+          "save": "req",
+          "label": "发送：查询从节点信息"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 3
+            },
+            {
+              "check": "di_is",
+              "value": "E8040306"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "从节点总数量"
+            },
+            {
+              "check": "field_exists",
+              "path": "从节点列表"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0307",
+      "name": "查询从节点主动注册进度",
+      "legacy": "chaxunzhucejinduTest",
+      "order": 14,
+      "group": "AFN03 读参数",
+      "ref": "协议表6-2 E8 00 03 07",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "查询",
+        "只读"
+      ],
+      "summary": "查询主动注册进度；应答 AFN=03、DI=E8 00 03 07，含从节点主动注册工作标示。",
+      "note": "",
+      "params": [],
+      "depends_on": [],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8000307",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto"
+          },
+          "save": "req",
+          "label": "发送：查询从节点主动注册进度"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 3
+            },
+            {
+              "check": "di_is",
+              "value": "E8000307"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "从节点主动注册工作标示"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "CSG-LI-0308",
+      "name": "查询从节点的父节点",
+      "legacy": "chaxunfujiedianTest",
+      "order": 15,
+      "group": "AFN03 读参数",
+      "ref": "协议表6-2 E8 03 03 08 / 返回 E8 04 03 08",
+      "required": true,
+      "stateful": false,
+      "tags": [
+        "查询",
+        "只读"
+      ],
+      "summary": "携带从节点地址查询其父节点；应答 AFN=03、DI=E8 04 03 08，含从节点地址、父节点地址与链路质量。",
+      "note": "",
+      "params": [
+        "slave_addr"
+      ],
+      "depends_on": [
+        "CSG-LI-0402"
+      ],
+      "steps": [
+        {
+          "op": "send",
+          "frame": {
+            "di": "E8030308",
+            "dir": 0,
+            "prm": 1,
+            "seq": "auto",
+            "fields": {
+              "从节点地址": "{slave_addr}"
+            }
+          },
+          "save": "req",
+          "label": "发送：查询从节点的父节点"
+        },
+        {
+          "op": "wait",
+          "match": {
+            "reply_to": "req"
+          },
+          "timeout_ms": "{request_timeout_ms}",
+          "save": "resp"
+        },
+        {
+          "op": "assert",
+          "on": "resp",
+          "checks": [
+            {
+              "check": "frame_valid"
+            },
+            {
+              "check": "reply_control"
+            },
+            {
+              "check": "seq_echo",
+              "of": "req"
+            },
+            {
+              "check": "afn_is",
+              "value": 3
+            },
+            {
+              "check": "di_is",
+              "value": "E8040308"
+            },
+            {
+              "check": "decodes"
+            },
+            {
+              "check": "data_present"
+            },
+            {
+              "check": "field_exists",
+              "path": "父节点地址"
+            },
+            {
+              "check": "field_exists",
+              "path": "链路质量"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
