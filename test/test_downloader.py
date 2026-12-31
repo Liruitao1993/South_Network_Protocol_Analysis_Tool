@@ -426,10 +426,14 @@ def test_retry_delay_honours_retry_after():
 
 
 def test_auto_thread_count_is_default_not_max():
-    """「自动」= DEFAULT_MAX_THREADS（16），不是 MAX_THREADS（32）。"""
-    n = dl.choose_thread_count(1 << 30, None)
-    assert n <= dl.DEFAULT_MAX_THREADS, (n, dl.DEFAULT_MAX_THREADS)
-    assert dl.choose_thread_count(1 << 30, 32) > dl.DEFAULT_MAX_THREADS, \
+    """「自动」= DEFAULT_MAX_THREADS（16），不是 MAX_THREADS（32）。
+
+    显式传入 cpu_count，避免结果随 CI runner 的 CPU 核数变化：
+    低核机器上 by_cpu（核数×4）会先成为上界，不能拿来比较默认/显式上限。
+    """
+    n = dl.choose_thread_count(1 << 30, None, cpu_count=64)
+    assert n == dl.DEFAULT_MAX_THREADS, (n, dl.DEFAULT_MAX_THREADS)
+    assert dl.choose_thread_count(1 << 30, 32, cpu_count=64) > dl.DEFAULT_MAX_THREADS, \
         "显式配置 32 时应当多于默认值，说明两者确实不同"
 
 
