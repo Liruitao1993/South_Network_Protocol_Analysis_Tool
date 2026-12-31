@@ -37,11 +37,14 @@ CLASS_ATTR_TEMPLATES: Dict[Tuple[int, int], Dict[str, Any]] = {
     (2, 2): {"type": "demand_array", "name": "总及费率最大需量数组"},
     (2, 31): {"type": "demand_array_q", "name": "带品质的总及费率最大需量数组"},
     # ---- 分相变量类 (class_id=3) ----
-    (3, 2): {"type": "phase_array", "name": "分相数值数组"},
-    (3, 31): {"type": "phase_array_q", "name": "带品质的分相数值数组"},
+    (3, 2): {"type": "phase_array", "name": "分相数值数组", "labels": ("A相", "B相", "C相")},
+    (3, 31): {"type": "phase_array_q", "name": "带品质的分相数值数组", "labels": ("A相", "B相", "C相")},
     # ---- 功率类 (class_id=4) ----
-    (4, 2): {"type": "phase_array", "name": "总及分相数值数组"},
-    (4, 31): {"type": "phase_array_q", "name": "带品质的总及分相数值数组"},
+    # 表146：数值数组按总、A相、B相、C相顺序排列，单相时仅含两个元素（总、单相数值）
+    (4, 2): {"type": "phase_array", "name": "总及分相数值数组",
+             "labels": ("总", "A相", "B相", "C相")},
+    (4, 31): {"type": "phase_array_q", "name": "带品质的总及分相数值数组",
+              "labels": ("总", "A相", "B相", "C相")},
     # ---- 谐波变量类 (class_id=5) ----
     (5, 2): {"type": "phase_array", "name": "谐波含量数值数组"},
     # ---- 数据变量类 (class_id=7) ----
@@ -223,17 +226,19 @@ def _decode_date_time_s_value(data_dict: Dict[str, Any], name: str = "生产日�
 # ═══════════════════════════════════════════════════════════════
 # OI 单位提示（仅当响应未携带属性3 Scaler_Unit 时作为默认）
 # 格式: OI -> (单位, 默认scaler)
+# 电能量类统一「单位 kWh/kvarh，换算 -2」（标准附录A OI 表：电能量::=double-long，
+# 换算 -2；扩展精度电能量::=long64，换算 -4）；无功电能（0030~0043）单位 kvarh。
 # ═══════════════════════════════════════════════════════════════
 
 OI_UNIT_HINT: Dict[int, Tuple[str, int]] = {
     # ---- 电能量 (0x00xx, 0x01xx) ----
-    0x0000: ("kWh", -3), 0x0001: ("kWh", -3), 0x0002: ("kWh", -3), 0x0003: ("kWh", -3),
-    0x0004: ("kWh", -3), 0x0005: ("kWh", -3), 0x0006: ("kWh", -3), 0x0007: ("kWh", -3),
-    0x0010: ("kWh", -3), 0x0011: ("kWh", -3), 0x0012: ("kWh", -3), 0x0013: ("kWh", -3),
-    0x0019: ("kWh", -3), 0x0020: ("kWh", -3), 0x0021: ("kWh", -3), 0x0022: ("kWh", -3),
-    0x0023: ("kWh", -3), 0x0030: ("kWh", -3), 0x0031: ("kWh", -3), 0x0032: ("kWh", -3),
-    0x0033: ("kWh", -3), 0x0040: ("kWh", -3), 0x0041: ("kWh", -3), 0x0042: ("kWh", -3),
-    0x0043: ("kWh", -3), 0x0100: ("kWh", -3), 0x0110: ("kWh", -3),
+    0x0000: ("kWh", -2), 0x0001: ("kWh", -2), 0x0002: ("kWh", -2), 0x0003: ("kWh", -2),
+    0x0004: ("kWh", -2), 0x0005: ("kWh", -2), 0x0006: ("kWh", -2), 0x0007: ("kWh", -2),
+    0x0010: ("kWh", -2), 0x0011: ("kWh", -2), 0x0012: ("kWh", -2), 0x0013: ("kWh", -2),
+    0x0019: ("kWh", -2), 0x0020: ("kWh", -2), 0x0021: ("kWh", -2), 0x0022: ("kWh", -2),
+    0x0023: ("kWh", -2), 0x0030: ("kvarh", -2), 0x0031: ("kvarh", -2), 0x0032: ("kvarh", -2),
+    0x0033: ("kvarh", -2), 0x0040: ("kvarh", -2), 0x0041: ("kvarh", -2), 0x0042: ("kvarh", -2),
+    0x0043: ("kvarh", -2), 0x0100: ("kWh", -2), 0x0110: ("kWh", -2),
     # ---- 分相变量 (0x20xx) ----
     0x2000: ("V", -1), 0x2001: ("A", -3), 0x2002: ("°", -2), 0x2003: ("°", -2),
     0x200B: ("%", -1), 0x200C: ("%", -1), 0x200D: ("%", -1), 0x200E: ("%", -1),
@@ -344,6 +349,9 @@ def _decode_energy_array(data_dict: Dict[str, Any], unit_hint: Tuple[str, int],
     if not isinstance(items, list):
         return {"原始": str(data_dict)}
     unit, default_scaler = unit_hint
+    if extended:
+        # 扩展精度电能量（class 1 属性 4）= long64，标准换算固定 -4
+        default_scaler = -4
     result = {}
     for i, item in enumerate(items):
         val = item.get("解析值", 0) if isinstance(item, dict) else item
@@ -448,32 +456,38 @@ def _decode_demand_array_q(data_dict: Dict[str, Any], unit_hint: Tuple[str, int]
 
 
 def _decode_phase_array(data_dict: Dict[str, Any], unit_hint: Tuple[str, int],
-                        oi_name: str = "") -> Dict[str, str]:
-    """分相数值数组解码：array，顺序 A/B/C 相（或 总/A/B/C）"""
+                        oi_name: str = "",
+                        labels: Tuple[str, ...] = ("A相", "B相", "C相")) -> Dict[str, str]:
+    """分相数值数组解码：array，label 由调用方按类属性给出
+
+    class 3 分相数值数组 = A/B/C 相；class 4 总及分相数值数组 = 总/A/B/C 相
+    （单相时仅两个元素：总 + 单相数值，按表146 顺序取前两个 label）。
+    """
     items = data_dict.get("解析值", []) if isinstance(data_dict, dict) else data_dict
     if not isinstance(items, list):
         return {"原始": str(data_dict)}
     unit, default_scaler = unit_hint
-    labels = ["A相", "B相", "C相"]
+    labels = tuple(labels) if labels else ("A相", "B相", "C相")
     result = {}
     for i, item in enumerate(items):
         val = item.get("解析值", 0) if isinstance(item, dict) else item
         if isinstance(val, dict):
             val = val.get("解析值", val.get("值", 0))
+        label = labels[i] if i < len(labels) else f"元素{i}"
         try:
             val = int(val)
         except (ValueError, TypeError):
-            result[labels[i] if i < 3 else f"元素{i}"] = str(item)
+            result[label] = str(item)
             continue
         scaled = _apply_scaler(val, default_scaler)
-        label = labels[i] if i < 3 else f"元素{i}"
         result[label] = f"{_format_number(scaled)} {unit}"
     return result
 
 
-def _decode_phase_array_q(data_dict: Dict[str, Any], unit_hint: Tuple[str, int]) -> Dict[str, str]:
+def _decode_phase_array_q(data_dict: Dict[str, Any], unit_hint: Tuple[str, int],
+                          labels: Tuple[str, ...] = ("A相", "B相", "C相")) -> Dict[str, str]:
     """带品质的分相数值数组"""
-    return _decode_phase_array(data_dict, unit_hint)
+    return _decode_phase_array(data_dict, unit_hint, labels=labels)
 
 
 def _decode_data_value(data_dict: Dict[str, Any], unit_hint: Tuple[str, int]) -> Dict[str, str]:
@@ -719,7 +733,7 @@ def infer_unit_hint(oi: int) -> Tuple[str, int]:
         if "频率" in name:
             return ("Hz", -2)
         if "电能" in name:
-            return ("kWh", -3)
+            return ("kvarh" if "无功" in name else "kWh", -2)
         if "需量" in name:
             return ("W", -3)
         if "相角" in name:
@@ -773,9 +787,11 @@ def decode_oad_data(oi: int, attr_id: int, data_dict: Any) -> Optional[Dict[str,
         if ttype == "demand_array_q":
             return _decode_demand_array_q(data_dict, unit_hint)
         if ttype == "phase_array":
-            return _decode_phase_array(data_dict, unit_hint)
+            return _decode_phase_array(data_dict, unit_hint,
+                                       labels=template.get("labels", ("A相", "B相", "C相")))
         if ttype == "phase_array_q":
-            return _decode_phase_array_q(data_dict, unit_hint)
+            return _decode_phase_array_q(data_dict, unit_hint,
+                                         labels=template.get("labels", ("A相", "B相", "C相")))
         if ttype == "data_value":
             return _decode_data_value(data_dict, unit_hint)
         if ttype == "data_value_q":

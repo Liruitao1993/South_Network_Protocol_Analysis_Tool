@@ -59,8 +59,8 @@ def test_energy_array_via_axdr():
     assert result["子类型"] == "GetResponseNormal"
     biz = result.get("数据业务")
     assert biz, "应产生数据业务解码"
-    assert biz["总"] == "1234.567 kWh", biz
-    assert biz["费率1"] == "5 kWh", biz
+    assert biz["总"] == "12345.67 kWh", biz
+    assert biz["费率1"] == "50 kWh", biz
     # 原始 A-XDR 结果保留
     assert result["数据"]["类型"] == "array"
     print("test_energy_array_via_axdr PASSED")
@@ -127,7 +127,7 @@ def test_get_response_normal_list():
     items = result["列表"]
     assert len(items) == 2
     assert items[0]["数据业务"]["A相"] == "220.5 V", items[0]
-    assert items[1]["数据业务"]["总"] == "1234.567 kWh", items[1]
+    assert items[1]["数据业务"]["总"] == "12345.67 kWh", items[1]
     print("test_get_response_normal_list PASSED")
 
 
@@ -158,8 +158,69 @@ def test_report_notification_business():
     assert result["APDU类型"] == "REPORT-Notification"
     assert result["子类型"] == "ReportNotificationNormal"
     assert result["OAD列表"][0]["解析值"]["OI"] == "0x0000", result.get("OAD列表")
-    assert result["数据业务"]["总"] == "1234.567 kWh", result.get("数据业务")
+    assert result["数据业务"]["总"] == "12345.67 kWh", result.get("数据业务")
     print("test_report_notification_business PASSED")
+
+
+def test_issue3_energy_array_scale():
+    """GitHub issue #3：电能量换算应为 -2（0.01 kWh），OI 0010 数组 [1,0,1,0,0]"""
+    from dl_t698_45_parser import DLT69845Parser
+
+    frame = bytes.fromhex(
+        "FE FE FE FE 68 63 00 C3 05 30 56 96 07 70 00 00 9F E1 90 00 4A 85 02 01 04 "
+        "00 10 02 00 01 01 05 06 00 00 00 01 06 00 00 00 00 06 00 00 00 01 06 00 00 "
+        "00 00 06 00 00 00 00 00 11 02 00 01 01 01 06 00 00 00 00 00 12 02 00 01 01 "
+        "01 06 00 00 00 00 00 13 02 00 01 01 01 06 00 00 00 00 00 00 01 00 04 DE 58 "
+        "AB 37 2B 37 16"
+    )
+    rows = DLT69845Parser().parse_to_table(frame)
+    biz = {}
+    for r in rows:  # 同一 OAD 的 数据业务 行先到先取（多个 OAD 都有「总」行）
+        biz.setdefault(r[0].strip(), r[2])
+    assert biz["总"] == "0.01 kWh", biz
+    assert biz["费率1"] == "0 kWh", biz
+    assert biz["费率2"] == "0.01 kWh", biz
+    assert biz["费率3"] == "0 kWh", biz
+    assert biz["费率4"] == "0 kWh", biz
+    print("test_issue3_energy_array_scale PASSED")
+
+
+def test_issue3_power_factor_total_phase_labels():
+    """GitHub issue #3：class4 总及分相数值数组按 总/A/B/C 标注（单相 2 元素=总+单相）"""
+    from dl_t698_45_parser import DLT69845Parser
+
+    frame = bytes.fromhex(
+        "68 2C 00 C3 05 35 22 94 00 01 03 A0 17 01 90 00 13 85 02 02 01 20 0A 02 00 "
+        "01 01 02 10 03 E1 10 03 E1 00 00 01 00 04 27 2D 10 F2 37 A2 16"
+    )
+    rows = DLT69845Parser().parse_to_table(frame)
+    biz = {r[0].strip(): r[2] for r in rows}
+    assert biz["总"] == "0.993 ", biz
+    assert biz["A相"] == "0.993 ", biz
+    assert "B相" not in biz, biz
+    print("test_issue3_power_factor_total_phase_labels PASSED")
+
+
+def test_extended_energy_array_scale():
+    """扩展精度电能量数组（class 1 属性 4，long64）换算固定 -4"""
+    from dl_t698_45_data_decode import decode_oad_data
+
+    dat = {"类型": "array", "解析值": [
+        {"解析值": 123456}, {"解析值": 5000}
+    ]}
+    r = decode_oad_data(0x0010, 4, dat)
+    assert r == {"总": "12.3456 kWh", "费率1": "0.5 kWh"}, r
+    print("test_extended_energy_array_scale PASSED")
+
+
+def test_class3_phase_labels_unchanged():
+    """class 3 分相数值数组仍按 A/B/C 标注"""
+    from dl_t698_45_data_decode import decode_oad_data
+
+    dat = {"类型": "array", "解析值": [{"解析值": 2205}, {"解析值": 2203}, {"解析值": 2201}]}
+    r = decode_oad_data(0x2000, 2, dat)
+    assert r == {"A相": "220.5 V", "B相": "220.3 V", "C相": "220.1 V"}, r
+    print("test_class3_phase_labels_unchanged PASSED")
 
 
 def test_unknown_oi_no_template():
@@ -188,8 +249,8 @@ def test_parse_to_table_shows_business():
     table = parser.parse_to_table(frame)
     rows = {row[0].strip(): row for row in table}
     assert "数据业务" in rows, [r[0] for r in table]
-    assert rows["总"][2] == "1234.567 kWh", rows["总"]
-    assert rows["费率1"][2] == "5 kWh", rows["费率1"]
+    assert rows["总"][2] == "12345.67 kWh", rows["总"]
+    assert rows["费率1"][2] == "50 kWh", rows["费率1"]
     print("test_parse_to_table_shows_business PASSED")
 
 
@@ -323,6 +384,10 @@ if __name__ == "__main__":
     test_get_response_normal_list()
     test_set_request_business()
     test_report_notification_business()
+    test_issue3_energy_array_scale()
+    test_issue3_power_factor_total_phase_labels()
+    test_extended_energy_array_scale()
+    test_class3_phase_labels_unchanged()
     test_unknown_oi_no_template()
     test_parse_to_table_shows_business()
     test_anhui_generation_volume()
