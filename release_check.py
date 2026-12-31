@@ -481,7 +481,8 @@ def run_test_script(rel: str, timeout: int = 180) -> tuple[bool, str]:
         return True, "ok"
     out_lines = (p.stdout or "").strip().splitlines()
     err_lines = (p.stderr or "").strip().splitlines()
-    parts = out_lines[-3:]
+    failed_lines = [ln for ln in out_lines if ln.startswith(("FAIL ", "ERR "))]
+    parts = failed_lines[-3:] if failed_lines else out_lines[-3:]
     if err_lines:
         parts += ["stderr:"] + err_lines[-2:]
     tail_s = " | ".join(parts) if parts else f"exit={p.returncode}"
